@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useRef } from 'react'
+import { getCachedImageUrl } from '@/lib/utils/cached-image'
 import {
     X,
     Upload,
@@ -310,7 +311,7 @@ export default function EditProductDrawer({ product, onClose, onSuccess }: EditP
                                 key={idx}
                                 className="relative group w-20 h-20 rounded-lg border dark:border-zinc-700 overflow-hidden bg-gray-100 dark:bg-zinc-800 shadow-sm flex-shrink-0"
                             >
-                                <img src={img} alt={`Product ${idx + 1}`} className="w-full h-full object-cover" />
+                                <img src={getCachedImageUrl(img, 256)} alt={`Product ${idx + 1}`} className="w-full h-full object-cover" />
                                 
                                 {idx === 0 && (
                                     <span className="absolute top-1 left-1 bg-orange-600 text-white text-[9px] font-bold px-1.5 py-0.5 rounded shadow">

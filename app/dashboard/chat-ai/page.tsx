@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef, Suspense, forwardRef, useImperativeHandle } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { supabase } from '@/lib/supabase/client'
+import { getCachedImageUrl } from '@/lib/utils/cached-image'
 import {
     syncDarazChatSessions,
     syncDarazChatMessages,
@@ -403,7 +404,7 @@ function ChatAiDashboardContent() {
             const [{ data, error }, { data: modeRow }] = await Promise.all([
                 supabase
                     .from('online_stores')
-                    .select('*')
+                    .select('id, company_name, seller_account, chat_review_enabled')
                     .order('company_name'),
                 supabase
                     .from('app_settings')
@@ -520,7 +521,7 @@ function ChatAiDashboardContent() {
             setLoadingSessions(true)
             const { data, error } = await supabase
                 .from('daraz_chat_sessions')
-                .select('*')
+                .select('session_id, store_id, buyer_id, title, head_url, unread_count, last_message_id, last_message_time, last_message_summary, is_follower, followed_at, updated_at, ai_summary, ai_summary_updated_at, is_urgent, urgent_reason, ai_paused_until, created_at')
                 .eq('store_id', activeStoreId)
                 .order('last_message_time', { ascending: false })
                 .limit(300)
@@ -542,7 +543,7 @@ function ChatAiDashboardContent() {
         async function fetchSingleMissingSession(missingSessionId: string) {
             const { data: singleSession } = await supabase
                 .from('daraz_chat_sessions')
-                .select('*')
+                .select('session_id, store_id, buyer_id, title, head_url, unread_count, last_message_id, last_message_time, last_message_summary, is_follower, followed_at, updated_at, ai_summary, ai_summary_updated_at, is_urgent, urgent_reason, ai_paused_until, created_at')
                 .eq('session_id', missingSessionId)
                 .eq('store_id', activeStoreId)
                 .maybeSingle()
@@ -639,7 +640,7 @@ function ChatAiDashboardContent() {
             setLoadingMessages(true)
             const { data, error } = await supabase
                 .from('daraz_chat_messages')
-                .select('*')
+                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
                 .eq('session_id', activeSessionId)
                 .order('send_time', { ascending: true })
 
@@ -659,7 +660,7 @@ function ChatAiDashboardContent() {
                         if (syncRes.success) {
                             const { data: refetched } = await supabase
                                 .from('daraz_chat_messages')
-                                .select('*')
+                                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
                                 .eq('session_id', activeSessionId)
                                 .order('send_time', { ascending: true })
                             setMessages(refetched || [])
@@ -771,7 +772,7 @@ function ChatAiDashboardContent() {
                 // Refresh sessions from local DB
                 const { data } = await supabase
                     .from('daraz_chat_sessions')
-                    .select('*')
+                    .select('session_id, store_id, buyer_id, title, head_url, unread_count, last_message_id, last_message_time, last_message_summary, is_follower, followed_at, updated_at, ai_summary, ai_summary_updated_at, is_urgent, urgent_reason, ai_paused_until, created_at')
                     .eq('store_id', activeStoreId)
                     .order('last_message_time', { ascending: false })
                 if (data) setSessions(data)
@@ -797,7 +798,7 @@ function ChatAiDashboardContent() {
                 toast.success('Chat history synced!')
                 const { data } = await supabase
                     .from('daraz_chat_messages')
-                    .select('*')
+                    .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
                     .eq('session_id', sessionIdToSync)
                     .order('send_time', { ascending: true })
                 if (data) {
@@ -1518,7 +1519,7 @@ function ChatAiDashboardContent() {
             // Refresh messages locally
             const { data } = await supabase
                 .from('daraz_chat_messages')
-                .select('*')
+                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
                 .eq('session_id', sessionSentTo)
                 .order('send_time', { ascending: true })
             if (data && activeSessionRef.current === sessionSentTo) {
@@ -1551,7 +1552,7 @@ function ChatAiDashboardContent() {
             // Refresh messages locally
             const { data } = await supabase
                 .from('daraz_chat_messages')
-                .select('*')
+                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
                 .eq('session_id', sessionSentTo)
                 .order('send_time', { ascending: true })
             if (data && activeSessionRef.current === sessionSentTo) {
@@ -1583,7 +1584,7 @@ function ChatAiDashboardContent() {
             // Refresh messages locally
             const { data } = await supabase
                 .from('daraz_chat_messages')
-                .select('*')
+                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
                 .eq('session_id', sessionSentTo)
                 .order('send_time', { ascending: true })
             if (data && activeSessionRef.current === sessionSentTo) {
@@ -1984,7 +1985,7 @@ function ChatAiDashboardContent() {
                                                                      {parsed.iconUrl && (
                                                                          <div className="relative w-16 h-16 rounded-lg overflow-hidden flex-shrink-0 bg-white border border-zinc-200/60 dark:border-zinc-700/50 flex items-center justify-center">
                                                                              <img 
-                                                                                 src={parsed.iconUrl} 
+                                                                                 src={getCachedImageUrl(parsed.iconUrl, 128)} 
                                                                                  alt={parsed.title || 'Product Image'} 
                                                                                  className="object-cover w-full h-full"
                                                                              />
@@ -2307,7 +2308,7 @@ function ChatAiDashboardContent() {
                                                                         <div className="h-10 w-10 bg-zinc-100 dark:bg-zinc-800 rounded border border-zinc-200/50 dark:border-zinc-750 flex items-center justify-center shrink-0 overflow-hidden">
                                                                             {imgUrl ? (
                                                                                 <img 
-                                                                                    src={imgUrl} 
+                                                                                    src={getCachedImageUrl(imgUrl, 128)} 
                                                                                     alt={item.product_name} 
                                                                                     className="h-full w-full object-cover" 
                                                                                 />
@@ -2473,7 +2474,7 @@ function ChatAiDashboardContent() {
                                                             >
                                                                 <div className="h-7 w-7 rounded bg-zinc-100 dark:bg-zinc-800 shrink-0 overflow-hidden">
                                                                     {p.image_url ? (
-                                                                        <img src={p.image_url} alt="" className="h-full w-full object-cover" />
+                                                                        <img src={getCachedImageUrl(p.image_url, 128)} alt="" className="h-full w-full object-cover" />
                                                                     ) : (
                                                                         <ShoppingBag size={12} className="m-auto text-zinc-400" />
                                                                     )}
@@ -2502,7 +2503,7 @@ function ChatAiDashboardContent() {
                                                     <div className="flex gap-2.5">
                                                         <div className="h-14 w-14 bg-zinc-100 dark:bg-zinc-800 rounded-md border border-zinc-200/50 dark:border-zinc-700 shrink-0 overflow-hidden flex items-center justify-center">
                                                             {selectedProduct.image_url ? (
-                                                                <img src={selectedProduct.image_url} alt="" className="h-full w-full object-cover" />
+                                                                <img src={getCachedImageUrl(selectedProduct.image_url, 128)} alt="" className="h-full w-full object-cover" />
                                                             ) : (
                                                                 <ShoppingBag size={20} className="text-zinc-400" />
                                                             )}

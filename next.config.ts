@@ -85,6 +85,7 @@ const nextConfig: NextConfig = {
     removeConsole: process.env.NODE_ENV === 'production',
   },
   images: {
+    minimumCacheTTL: 2592000, // Cache proxied Supabase/external images for 30 days on server
     remotePatterns: [
       {
         protocol: 'https',

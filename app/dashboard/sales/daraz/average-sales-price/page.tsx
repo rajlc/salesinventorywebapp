@@ -6,6 +6,7 @@ import * as XLSX from 'xlsx'
 import { Search, ChevronLeft, ChevronRight, Edit2, Check, X, Loader2, RefreshCw, AlertTriangle, ArrowLeft, UploadCloud, ArrowDown, Lock, Unlock, FileSpreadsheet, Eye, ExternalLink, Plus, TrendingUp, CheckCircle2 } from 'lucide-react'
 import Image from 'next/image'
 import Link from 'next/link'
+import { getCachedImageUrl } from '@/lib/utils/cached-image'
 import { getDarazAvgPrices, updateDarazAvgPrice, bulkUpdateDarazAvgPrice, syncDarazAvgPricesGoogleSheets, pullDarazAvgPricesFromGoogleSheets, syncLiveSellerPrices, pushPriceToDaraz, DarazAvgPriceItem, updateWebsitePricesBulk, syncLiveSellerPricesForProduct, toggleProductPriceLock, autoUpdateWebsitePrices, setProductFinalStock, releaseProductFinalStock } from '@/features/sales/actions/avg-price-actions'
 import { saveCompetitorLinks, syncAllCompetitorsCron, CompetitorItem } from '@/features/sales/actions/competitor-actions'
 import { getDarazOtherFees } from '@/features/sales/actions/daraz-commission-actions'
@@ -2170,7 +2171,7 @@ export default function DarazAverageSalesPricePage() {
                                         <div className="flex items-center gap-3 w-[310px] shrink-0">
                                             <div className="w-[72px] h-[72px] rounded-[12px] border border-[#E5E7EB] bg-[#F9FAFB] overflow-hidden shrink-0 shadow-sm flex items-center justify-center">
                                                 {item.image_url ? (
-                                                    <img src={item.image_url} alt="" className="w-full h-full object-cover" />
+                                                    <img src={getCachedImageUrl(item.image_url, 256)} alt="" className="w-full h-full object-cover" />
                                                 ) : (
                                                     <div className="w-full h-full flex items-center justify-center">
                                                         <div className="w-8 h-8 rounded-full border-2 border-gray-200 opacity-50" />
@@ -3826,7 +3827,7 @@ export default function DarazAverageSalesPricePage() {
                         <div className="p-6 border-b dark:border-zinc-800 flex items-center justify-between shrink-0">
                             <div className="flex items-center gap-3">
                                 {viewCompetitorProduct.image_url && (
-                                    <img src={viewCompetitorProduct.image_url} alt="" className="w-12 h-12 object-cover rounded-xl border" />
+                                    <img src={getCachedImageUrl(viewCompetitorProduct.image_url, 128)} alt="" className="w-12 h-12 object-cover rounded-xl border" />
                                 )}
                                 <div>
                                     <h2 className="text-lg font-bold text-gray-900 dark:text-gray-100">

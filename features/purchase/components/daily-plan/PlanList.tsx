@@ -10,6 +10,7 @@ import { toast } from 'sonner'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui-shim'
 import PurchaseForm from '@/features/purchase/components/PurchaseForm'
 import { ComboComponentSelectModal } from '@/features/inventory/components/ComboComponentSelectModal'
+import { getCachedImageUrl } from '@/lib/utils/cached-image'
 
 interface PlanListProps {
     plans: PurchasePlan[]
@@ -651,7 +652,7 @@ export function PlanList({ plans, completedProductIds, onPlanUpdated }: PlanList
                 <div className="fixed inset-0 z-[60] bg-black/90 flex items-center justify-center p-4" onClick={() => setFullImage(null)}>
                     <div className="relative max-w-full max-h-full">
                         <button className="absolute -top-10 right-0 text-white p-2">Close</button>
-                        <img src={fullImage} alt="Full View" className="max-w-full max-h-[80vh] object-contain rounded-md" />
+                        <img src={getCachedImageUrl(fullImage, 1080)} alt="Full View" className="max-w-full max-h-[80vh] object-contain rounded-md" />
                     </div>
                 </div>
             )}

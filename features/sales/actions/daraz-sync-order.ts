@@ -65,12 +65,8 @@ export async function syncSingleDarazOrderAction(orderId: string, storeId: strin
 
     const supabase = await createAdminClient()
 
-    // Guard: Check if Order Sync is enabled for this store
-    const orderSyncEnabled = await isStoreOrderSyncEnabled(storeId, supabase)
-    if (!orderSyncEnabled) {
-        console.log(`[DarazSync] Skipping order ${orderId} — Order sync is disabled for store ${storeId}`)
-        return { success: false, skipped: true, newStatus: 'Skipped (Order Sync Disabled)' }
-    }
+    // Note: Order sync guard is enforced by callers (webhook, manual triggers).
+    // We skip the duplicate isStoreOrderSyncEnabled check here to avoid a redundant DB round-trip.
 
     // Get Token
     const { data: tokenData, error: dbError } = await supabase
@@ -233,20 +229,33 @@ export async function syncSingleDarazOrderAction(orderId: string, storeId: strin
 
         // 5. Sync items for reports
         if (items.length > 0 && savedOrder) {
+            // Build the set of SKUs and product names from this order's items only.
+            // Previously this fetched ALL products (up to 50,000 rows) on every webhook sync.
+            const orderSkus = items
+                .map((i: any) => (i.sku || i.Sku || i.shop_sku || i.ShopSku || '').trim().toLowerCase())
+                .filter(Boolean)
+            const orderNames = items
+                .map((i: any) => (i.name || '').trim().toLowerCase())
+                .filter(Boolean)
+
             const products: any[] = []
-            const BATCH_SIZE = 1000
-            let prodPage = 0
-            while (prodPage < 50) {
-                const { data: batch } = await supabase
+            if (orderSkus.length > 0 || orderNames.length > 0) {
+                // Build OR filter: match any of the item SKUs against the four SKU slots
+                const skuFilters = orderSkus.flatMap((sku: string) => [
+                    `seller_sku1.ilike.${sku}`,
+                    `seller_sku2.ilike.${sku}`,
+                    `seller_sku3.ilike.${sku}`,
+                    `seller_sku4.ilike.${sku}`
+                ])
+                const nameFilters = orderNames.map((n: string) => `product_name.ilike.${n}`)
+                const orFilter = [...skuFilters, ...nameFilters].join(',')
+
+                const { data: matchedBatch } = await supabase
                     .from('products')
                     .select('id, seller_sku1, seller_account1, seller_sku2, seller_account2, seller_sku3, seller_account3, seller_sku4, seller_account4, product_name')
                     .eq('is_deleted', false)
-                    .order('id')
-                    .range(prodPage * BATCH_SIZE, (prodPage + 1) * BATCH_SIZE - 1)
-                if (!batch || batch.length === 0) break
-                products.push(...batch)
-                if (batch.length < BATCH_SIZE) break
-                prodPage++
+                    .or(orFilter)
+                if (matchedBatch) products.push(...matchedBatch)
             }
 
             const skuMap = new Map<string, any>()

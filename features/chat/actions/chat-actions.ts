@@ -877,14 +877,14 @@ export async function getChatSettings(storeId: string) {
     const supabase = await createAdminClient()
     const { data } = await supabase
         .from('daraz_chat_settings')
-        .select('*')
+        .select('store_id, messaging_enabled, ai_enabled, auto_reply_on_new_order, new_order_template, new_order_delay_minutes, ai_provider, openai_api_key, openai_model, app_url, ai_analysis_enabled, ai_agent_instructions, ai_cooldown_hours, created_at, updated_at')
         .eq('store_id', storeId)
         .maybeSingle()
 
     const currentAppUrl = process.env.NEXT_PUBLIC_APP_URL?.trim() || ''
 
     if (!data) {
-        // Create default settings
+        // Create default settings for first-time setup
         const defaultSettings = {
             store_id: storeId,
             messaging_enabled: true,
@@ -903,28 +903,29 @@ export async function getChatSettings(storeId: string) {
         const { data: inserted } = await supabase
             .from('daraz_chat_settings')
             .insert(defaultSettings)
-            .select()
+            .select('store_id, messaging_enabled, ai_enabled, auto_reply_on_new_order, new_order_template, new_order_delay_minutes, ai_provider, openai_api_key, openai_model, app_url, ai_analysis_enabled, ai_agent_instructions, ai_cooldown_hours, created_at, updated_at')
             .single()
         return inserted || defaultSettings
     }
 
-    // Dynamic self-heal default instructions if empty
+    // Self-heal default instructions in memory only — no extra DB write
     if (!data.ai_agent_instructions || !data.ai_agent_instructions.trim()) {
         data.ai_agent_instructions = DEFAULT_AI_AGENT_SYSTEM_INSTRUCTIONS
     }
 
-    // If local app_url is out of sync or missing in DB, update it dynamically
-    if (currentAppUrl && data.app_url !== currentAppUrl) {
-        console.log(`[ChatSettings] Dynamic self-healing: updating database app_url to "${currentAppUrl}"`)
-        const { data: updated } = await supabase
+    // Only update app_url in DB when it is completely missing (first-time / blank).
+    // Previously this ran on EVERY read causing thousands of DB writes per day.
+    if (currentAppUrl && !data.app_url) {
+        console.log(`[ChatSettings] First-time app_url seed for store ${storeId}: "${currentAppUrl}"`)
+        await supabase
             .from('daraz_chat_settings')
             .update({ app_url: currentAppUrl, updated_at: new Date().toISOString() })
             .eq('store_id', storeId)
-            .select()
-            .single()
-        if (updated) {
-            return updated
-        }
+        data.app_url = currentAppUrl
+    } else if (currentAppUrl && data.app_url !== currentAppUrl) {
+        // URL differs but DB has a value — patch in-memory only so callers get correct value,
+        // but skip the DB write. Use the Settings UI to persist if needed.
+        data.app_url = currentAppUrl
     }
 
     return data

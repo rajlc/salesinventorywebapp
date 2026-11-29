@@ -5,6 +5,7 @@ import { X, Edit } from 'lucide-react'
 import { getProductById } from '@/features/inventory/actions/product-actions'
 import { useQuery } from '@tanstack/react-query'
 import Barcode from 'react-barcode'
+import { getCachedImageUrl } from '@/lib/utils/cached-image'
 
 interface ViewProductModalProps {
     productId: string | null
@@ -266,7 +267,7 @@ export function ViewProductModal({ productId, isOpen, onClose, onEdit }: ViewPro
                                                             className="relative w-12 h-12 rounded-lg overflow-hidden border dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-sm transition-all hover:scale-105 active:scale-95 group cursor-zoom-in flex-shrink-0"
                                                         >
                                                             <img 
-                                                                src={imgUrl} 
+                                                                src={getCachedImageUrl(imgUrl, 128)} 
                                                                 alt={`Product image ${idx + 2}`} 
                                                                 className="w-full h-full object-cover" 
                                                                 onError={(e) => {

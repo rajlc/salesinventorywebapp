@@ -85,7 +85,7 @@ export async function GET(request: NextRequest) {
             const payload = await withMemoryCache(`daraz_orders:api_db:${storeId}`, 30_000, async () => {
                 const { data: localOrders, error: localError } = await supabase
                     .from('daraz_orders')
-                    .select('*')
+                    .select('order_id, order_number, store_id, order_status, statuses, items_detail, price, items_count, daraz_created_at, tracking_code, invoice_number, shipping_name, customer_first_name, customer_last_name, deleted, updated_at')
                     .eq('store_id', storeId)
                     .or('deleted.is.null,deleted.eq.false')
                     .order('daraz_created_at', { ascending: false })

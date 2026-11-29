@@ -3,7 +3,16 @@ import { createAdminClient } from '@/lib/supabase/server'
 import crypto from 'crypto'
 import { syncSingleDarazOrderAction } from '@/features/sales/actions/daraz-sync-order'
 import { processIncomingMessageAutoReply, generateSessionAiAnalysisAction } from '@/features/chat/actions/chat-actions'
-import { isStoreOrderSyncEnabled, isStoreChatReviewEnabled } from '@/lib/daraz/store-sync-config'
+import { getStoreSyncModesMap, StoreSyncMode } from '@/lib/daraz/store-sync-config'
+
+/** Derive order-sync enabled flag from the modes map (defaults true for existing stores) */
+function isOrderSyncOn(mode: StoreSyncMode | undefined): boolean {
+    return mode?.order_sync_enabled !== undefined ? Boolean(mode.order_sync_enabled) : true
+}
+/** Derive chat-review enabled flag from the modes map (defaults true for existing stores) */
+function isChatReviewOn(mode: StoreSyncMode | undefined): boolean {
+    return mode?.chat_review_enabled !== undefined ? Boolean(mode.chat_review_enabled) : true
+}
 
 // Signature verification using HMAC-SHA256
 function verifySignature(appKey: string, body: string, appSecret: string, receivedSignature: string): boolean {
@@ -109,8 +118,11 @@ export async function POST(request: NextRequest) {
                 return NextResponse.json({ success: true, message: 'Store mapping missing' })
             }
 
-            // Guard: Check if Order Sync is enabled for this store
-            const orderSyncEnabled = await isStoreOrderSyncEnabled(store.id, supabase, store)
+            // Guard: Fetch sync modes once — derive both order & chat flags from the same map
+            const syncModesMap = await getStoreSyncModesMap(supabase)
+            const storeMode = syncModesMap[store.id]
+            const orderSyncEnabled = isOrderSyncOn(storeMode)
+            const chatReviewEnabled = isChatReviewOn(storeMode)
             if (!orderSyncEnabled) {
                 console.log(`[Webhook] ⏭️ Order sync disabled for store "${store.seller_account}" (${store.id}). Ignoring Order #${tradeOrderId}.`)
                 return NextResponse.json({
@@ -128,15 +140,13 @@ export async function POST(request: NextRequest) {
 
                 // Queue automated chat message if it is a new order (Pending) AND chat_review_enabled is on
                 const isPendingOrder = String(result.newStatus || '').toLowerCase() === 'pending'
-                const chatEnabled = await isStoreChatReviewEnabled(store.id, supabase)
-                if (isPendingOrder && chatEnabled) {
+                if (isPendingOrder && chatReviewEnabled) {
                     try {
                         const { data: chatSettings } = await supabase
                             .from('daraz_chat_settings')
-                            .select('*')
+                            .select('auto_reply_on_new_order, new_order_delay_minutes, new_order_template')
                             .eq('store_id', store.id)
                             .maybeSingle()
-
                         if (chatSettings?.auto_reply_on_new_order) {
                             const delayMinutes = chatSettings.new_order_delay_minutes ?? 1
                             const scheduledAt = new Date(Date.now() + delayMinutes * 60 * 1000).toISOString()
@@ -242,7 +252,9 @@ export async function POST(request: NextRequest) {
             }
 
             // Guard: Check if Chat AI & Reviews is enabled for this store
-            const chatEnabled = await isStoreChatReviewEnabled(storeId, supabase)
+            const chatSyncModesMap = await getStoreSyncModesMap(supabase)
+            const chatStoreMode = chatSyncModesMap[storeId]
+            const chatEnabled = isChatReviewOn(chatStoreMode)
             if (!chatEnabled) {
                 console.log(`[Webhook] ⏭️ Chat AI disabled for store "${storeId}". Ignoring chat event for session ${sessionId}.`)
                 return NextResponse.json({

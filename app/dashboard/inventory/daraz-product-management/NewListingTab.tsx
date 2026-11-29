@@ -8,6 +8,7 @@ import {
     Search, Zap, Camera, Link as LinkIcon, ExternalLink, FileText, Clock, Download, Eye, ShieldCheck
 } from 'lucide-react'
 import { supabase } from '@/lib/supabase/client'
+import { getCachedImageUrl } from '@/lib/utils/cached-image'
 import { calculateDarazFeeBreakdown, DEFAULT_OTHER_FEES, type OtherFeeItem } from '@/features/sales/utils/daraz-fee-calculator'
 import CategoryPicker from './CategoryPicker'
 import DynamicAttributesForm from './DynamicAttributesForm'
@@ -4129,7 +4130,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                 idx === 0 ? 'border-orange-500 shadow-sm' : 'border-gray-200 dark:border-zinc-700'
                                             }`}
                                         >
-                                            <img src={url} alt={`Photo ${idx + 1}`} className="w-full h-full object-cover" />
+                                            <img src={getCachedImageUrl(url, 384)} alt={`Photo ${idx + 1}`} className="w-full h-full object-cover" />
 
                                             {idx === 0 && (
                                                 <span className="absolute top-1.5 left-1.5 z-10 bg-orange-600 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs">
@@ -5721,7 +5722,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                             : 'border-gray-200 dark:border-zinc-700 hover:border-gray-300'
                                                 }`}
                                             >
-                                                <img src={img} className="w-full h-full object-cover" alt="" />
+                                                <img src={getCachedImageUrl(img, 256)} className="w-full h-full object-cover" alt="" />
                                                 
                                                 {/* Primary badge */}
                                                 {imgIdx === 0 && (
@@ -6664,7 +6665,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                         <div className="flex flex-wrap gap-2">
                                                             {currentImgs.map((imgUrl, imgIdx) => (
                                                                 <div key={imgIdx} className="relative w-12 h-12 rounded border dark:border-zinc-700 overflow-hidden group">
-                                                                    <img src={imgUrl} alt="" className="w-full h-full object-cover" />
+                                                                    <img src={getCachedImageUrl(imgUrl, 128)} alt="" className="w-full h-full object-cover" />
                                                                     <button
                                                                         type="button"
                                                                         onClick={() => handleRemoveVariantImage(val, imgIdx)}
@@ -6910,7 +6911,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                     <td className="p-3 border-r border-gray-200 dark:border-zinc-800 align-middle">
                                                         <div className="flex items-center gap-2.5">
                                                             {row.images && row.images.length > 0 && (
-                                                                <img src={row.images[0]} alt="" className="w-9 h-9 rounded border border-gray-200 dark:border-zinc-750 object-cover shrink-0 bg-gray-50" />
+                                                                <img src={getCachedImageUrl(row.images[0], 128)} alt="" className="w-9 h-9 rounded border border-gray-200 dark:border-zinc-750 object-cover shrink-0 bg-gray-50" />
                                                             )}
                                                             <div className="leading-tight">
                                                                 <div className="font-semibold text-gray-800 dark:text-zinc-100 text-xs">

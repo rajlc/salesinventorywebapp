@@ -52,6 +52,19 @@ export async function GET(request: NextRequest) {
                 } else {
                     console.log('[Cron] ✅ Daily message retention cleanup completed.')
                 }
+
+                // Also delete sent/failed delayed messages older than 30 days (they are never needed after delivery)
+                const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString()
+                const { count: deletedDelayed, error: delayedCleanError } = await supabase
+                    .from('daraz_delayed_messages')
+                    .delete({ count: 'exact' })
+                    .in('status', ['sent', 'failed'])
+                    .lt('updated_at', cutoff)
+                if (delayedCleanError) {
+                    console.warn('[Cron] Delayed-message cleanup warning (non-critical):', delayedCleanError.message)
+                } else {
+                    console.log(`[Cron] ✅ Deleted ${deletedDelayed ?? 0} stale delayed messages (>30 days old).`)
+                }
             } catch (cleanErr: any) {
                 console.warn('[Cron] Cleanup skipped (non-critical):', cleanErr.message)
             }
