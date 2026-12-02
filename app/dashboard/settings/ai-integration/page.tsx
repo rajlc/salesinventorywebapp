@@ -3,7 +3,7 @@
 import { useState, useEffect } from 'react'
 import { Button, Card, CardContent, CardHeader, CardTitle, Input } from '@/components/ui-shim'
 import { toast } from 'sonner'
-import { Save, Brain, Key, Cpu, ShieldCheck, FileText, RefreshCw, Info, Image as ImageIcon, Sparkles, Layers, Check, Plus, Trash2, Clock } from 'lucide-react'
+import { Save, Brain, Key, Cpu, ShieldCheck, FileText, RefreshCw, Info, Image as ImageIcon, Layers, Check, Plus, Trash2, Clock } from 'lucide-react'
 
 const TEMPLATE_VARIABLES = [
     { key: '{productName}', desc: 'Raw product name entered by user' },
@@ -21,7 +21,65 @@ const IMAGE_TEMPLATE_VARIABLES = [
     { key: '{price}', desc: 'Product price in NPR' },
 ]
 
-import { DEFAULT_IMAGE_PROMPTS } from '@/lib/daraz/image-studio-constants'
+import {
+    CLOUDFLARE_IMAGE_MODELS,
+    DEFAULT_CLOUDFLARE_IMAGE_MODEL,
+    DEFAULT_GEMINI_IMAGE_MODEL,
+    DEFAULT_IMAGE_PROMPTS,
+    DEFAULT_SLOT_MODES,
+    GEMINI_IMAGE_MODELS,
+    getCloudflareModelMeta,
+    getGeminiImageModelMeta,
+    normalizeSlotModes,
+    type SlotModesConfig,
+} from '@/lib/daraz/image-studio-constants'
+
+const SLOT_CARD_METADATA: Array<{
+    key: keyof SlotModesConfig
+    num: number
+    title: string
+    circleClass: string
+    placeholder: string
+    freeDesc: string
+    aiDesc: string
+}> = [
+    {
+        key: 'slot1',
+        num: 1,
+        title: 'Image 1: Main Cover Image (Pure White Studio)',
+        circleClass: 'bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300',
+        placeholder: 'Instruction for cover image...',
+        freeDesc: 'Runs via local background removal + 1000×1000 pure #FFFFFF canvas & contact shadow (0 cost).',
+        aiDesc: 'Inspects your product photo(s) first and generates the cover image using the selected AI engine & prompt below.',
+    },
+    {
+        key: 'slot2',
+        num: 2,
+        title: 'Image 2: Product Side-by-Side / Multi-Angle View',
+        circleClass: 'bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300',
+        placeholder: 'Instruction for side-by-side / angle image...',
+        freeDesc: 'Runs locally via Sharp side-by-side layout + zoomed detail frame (0 cost).',
+        aiDesc: 'Inspects your product photo(s) first and generates an angle/multi-view shot using the selected AI engine & prompt below.',
+    },
+    {
+        key: 'slot3',
+        num: 3,
+        title: 'Image 3: Refined Texture & Detail Image',
+        circleClass: 'bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300',
+        placeholder: 'Instruction for refined detail image...',
+        freeDesc: 'Runs locally via Sharp sharpening, contrast, and color clarity filter (0 cost).',
+        aiDesc: 'Inspects your product photo(s) first and generates a close-up detail shot using the selected AI engine & prompt below.',
+    },
+    {
+        key: 'slot4',
+        num: 4,
+        title: 'Image 4: Product Use-Case & Lifestyle Scene',
+        circleClass: 'bg-purple-100 dark:bg-purple-900/50 text-purple-700 dark:text-purple-300',
+        placeholder: 'Instruction for lifestyle use-case image...',
+        freeDesc: 'Runs locally via Sharp studio pedestal podium composition (0 cost).',
+        aiDesc: 'Inspects your product photo(s) first and places it into the lifestyle scene described below using the selected AI engine.',
+    },
+]
 
 export default function AiIntegrationPage() {
     const [loading, setLoading] = useState(false)
@@ -37,7 +95,13 @@ export default function AiIntegrationPage() {
     // Image Generation Studio state
     const [imageProvider, setImageProvider] = useState<'gemini-imagen' | 'cloudflare' | 'zero-cost'>('gemini-imagen')
     const [imageApiKey, setImageApiKey] = useState('')
+    const [geminiImageModel, setGeminiImageModel] = useState(DEFAULT_GEMINI_IMAGE_MODEL)
+    const [cloudflareAccountId, setCloudflareAccountId] = useState('')
+    const [cloudflareApiToken, setCloudflareApiToken] = useState('')
+    const [cloudflareModel, setCloudflareModel] = useState(DEFAULT_CLOUDFLARE_IMAGE_MODEL)
+    const [testingCloudflare, setTestingCloudflare] = useState(false)
     const [inheritGeminiKey, setInheritGeminiKey] = useState(true)
+    const [slotModes, setSlotModes] = useState<SlotModesConfig>(DEFAULT_SLOT_MODES)
     const [imagePrompts, setImagePrompts] = useState({
         slot1: DEFAULT_IMAGE_PROMPTS.slot1,
         slot2: DEFAULT_IMAGE_PROMPTS.slot2,
@@ -82,7 +146,18 @@ export default function AiIntegrationPage() {
             if (data.imageSettings) {
                 if (data.imageSettings.provider) setImageProvider(data.imageSettings.provider)
                 if (data.imageSettings.apiKey) setImageApiKey(data.imageSettings.apiKey)
+                if (data.imageSettings.geminiImageModel) setGeminiImageModel(data.imageSettings.geminiImageModel)
+                if (data.imageSettings.cloudflareAccountId) setCloudflareAccountId(data.imageSettings.cloudflareAccountId)
+                if (data.imageSettings.cloudflareApiToken) {
+                    setCloudflareApiToken(data.imageSettings.cloudflareApiToken)
+                } else if (data.imageSettings.provider === 'cloudflare' && data.imageSettings.apiKey) {
+                    setCloudflareApiToken(data.imageSettings.apiKey)
+                }
+                if (data.imageSettings.cloudflareModel) setCloudflareModel(data.imageSettings.cloudflareModel)
                 if (data.imageSettings.inheritGeminiKey !== undefined) setInheritGeminiKey(data.imageSettings.inheritGeminiKey)
+                if (data.imageSettings.slotModes) {
+                    setSlotModes(normalizeSlotModes(data.imageSettings.slotModes))
+                }
                 if (data.imageSettings.prompts) {
                     setImagePrompts({
                         slot1: data.imageSettings.prompts.slot1 || DEFAULT_IMAGE_PROMPTS.slot1,
@@ -116,8 +191,13 @@ export default function AiIntegrationPage() {
                     listingPrompt,
                     imageSettings: {
                         provider: imageProvider,
-                        apiKey: imageApiKey,
+                        apiKey: imageProvider === 'cloudflare' ? cloudflareApiToken.trim() : imageApiKey.trim(),
+                        geminiImageModel,
+                        cloudflareAccountId: cloudflareAccountId.trim(),
+                        cloudflareApiToken: cloudflareApiToken.trim(),
+                        cloudflareModel,
                         inheritGeminiKey,
+                        slotModes,
                         prompts: imagePrompts
                     }
                 }),
@@ -188,6 +268,37 @@ export default function AiIntegrationPage() {
             toast.error(`❌ Verification failed: ${err.message}`)
         } finally {
             setTestingKeyIdx(null)
+        }
+    }
+
+    const handleTestCloudflare = async () => {
+        if (!cloudflareAccountId.trim()) {
+            return toast.error('Please enter your Cloudflare Account ID first')
+        }
+        if (!cloudflareApiToken.trim()) {
+            return toast.error('Please enter your Cloudflare Workers AI API Token first')
+        }
+        setTestingCloudflare(true)
+        try {
+            const res = await fetch('/api/settings/ai-integration/test-cloudflare', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    accountId: cloudflareAccountId.trim(),
+                    apiToken: cloudflareApiToken.trim(),
+                    model: cloudflareModel,
+                }),
+            })
+            const json = await res.json()
+            if (res.ok && json.success) {
+                toast.success(`✅ ${json.message}`)
+            } else {
+                throw new Error(json.error || 'Cloudflare verification failed')
+            }
+        } catch (err: any) {
+            toast.error(`❌ ${err.message}`)
+        } finally {
+            setTestingCloudflare(false)
         }
     }
 
@@ -486,7 +597,7 @@ export default function AiIntegrationPage() {
                                     {imageProvider === 'cloudflare' && <Check size={14} className="text-indigo-600" />}
                                 </div>
                                 <p className="text-[11px] text-gray-500 leading-tight">
-                                    Free daily tier (up to 10k neurons/day). Open-source Stable Diffusion &amp; Inpainting.
+                                    Free daily tier (up to 10k neurons/day). Supports FLUX.2 multi-reference product editing &amp; fast text-to-image.
                                 </p>
                             </button>
 
@@ -510,14 +621,15 @@ export default function AiIntegrationPage() {
                         </div>
                     </div>
 
-                    {/* Image Generation API Key (if not Zero-Cost) */}
-                    {imageProvider !== 'zero-cost' && (
-                        <div className="space-y-2 bg-gray-50 dark:bg-zinc-800/50 p-3 rounded-lg border dark:border-zinc-700">
-                            <div className="flex items-center justify-between">
-                                <label className="text-xs font-semibold text-gray-700 dark:text-zinc-300">
-                                    Image Generation API Credentials
-                                </label>
-                                {imageProvider === 'gemini-imagen' && (
+                    {/* Image Generation Credentials & Model Setup */}
+                    {imageProvider === 'gemini-imagen' && (() => {
+                        const selectedGeminiMeta = getGeminiImageModelMeta(geminiImageModel)
+                        return (
+                            <div className="space-y-3 bg-gray-50 dark:bg-zinc-800/50 p-3.5 rounded-lg border dark:border-zinc-700">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <label className="text-xs font-semibold text-gray-700 dark:text-zinc-300">
+                                        Google Imagen / Gemini Image API Credentials &amp; Model
+                                    </label>
                                     <label className="flex items-center gap-1.5 text-xs text-indigo-700 dark:text-indigo-400 font-medium cursor-pointer">
                                         <input
                                             type="checkbox"
@@ -525,22 +637,128 @@ export default function AiIntegrationPage() {
                                             onChange={(e) => setInheritGeminiKey(e.target.checked)}
                                             className="rounded text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5"
                                         />
-                                        <span>Use Google Gemini API Key from above</span>
+                                        <span>Use Google Gemini API Keys from above (with failover)</span>
                                     </label>
-                                )}
-                            </div>
+                                </div>
 
-                            {(!inheritGeminiKey || imageProvider === 'cloudflare') && (
-                                <Input
-                                    type="password"
-                                    placeholder={imageProvider === 'gemini-imagen' ? 'Gemini API Key...' : 'Cloudflare API Token...'}
-                                    value={imageApiKey}
-                                    onChange={(e) => setImageApiKey(e.target.value)}
-                                    className="w-full text-xs"
-                                />
-                            )}
-                        </div>
-                    )}
+                                {!inheritGeminiKey && (
+                                    <Input
+                                        type="password"
+                                        placeholder="Gemini API Key..."
+                                        value={imageApiKey}
+                                        onChange={(e) => setImageApiKey(e.target.value)}
+                                        className="w-full text-xs"
+                                    />
+                                )}
+
+                                <div className="space-y-1.5">
+                                    <label className="text-[11px] font-semibold text-gray-600 dark:text-zinc-400">
+                                        Gemini Image Generation Model
+                                    </label>
+                                    <select
+                                        value={geminiImageModel}
+                                        onChange={(e) => setGeminiImageModel(e.target.value)}
+                                        className="w-full p-2 border rounded-md text-xs bg-white dark:bg-zinc-900 dark:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                    >
+                                        {GEMINI_IMAGE_MODELS.map(m => (
+                                            <option key={m.id} value={m.id}>
+                                                {m.label}
+                                            </option>
+                                        ))}
+                                    </select>
+                                    <p className="text-[11px] text-gray-500">
+                                        {selectedGeminiMeta.description}
+                                    </p>
+                                </div>
+                            </div>
+                        )
+                    })()}
+
+                    {imageProvider === 'cloudflare' && (() => {
+                        const selectedCfMeta = getCloudflareModelMeta(cloudflareModel)
+                        return (
+                            <div className="space-y-3 bg-gray-50 dark:bg-zinc-800/50 p-3.5 rounded-lg border dark:border-zinc-700">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                        <label className="text-xs font-semibold text-gray-700 dark:text-zinc-300">
+                                            Cloudflare Workers AI Credentials &amp; Model
+                                        </label>
+                                        <p className="text-[11px] text-gray-500">
+                                            Find your Account ID &amp; create a Workers AI API Token in Cloudflare Dashboard &rarr; AI &rarr; Workers AI.
+                                        </p>
+                                    </div>
+                                    <Button
+                                        type="button"
+                                        variant="outline"
+                                        onClick={handleTestCloudflare}
+                                        disabled={testingCloudflare}
+                                        className="text-xs whitespace-nowrap"
+                                    >
+                                        {testingCloudflare ? 'Testing...' : 'Test Cloudflare ⚡'}
+                                    </Button>
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div className="space-y-1">
+                                        <label className="text-[11px] font-semibold text-gray-600 dark:text-zinc-400">
+                                            Cloudflare Account ID
+                                        </label>
+                                        <Input
+                                            type="text"
+                                            placeholder="e.g. 9f8e7d6c5b4a3210..."
+                                            value={cloudflareAccountId}
+                                            onChange={(e) => setCloudflareAccountId(e.target.value)}
+                                            className="w-full text-xs font-mono"
+                                        />
+                                    </div>
+                                    <div className="space-y-1">
+                                        <label className="text-[11px] font-semibold text-gray-600 dark:text-zinc-400">
+                                            Cloudflare API Token
+                                        </label>
+                                        <Input
+                                            type="password"
+                                            placeholder="Cloudflare API Token..."
+                                            value={cloudflareApiToken}
+                                            onChange={(e) => setCloudflareApiToken(e.target.value)}
+                                            className="w-full text-xs"
+                                        />
+                                    </div>
+                                </div>
+
+                                <div className="space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <label className="text-[11px] font-semibold text-gray-600 dark:text-zinc-400">
+                                            Cloudflare Image Model
+                                        </label>
+                                        <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                            selectedCfMeta.supportsReferenceImages
+                                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                                : 'bg-amber-100 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+                                        }`}>
+                                            {selectedCfMeta.badge}
+                                        </span>
+                                    </div>
+                                    <select
+                                        value={cloudflareModel}
+                                        onChange={(e) => setCloudflareModel(e.target.value)}
+                                        className="w-full p-2 border rounded-md text-xs bg-white dark:bg-zinc-900 dark:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                    >
+                                        {CLOUDFLARE_IMAGE_MODELS.map(m => (
+                                            <option key={m.id} value={m.id}>
+                                                {m.label}
+                                            </option>
+                                        ))}
+                                    </select>
+                                    <p className="text-[11px] text-gray-500">
+                                        {selectedCfMeta.description}
+                                    </p>
+                                    <p className="text-[10px] text-amber-700 dark:text-amber-400">
+                                        Note: Cloudflare&apos;s free tier provides 10,000 neurons/day across your account. <strong>FLUX.2 [dev]</strong> consumes significantly more neurons per image than <strong>FLUX.2 [klein] 4B / 9B</strong>. &ldquo;Test Cloudflare&rdquo; checks auth without using neurons.
+                                    </p>
+                                </div>
+                            </div>
+                        )
+                    })()}
 
                     {/* Image Template Variables Helper */}
                     <div className="bg-indigo-50/50 dark:bg-indigo-950/20 p-2.5 rounded-lg border border-indigo-100 dark:border-indigo-900/30 text-xs">
@@ -559,106 +777,95 @@ export default function AiIntegrationPage() {
 
                     {/* The 4 Image Compartments */}
                     <div className="space-y-4">
-                        <h4 className="text-xs font-bold text-gray-700 dark:text-zinc-300 uppercase tracking-wide flex items-center gap-1.5">
-                            <Layers size={14} className="text-indigo-600" />
-                            4 Image Slots Instructions &amp; Prompts
-                        </h4>
-
-                        {/* Compartment 1: Main Cover Image */}
-                        <div className="border border-gray-200 dark:border-zinc-800 rounded-lg p-3 bg-white dark:bg-zinc-900 space-y-2">
-                            <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-gray-800 dark:text-zinc-200 flex items-center gap-1.5">
-                                    <span className="w-5 h-5 rounded-full bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 inline-flex items-center justify-center text-[11px]">1</span>
-                                    <span>Image 1: Main Cover Image (Pure White Studio)</span>
-                                    <span className="text-[10px] font-semibold bg-emerald-100 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 px-1.5 py-0.5 rounded">
-                                        100% Free / Daraz SEO
-                                    </span>
-                                </label>
-                                <span className="text-[10px] text-gray-400">{imagePrompts.slot1.length} chars</span>
-                            </div>
-                            <textarea
-                                value={imagePrompts.slot1}
-                                onChange={(e) => setImagePrompts(prev => ({ ...prev, slot1: e.target.value }))}
-                                rows={3}
-                                className="w-full p-2.5 border rounded-md text-xs font-mono bg-gray-50 dark:bg-zinc-800/50 dark:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-indigo-500 leading-relaxed"
-                                placeholder="Instruction for cover image..."
-                            />
-                            <p className="text-[10px] text-gray-500">
-                                Daraz requires a clean white background for search catalog thumbnails. This runs via fast background isolation + white canvas.
-                            </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold text-gray-700 dark:text-zinc-300 uppercase tracking-wide flex items-center gap-1.5">
+                                <Layers size={14} className="text-indigo-600" />
+                                4 Image Slots Mode (Free vs AI) &amp; Instructions
+                            </h4>
+                            <span className="text-[11px] text-gray-500">
+                                Active AI Engine:{' '}
+                                <strong className="text-indigo-600 dark:text-indigo-400">
+                                    {imageProvider === 'cloudflare'
+                                        ? `Cloudflare Workers AI · ${getCloudflareModelMeta(cloudflareModel).shortLabel}`
+                                        : imageProvider === 'gemini-imagen'
+                                            ? `Google Imagen 3 · ${getGeminiImageModelMeta(geminiImageModel).shortLabel}`
+                                            : 'Zero-Cost Studio Only'}
+                                </strong>
+                            </span>
                         </div>
 
-                        {/* Compartment 2: Side-by-Side / Multi-Angle */}
-                        <div className="border border-gray-200 dark:border-zinc-800 rounded-lg p-3 bg-white dark:bg-zinc-900 space-y-2">
-                            <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-gray-800 dark:text-zinc-200 flex items-center gap-1.5">
-                                    <span className="w-5 h-5 rounded-full bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 inline-flex items-center justify-center text-[11px]">2</span>
-                                    <span>Image 2: Product Side-by-Side / Multi-Angle View</span>
-                                    <span className="text-[10px] font-semibold bg-indigo-100 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-400 px-1.5 py-0.5 rounded">
-                                        AI Studio Angle
-                                    </span>
-                                </label>
-                                <span className="text-[10px] text-gray-400">{imagePrompts.slot2.length} chars</span>
-                            </div>
-                            <textarea
-                                value={imagePrompts.slot2}
-                                onChange={(e) => setImagePrompts(prev => ({ ...prev, slot2: e.target.value }))}
-                                rows={3}
-                                className="w-full p-2.5 border rounded-md text-xs font-mono bg-gray-50 dark:bg-zinc-800/50 dark:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-indigo-500 leading-relaxed"
-                                placeholder="Instruction for side-by-side / angle image..."
-                            />
-                            <p className="text-[10px] text-gray-500">
-                                Generates an angle profile or side-by-side presentation showing product depth and packaging details.
-                            </p>
-                        </div>
+                        {SLOT_CARD_METADATA.map((slotMeta) => {
+                            const slotMode = slotModes[slotMeta.key]
+                            const effectiveEngineLabel =
+                                imageProvider === 'cloudflare'
+                                    ? 'Cloudflare AI'
+                                    : imageProvider === 'gemini-imagen'
+                                        ? 'Google Imagen'
+                                        : 'Zero-Cost Fallback'
+                            return (
+                                <div key={slotMeta.key} className="border border-gray-200 dark:border-zinc-800 rounded-lg p-3 bg-white dark:bg-zinc-900 space-y-2">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <label className="text-xs font-bold text-gray-800 dark:text-zinc-200 flex items-center gap-1.5 flex-wrap">
+                                            <span className={`w-5 h-5 rounded-full inline-flex items-center justify-center text-[11px] ${slotMeta.circleClass}`}>
+                                                {slotMeta.num}
+                                            </span>
+                                            <span>{slotMeta.title}</span>
+                                            <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                                slotMode === 'free'
+                                                    ? 'bg-emerald-100 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400'
+                                                    : 'bg-indigo-100 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-400'
+                                            }`}>
+                                                {slotMode === 'free' ? 'Free (Local Studio)' : `AI (${effectiveEngineLabel})`}
+                                            </span>
+                                        </label>
 
-                        {/* Compartment 3: Refined Texture & Detail */}
-                        <div className="border border-gray-200 dark:border-zinc-800 rounded-lg p-3 bg-white dark:bg-zinc-900 space-y-2">
-                            <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-gray-800 dark:text-zinc-200 flex items-center gap-1.5">
-                                    <span className="w-5 h-5 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 inline-flex items-center justify-center text-[11px]">3</span>
-                                    <span>Image 3: Refined Texture &amp; Detail Image</span>
-                                    <span className="text-[10px] font-semibold bg-emerald-100 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 px-1.5 py-0.5 rounded">
-                                        100% Free / Sharp Filter
-                                    </span>
-                                </label>
-                                <span className="text-[10px] text-gray-400">{imagePrompts.slot3.length} chars</span>
-                            </div>
-                            <textarea
-                                value={imagePrompts.slot3}
-                                onChange={(e) => setImagePrompts(prev => ({ ...prev, slot3: e.target.value }))}
-                                rows={3}
-                                className="w-full p-2.5 border rounded-md text-xs font-mono bg-gray-50 dark:bg-zinc-800/50 dark:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-indigo-500 leading-relaxed"
-                                placeholder="Instruction for refined detail image..."
-                            />
-                            <p className="text-[10px] text-gray-500">
-                                Sharpens product textures, enhances color vibrancy, and provides high-contrast close-up clarity.
-                            </p>
-                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <div className="inline-flex rounded-md border border-gray-200 dark:border-zinc-700 bg-gray-100 dark:bg-zinc-800 p-0.5">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setSlotModes(prev => ({ ...prev, [slotMeta.key]: 'free' }))}
+                                                    className={`px-2.5 py-0.5 text-[11px] font-semibold rounded transition-all cursor-pointer ${
+                                                        slotMode === 'free'
+                                                            ? 'bg-emerald-600 text-white shadow-xs'
+                                                            : 'text-gray-600 dark:text-zinc-400 hover:text-gray-900'
+                                                    }`}
+                                                >
+                                                    Free
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setSlotModes(prev => ({ ...prev, [slotMeta.key]: 'ai' }))}
+                                                    className={`px-2.5 py-0.5 text-[11px] font-semibold rounded transition-all cursor-pointer ${
+                                                        slotMode === 'ai'
+                                                            ? 'bg-indigo-600 text-white shadow-xs'
+                                                            : 'text-gray-600 dark:text-zinc-400 hover:text-gray-900'
+                                                    }`}
+                                                >
+                                                    AI
+                                                </button>
+                                            </div>
+                                            <span className="text-[10px] text-gray-400">{imagePrompts[slotMeta.key].length} chars</span>
+                                        </div>
+                                    </div>
 
-                        {/* Compartment 4: Product Use-Case / Lifestyle */}
-                        <div className="border border-gray-200 dark:border-zinc-800 rounded-lg p-3 bg-white dark:bg-zinc-900 space-y-2">
-                            <div className="flex items-center justify-between">
-                                <label className="text-xs font-bold text-gray-800 dark:text-zinc-200 flex items-center gap-1.5">
-                                    <span className="w-5 h-5 rounded-full bg-purple-100 dark:bg-purple-900/50 text-purple-700 dark:text-purple-300 inline-flex items-center justify-center text-[11px]">4</span>
-                                    <span>Image 4: Product Use-Case &amp; Lifestyle Scene</span>
-                                    <span className="text-[10px] font-semibold bg-purple-100 dark:bg-purple-950/30 text-purple-700 dark:text-purple-400 px-1.5 py-0.5 rounded">
-                                        Generative AI Lifestyle
-                                    </span>
-                                </label>
-                                <span className="text-[10px] text-gray-400">{imagePrompts.slot4.length} chars</span>
-                            </div>
-                            <textarea
-                                value={imagePrompts.slot4}
-                                onChange={(e) => setImagePrompts(prev => ({ ...prev, slot4: e.target.value }))}
-                                rows={3}
-                                className="w-full p-2.5 border rounded-md text-xs font-mono bg-gray-50 dark:bg-zinc-800/50 dark:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-indigo-500 leading-relaxed"
-                                placeholder="Instruction for lifestyle use-case image..."
-                            />
-                            <p className="text-[10px] text-gray-500">
-                                Places the product in real-world everyday use (kitchen, desk, living room, gym) based on the category.
-                            </p>
-                        </div>
+                                    <textarea
+                                        value={imagePrompts[slotMeta.key]}
+                                        onChange={(e) => setImagePrompts(prev => ({ ...prev, [slotMeta.key]: e.target.value }))}
+                                        rows={3}
+                                        className="w-full p-2.5 border rounded-md text-xs font-mono bg-gray-50 dark:bg-zinc-800/50 dark:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-indigo-500 leading-relaxed"
+                                        placeholder={slotMeta.placeholder}
+                                    />
+                                    <p className="text-[10px] text-gray-500">
+                                        {slotMode === 'free' ? slotMeta.freeDesc : slotMeta.aiDesc}
+                                        {slotMode === 'ai' && imageProvider === 'zero-cost' && (
+                                            <span className="text-amber-600 dark:text-amber-400 font-semibold ml-1">
+                                                (Note: Global engine is set to Zero-Cost Studio Only, so this slot will use Free mode until an AI engine is chosen above.)
+                                            </span>
+                                        )}
+                                    </p>
+                                </div>
+                            )
+                        })}
                     </div>
                 </CardContent>
             </Card>

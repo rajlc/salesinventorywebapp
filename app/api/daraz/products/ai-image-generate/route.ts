@@ -2,7 +2,16 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
 import sharp from 'sharp'
 import axios from 'axios'
-import { DEFAULT_IMAGE_PROMPTS } from '@/lib/daraz/image-studio-constants'
+import {
+    DEFAULT_CLOUDFLARE_IMAGE_MODEL,
+    DEFAULT_GEMINI_IMAGE_MODEL,
+    DEFAULT_IMAGE_PROMPTS,
+    getCloudflareModelMeta,
+    normalizeSlotModes,
+    type SlotModesConfig,
+} from '@/lib/daraz/image-studio-constants'
+
+export const maxDuration = 60
 
 // Helper: Download image buffer from URL or base64
 async function getImageBuffer(urlOrBase64: string): Promise<Buffer> {
@@ -234,43 +243,297 @@ async function generateLifestyleImage(subjectBuffer: Buffer, isCutout: boolean):
         .toBuffer()
 }
 
-// ── Call Google Gemini Image Generation API ──────────────────────────────────
-async function callGoogleImagen(promptText: string, apiKey: string): Promise<Buffer | null> {
-    const modelsToTry = ['gemini-2.5-flash-image', 'gemini-3.1-flash-image']
-    for (const modelName of modelsToTry) {
-        try {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`
-            const res = await axios.post(
-                url,
-                {
-                    contents: [{ parts: [{ text: promptText }] }],
-                    generationConfig: {
-                        responseModalities: ['TEXT', 'IMAGE']
-                    }
-                },
-                {
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'x-goog-api-key': apiKey
-                    },
-                    timeout: 30000
-                }
-            )
+const SLOT_STORAGE_PREFIX: Record<number, string> = {
+    1: 'daraz_prod_white_cover',
+    2: 'daraz_prod_perspective_view',
+    3: 'daraz_prod_texture_detail',
+    4: 'daraz_prod_studio_showcase',
+}
 
-            const parts = res.data?.candidates?.[0]?.content?.parts || []
-            const imgPart = parts.find((p: any) => p.inlineData?.data)
-            if (imgPart?.inlineData?.data) {
-                return Buffer.from(imgPart.inlineData.data, 'base64')
-            }
-        } catch (err: any) {
-            const status = err.response?.status
-            const msg = err.response?.data?.error?.message || err.message
-            console.warn(`[AIStudio-Imagen] ${modelName} notice (${status || 'err'}):`, msg?.slice(0, 140))
-            // If 429 quota exceeded on free tier, break early instead of retrying second model
-            if (status === 429) break
+const FREE_SLOT_GENERATORS: Record<number, (buf: Buffer, isCutout: boolean) => Promise<Buffer>> = {
+    1: generateCoverImage,
+    2: generateSideBySideImage,
+    3: generateRefinedImage,
+    4: generateLifestyleImage,
+}
+
+// Normalize any generated AI image buffer into Daraz-ready 1000x1000 JPEG
+async function normalizeAiOutputBuffer(buf: Buffer): Promise<Buffer> {
+    return sharp(buf)
+        .rotate()
+        .resize(1000, 1000, { fit: 'cover' })
+        .jpeg({ quality: 94 })
+        .toBuffer()
+}
+
+// Prepare product reference JPEG buffers (flatten alpha onto white so backgrounds don't turn black)
+async function prepareReferenceJpegs(buffers: Buffer[], maxDimension: number): Promise<Buffer[]> {
+    const out: Buffer[] = []
+    for (const buf of buffers.slice(0, 4)) {
+        try {
+            const jpeg = await sharp(buf)
+                .rotate()
+                .flatten({ background: '#ffffff' })
+                .resize({ width: maxDimension, height: maxDimension, fit: 'inside', withoutEnlargement: true })
+                .jpeg({ quality: 88 })
+                .toBuffer()
+            out.push(jpeg)
+        } catch {
+            // Skip unreadable reference image
         }
     }
-    return null
+    return out
+}
+
+function buildProductAwarePrompt(
+    instruction: string,
+    refCount: number,
+    provider: 'cloudflare' | 'gemini-imagen'
+): string {
+    if (refCount <= 0) return instruction
+    if (provider === 'cloudflare') {
+        const refHint = refCount > 1
+            ? `Use input_image_0 as the primary product reference (and input_image_1..${refCount - 1} for extra product angles).`
+            : 'Use input_image_0 as the exact uploaded product reference.'
+        return (
+            `${refHint} Preserve the exact product identity, shape, colors, materials, labels, and details from the reference photo(s). ` +
+            'Generate the final image strictly following this instruction:\n\n' +
+            instruction
+        )
+    }
+    return (
+        'First inspect the attached product reference image(s) carefully and preserve the exact product identity, shape, colors, materials, labels, and details. ' +
+        'Then generate the final studio photograph strictly following this instruction:\n\n' +
+        instruction
+    )
+}
+
+interface ImageSettingsRecord {
+    inheritGeminiKey?: boolean
+    apiKey?: string
+}
+
+interface AiSettingsRecord {
+    provider?: string
+    apiKey?: string
+    geminiApiKey?: string
+    geminiApiKeys?: unknown[]
+}
+
+function collectGeminiApiKeys(imgSettings: ImageSettingsRecord, aiSettings?: AiSettingsRecord | null): string[] {
+    const inheritKey = imgSettings.inheritGeminiKey !== false
+    const candidates: string[] = []
+    if (inheritKey) {
+        if (Array.isArray(aiSettings?.geminiApiKeys)) {
+            for (const k of aiSettings.geminiApiKeys) {
+                if (typeof k === 'string' && k.trim()) candidates.push(k.trim())
+            }
+        }
+        if (typeof aiSettings?.geminiApiKey === 'string' && aiSettings.geminiApiKey.trim()) {
+            candidates.push(aiSettings.geminiApiKey.trim())
+        }
+        // Only treat aiSettings.apiKey as a Gemini key if it is not an OpenAI sk- key
+        if (
+            typeof aiSettings?.apiKey === 'string' &&
+            aiSettings.apiKey.trim() &&
+            !aiSettings.apiKey.trim().startsWith('sk-') &&
+            aiSettings?.provider !== 'openai'
+        ) {
+            candidates.push(aiSettings.apiKey.trim())
+        }
+    } else if (typeof imgSettings?.apiKey === 'string' && imgSettings.apiKey.trim()) {
+        candidates.push(imgSettings.apiKey.trim())
+    }
+    if (process.env.GEMINI_API_KEY) {
+        candidates.push(process.env.GEMINI_API_KEY.trim())
+    }
+    return Array.from(new Set(candidates.filter(Boolean)))
+}
+
+// ── Call Google Gemini Image Generation API (with product reference photos) ───
+async function callGoogleImagen(
+    promptText: string,
+    referenceBuffers: Buffer[],
+    apiKeys: string[],
+    preferredModel: string
+): Promise<{ buffer: Buffer | null; modelUsed?: string; error?: string }> {
+    const defaultModels = [
+        'gemini-2.5-flash-image',
+        'gemini-3.1-flash-image',
+        'gemini-3.1-flash-lite-image',
+    ]
+    const modelsToTry = preferredModel && preferredModel !== 'auto'
+        ? Array.from(new Set([preferredModel, ...defaultModels]))
+        : defaultModels
+
+    const refJpegs = await prepareReferenceJpegs(referenceBuffers, 1024)
+    const fullPrompt = buildProductAwarePrompt(promptText, refJpegs.length, 'gemini-imagen')
+    const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [
+        ...refJpegs.map((buf) => ({
+            inlineData: {
+                mimeType: 'image/jpeg',
+                data: buf.toString('base64'),
+            },
+        })),
+        { text: fullPrompt },
+    ]
+
+    let lastError = 'No image returned by Gemini'
+    for (const apiKey of apiKeys) {
+        for (const modelName of modelsToTry) {
+            try {
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`
+                const res = await axios.post(
+                    url,
+                    {
+                        contents: [{ parts }],
+                        generationConfig: {
+                            responseModalities: ['TEXT', 'IMAGE']
+                        }
+                    },
+                    {
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'x-goog-api-key': apiKey
+                        },
+                        timeout: 45000
+                    }
+                )
+
+                const resParts: Array<{ inlineData?: { data?: string } }> = res.data?.candidates?.[0]?.content?.parts || []
+                const imgPart = resParts.find((p) => p.inlineData?.data)
+                if (imgPart?.inlineData?.data) {
+                    const rawBuf = Buffer.from(imgPart.inlineData.data, 'base64')
+                    return { buffer: await normalizeAiOutputBuffer(rawBuf), modelUsed: modelName }
+                }
+                lastError = `${modelName}: Model returned text without an image`
+            } catch (err: unknown) {
+                const axiosErr = err as { response?: { status?: number; data?: { error?: { message?: string } } }; message?: string }
+                const status = axiosErr.response?.status
+                const msg = axiosErr.response?.data?.error?.message || axiosErr.message || 'Unknown error'
+                lastError = `${modelName}: ${msg.slice(0, 160)}`
+                console.warn(`[AIStudio-Imagen] ${modelName} notice (${status || 'err'}):`, msg.slice(0, 160))
+                // On 401/403 invalid key, skip remaining models for this key and fail over to next key
+                if (status === 401 || status === 403) break
+            }
+        }
+    }
+    return { buffer: null, error: lastError }
+}
+
+// ── Call Cloudflare Workers AI Image Generation API ──────────────────────────
+async function callCloudflareWorkersAi(
+    promptText: string,
+    referenceBuffers: Buffer[],
+    config: { accountId: string; apiToken: string; modelId: string; productName: string; categoryPath: string }
+): Promise<{ buffer: Buffer | null; error?: string }> {
+    const { accountId, apiToken, modelId, productName, categoryPath } = config
+    if (!accountId || !apiToken) {
+        return { buffer: null, error: 'Missing Cloudflare Account ID or API Token in AI Integration settings' }
+    }
+
+    const modelMeta = getCloudflareModelMeta(modelId)
+    const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${modelId}`
+
+    try {
+        let res: Response
+
+        if (modelMeta.isMultipart) {
+            const refJpegs = modelMeta.supportsReferenceImages
+                ? await prepareReferenceJpegs(referenceBuffers, 512)
+                : []
+            const fullPrompt = buildProductAwarePrompt(promptText, refJpegs.length, 'cloudflare')
+
+            const form = new FormData()
+            form.append('prompt', fullPrompt)
+            form.append('width', '1024')
+            form.append('height', '1024')
+            if (modelMeta.supportsSteps && modelMeta.defaultSteps) {
+                form.append('steps', String(modelMeta.defaultSteps))
+            }
+            refJpegs.forEach((buf, idx) => {
+                form.append(
+                    `input_image_${idx}`,
+                    new Blob([new Uint8Array(buf)], { type: 'image/jpeg' }),
+                    `product_${idx}.jpg`
+                )
+            })
+
+            res = await fetch(endpoint, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${apiToken}`,
+                },
+                body: form,
+                signal: AbortSignal.timeout(55000),
+            })
+        } else {
+            const needsProductContext =
+                productName &&
+                !promptText.toLowerCase().includes(productName.toLowerCase())
+            const textPrompt = needsProductContext
+                ? `Product: ${productName} (${categoryPath}).\n\n${promptText}`
+                : promptText
+
+            const payload: Record<string, string | number> = { prompt: textPrompt }
+            if (modelMeta.supportsSteps && modelMeta.defaultSteps) {
+                payload.steps = modelMeta.defaultSteps
+            }
+            if (modelId.includes('leonardo')) {
+                payload.width = 1024
+                payload.height = 1024
+            }
+
+            res = await fetch(endpoint, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${apiToken}`,
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(55000),
+            })
+        }
+
+        const contentType = res.headers.get('content-type') || ''
+        if (!res.ok) {
+            const errBody = await res.text().catch(() => '')
+            let errMsg = `HTTP ${res.status}`
+            let errCode: number | undefined
+            try {
+                const parsed = JSON.parse(errBody)
+                errCode = parsed?.errors?.[0]?.code
+                errMsg = parsed?.errors?.[0]?.message || parsed?.error || errMsg
+            } catch {
+                if (errBody) errMsg = errBody.slice(0, 160)
+            }
+            if (res.status === 429 || errCode === 4006) {
+                return {
+                    buffer: null,
+                    error: `Cloudflare (${modelMeta.shortLabel}): Daily free limit of 10,000 neurons reached (${errMsg}). Switch to Google Imagen 3, try FLUX.2 [klein] 4B after daily reset, or upgrade Cloudflare Workers Paid plan.`
+                }
+            }
+            return { buffer: null, error: `Cloudflare (${modelMeta.shortLabel}): ${errMsg}` }
+        }
+
+        if (contentType.startsWith('image/')) {
+            const rawBuf = Buffer.from(await res.arrayBuffer())
+            return { buffer: await normalizeAiOutputBuffer(rawBuf) }
+        }
+
+        const json = await res.json().catch(() => null)
+        const base64Image = json?.result?.image || json?.image
+        if (typeof base64Image === 'string' && base64Image.length > 0) {
+            const cleanBase64 = base64Image.replace(/^data:image\/\w+;base64,/, '')
+            const rawBuf = Buffer.from(cleanBase64, 'base64')
+            return { buffer: await normalizeAiOutputBuffer(rawBuf) }
+        }
+
+        const apiErr = json?.errors?.[0]?.message || 'Cloudflare returned no image data'
+        return { buffer: null, error: apiErr }
+    } catch (err: any) {
+        return { buffer: null, error: `Cloudflare request failed: ${err?.message || 'Unknown error'}` }
+    }
 }
 
 export async function POST(req: NextRequest) {
@@ -278,6 +541,7 @@ export async function POST(req: NextRequest) {
         const body = await req.json()
         const {
             rawImageUrl,
+            rawImages = [],
             cutoutBase64,
             productName = 'Product',
             categoryPath = 'E-commerce Item',
@@ -285,8 +549,8 @@ export async function POST(req: NextRequest) {
             selectedSlots = [1, 2, 3, 4]
         } = body
 
-        if (!rawImageUrl && !cutoutBase64) {
-            return NextResponse.json({ error: 'rawImageUrl or cutoutBase64 is required' }, { status: 400 })
+        if (!rawImageUrl && !cutoutBase64 && (!Array.isArray(rawImages) || rawImages.length === 0)) {
+            return NextResponse.json({ error: 'rawImageUrl, rawImages, or cutoutBase64 is required' }, { status: 400 })
         }
 
         const supabase = await createAdminClient()
@@ -307,16 +571,25 @@ export async function POST(req: NextRequest) {
 
         const imgSettings = imgRow?.value || {}
         const provider = imgSettings.provider || 'gemini-imagen'
-        const inheritKey = imgSettings.inheritGeminiKey !== false
-        const geminiApiKey = inheritKey 
-            ? (aiRow?.value?.geminiApiKey || aiRow?.value?.apiKey || process.env.GEMINI_API_KEY || '')
-            : (imgSettings.apiKey || process.env.GEMINI_API_KEY || '')
+        const geminiApiKeys = collectGeminiApiKeys(imgSettings, aiRow?.value)
+        const geminiImageModel = imgSettings.geminiImageModel || DEFAULT_GEMINI_IMAGE_MODEL
 
-        const prompts = {
-            slot1: imgSettings.prompts?.slot1 || DEFAULT_IMAGE_PROMPTS.slot1,
-            slot2: imgSettings.prompts?.slot2 || DEFAULT_IMAGE_PROMPTS.slot2,
-            slot3: imgSettings.prompts?.slot3 || DEFAULT_IMAGE_PROMPTS.slot3,
-            slot4: imgSettings.prompts?.slot4 || DEFAULT_IMAGE_PROMPTS.slot4,
+        const cloudflareAccountId = (imgSettings.cloudflareAccountId || process.env.CLOUDFLARE_ACCOUNT_ID || '').trim()
+        const cloudflareApiToken = (
+            imgSettings.cloudflareApiToken ||
+            (provider === 'cloudflare' ? imgSettings.apiKey : '') ||
+            process.env.CLOUDFLARE_API_TOKEN ||
+            ''
+        ).trim()
+        const cloudflareModel = imgSettings.cloudflareModel || DEFAULT_CLOUDFLARE_IMAGE_MODEL
+
+        const slotModes: SlotModesConfig = normalizeSlotModes(imgSettings.slotModes)
+
+        const prompts: Record<number, string> = {
+            1: imgSettings.prompts?.slot1 || DEFAULT_IMAGE_PROMPTS.slot1,
+            2: imgSettings.prompts?.slot2 || DEFAULT_IMAGE_PROMPTS.slot2,
+            3: imgSettings.prompts?.slot3 || DEFAULT_IMAGE_PROMPTS.slot3,
+            4: imgSettings.prompts?.slot4 || DEFAULT_IMAGE_PROMPTS.slot4,
         }
 
         const interpolate = (template: string) => {
@@ -326,7 +599,7 @@ export async function POST(req: NextRequest) {
                 .replace(/\{price\}/g, String(price || ''))
         }
 
-        // Determine subject buffer: prefer transparent cutout if available
+        // Determine subject buffer for Free/Sharp compositing: prefer transparent cutout
         let subjectBuffer: Buffer
         let isCutout = false
 
@@ -334,60 +607,124 @@ export async function POST(req: NextRequest) {
             subjectBuffer = await getImageBuffer(cutoutBase64)
             isCutout = true
         } else {
-            subjectBuffer = await getImageBuffer(rawImageUrl)
+            subjectBuffer = await getImageBuffer(rawImageUrl || rawImages[0])
+        }
+
+        // Gather unique raw product images (up to 4) as AI reference inputs, keeping selected rawImageUrl first
+        // and excluding previously generated studio outputs from extra reference slots.
+        const needsAiForAnySlot = selectedSlots.some((slot: number) => {
+            const key = `slot${slot}` as keyof SlotModesConfig
+            return slotModes[key] === 'ai' && provider !== 'zero-cost'
+        })
+
+        const referenceBuffers: Buffer[] = []
+        if (needsAiForAnySlot) {
+            const isValidUrl = (u: unknown): u is string =>
+                typeof u === 'string' && u.trim().length > 0 && u !== '/placeholder.png'
+            const extraRawUrls = (Array.isArray(rawImages) ? rawImages : [])
+                .filter(isValidUrl)
+                .filter(u => !u.includes('daraz_prod_'))
+            const candidateUrls = Array.from(
+                new Set([
+                    ...(isValidUrl(rawImageUrl) ? [rawImageUrl] : []),
+                    ...extraRawUrls,
+                ])
+            ).slice(0, 4)
+
+            for (const url of candidateUrls) {
+                try {
+                    referenceBuffers.push(await getImageBuffer(url))
+                } catch {
+                    // Skip unreachable image URL
+                }
+            }
+            if (referenceBuffers.length === 0) {
+                referenceBuffers.push(subjectBuffer)
+            }
         }
 
         const results: Record<number, string> = {}
+        const slotEngines: Record<number, string> = {}
+        const warnings: Record<number, string> = {}
 
-        // Process requested slots in parallel
+        // Process requested slots in parallel using unified per-slot routing
         await Promise.all(
             selectedSlots.map(async (slot: number) => {
+                const freeGenerator = FREE_SLOT_GENERATORS[slot]
+                const storagePrefix = SLOT_STORAGE_PREFIX[slot]
+                if (!freeGenerator || !storagePrefix) return
+
                 try {
-                    if (slot === 1) {
-                        // Slot 1: Pure White Studio Cover Image
-                        const coverBuf = await generateCoverImage(subjectBuffer, isCutout)
-                        results[1] = await uploadToStorage(supabase, coverBuf, 'daraz_prod_white_cover')
-                    } else if (slot === 2) {
-                        // Slot 2: Side-by-Side / Multi-Angle View
-                        let slot2Buf: Buffer | null = null
-                        if (provider === 'gemini-imagen' && geminiApiKey) {
-                            const prompt2 = interpolate(prompts.slot2)
-                            slot2Buf = await callGoogleImagen(prompt2, geminiApiKey)
-                        }
+                    const modeKey = `slot${slot}` as keyof SlotModesConfig
+                    const slotMode = slotModes[modeKey] || 'free'
+                    const useAi = slotMode === 'ai' && provider !== 'zero-cost'
 
-                        if (!slot2Buf) {
-                            slot2Buf = await generateSideBySideImage(subjectBuffer, isCutout)
-                        }
+                    let outBuffer: Buffer | null = null
 
-                        results[2] = await uploadToStorage(supabase, slot2Buf, 'daraz_prod_perspective_view')
-                    } else if (slot === 3) {
-                        // Slot 3: Refined Texture & Macro Detail
-                        const detailBuf = await generateRefinedImage(subjectBuffer, isCutout)
-                        results[3] = await uploadToStorage(supabase, detailBuf, 'daraz_prod_texture_detail')
-                    } else if (slot === 4) {
-                        // Slot 4: Modern Studio Pedestal / Lifestyle Scene
-                        let slot4Buf: Buffer | null = null
-                        if (provider === 'gemini-imagen' && geminiApiKey) {
-                            const prompt4 = interpolate(prompts.slot4)
-                            slot4Buf = await callGoogleImagen(prompt4, geminiApiKey)
+                    if (useAi) {
+                        const slotPrompt = interpolate(prompts[slot])
+                        if (provider === 'cloudflare') {
+                            const cfRes = await callCloudflareWorkersAi(slotPrompt, referenceBuffers, {
+                                accountId: cloudflareAccountId,
+                                apiToken: cloudflareApiToken,
+                                modelId: cloudflareModel,
+                                productName,
+                                categoryPath,
+                            })
+                            if (cfRes.buffer) {
+                                outBuffer = cfRes.buffer
+                                slotEngines[slot] = `cloudflare:${cloudflareModel}`
+                            } else if (cfRes.error) {
+                                warnings[slot] = cfRes.error
+                            }
+                        } else if (provider === 'gemini-imagen') {
+                            if (geminiApiKeys.length === 0) {
+                                warnings[slot] = 'Missing Google Gemini API Key in Settings > AI Integration'
+                            } else {
+                                const imgRes = await callGoogleImagen(
+                                    slotPrompt,
+                                    referenceBuffers,
+                                    geminiApiKeys,
+                                    geminiImageModel
+                                )
+                                if (imgRes.buffer) {
+                                    outBuffer = imgRes.buffer
+                                    slotEngines[slot] = `gemini-imagen:${imgRes.modelUsed || geminiImageModel}`
+                                } else if (imgRes.error) {
+                                    warnings[slot] = imgRes.error
+                                }
+                            }
                         }
-
-                        if (!slot4Buf) {
-                            slot4Buf = await generateLifestyleImage(subjectBuffer, isCutout)
-                        }
-
-                        results[4] = await uploadToStorage(supabase, slot4Buf, 'daraz_prod_studio_showcase')
                     }
+
+                    if (!outBuffer) {
+                        outBuffer = await freeGenerator(subjectBuffer, isCutout)
+                        slotEngines[slot] = useAi ? 'free-fallback' : 'free'
+                    }
+
+                    results[slot] = await uploadToStorage(supabase, outBuffer, storagePrefix)
                 } catch (err: any) {
                     console.error(`[AIStudio] Error processing slot ${slot}:`, err.message)
+                    warnings[slot] = err.message
                 }
             })
         )
 
+        const activeModel =
+            provider === 'cloudflare'
+                ? cloudflareModel
+                : provider === 'gemini-imagen'
+                    ? geminiImageModel
+                    : 'zero-cost'
+
         return NextResponse.json({
             success: true,
             results,
-            count: Object.keys(results).length
+            count: Object.keys(results).length,
+            provider,
+            model: activeModel,
+            slotEngines,
+            warnings,
         })
     } catch (error: any) {
         console.error('[AIStudio] Generation endpoint failed:', error.message)

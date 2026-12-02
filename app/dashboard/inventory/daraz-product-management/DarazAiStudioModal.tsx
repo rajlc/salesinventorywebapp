@@ -1,11 +1,21 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import {
-    Sparkles, X, Check, Loader2, Download, RefreshCw, Eye,
-    Layers, Wand2, Camera, CheckCircle2, AlertCircle, Maximize2,
-    SlidersHorizontal, ArrowRight, ShieldCheck
+    Sparkles, X, Loader2, Download, RefreshCw,
+    Wand2, Camera, CheckCircle2, AlertCircle, Maximize2,
+    ShieldCheck
 } from 'lucide-react'
+import {
+    DEFAULT_CLOUDFLARE_IMAGE_MODEL,
+    DEFAULT_GEMINI_IMAGE_MODEL,
+    DEFAULT_IMAGE_PROMPTS,
+    DEFAULT_SLOT_MODES,
+    getCloudflareModelMeta,
+    getGeminiImageModelMeta,
+    normalizeSlotModes,
+    type SlotModesConfig,
+} from '@/lib/daraz/image-studio-constants'
 
 export interface DarazAiStudioModalProps {
     isOpen: boolean
@@ -87,10 +97,112 @@ export default function DarazAiStudioModal({
     const [isApplying, setIsApplying] = useState<boolean>(false)
     const [lightboxUrl, setLightboxUrl] = useState<string | null>(null)
     const [cachedCutoutBase64, setCachedCutoutBase64] = useState<string | null>(null)
+    const [activeProvider, setActiveProvider] = useState<'gemini-imagen' | 'cloudflare' | 'zero-cost'>('gemini-imagen')
+    const [cloudflareModel, setCloudflareModel] = useState<string>(DEFAULT_CLOUDFLARE_IMAGE_MODEL)
+    const [geminiImageModel, setGeminiImageModel] = useState<string>(DEFAULT_GEMINI_IMAGE_MODEL)
+    const [slotModes, setSlotModes] = useState<SlotModesConfig>(DEFAULT_SLOT_MODES)
+    const [slotPrompts, setSlotPrompts] = useState<Record<number, string>>({
+        1: DEFAULT_IMAGE_PROMPTS.slot1,
+        2: DEFAULT_IMAGE_PROMPTS.slot2,
+        3: DEFAULT_IMAGE_PROMPTS.slot3,
+        4: DEFAULT_IMAGE_PROMPTS.slot4,
+    })
+    const [slotEngines, setSlotEngines] = useState<Record<number, string>>({})
+    const [generationWarnings, setGenerationWarnings] = useState<Record<number, string>>({})
+
+    useEffect(() => {
+        if (!isOpen) return
+        let cancelled = false
+        fetch('/api/settings/ai-integration')
+            .then(r => r.json())
+            .then(data => {
+                if (cancelled || !data?.imageSettings) return
+                const img = data.imageSettings
+                if (img.provider) setActiveProvider(img.provider)
+                if (img.cloudflareModel) setCloudflareModel(img.cloudflareModel)
+                if (img.geminiImageModel) setGeminiImageModel(img.geminiImageModel)
+                if (img.slotModes) {
+                    setSlotModes(normalizeSlotModes(img.slotModes))
+                }
+                if (img.prompts) {
+                    setSlotPrompts({
+                        1: img.prompts.slot1 || DEFAULT_IMAGE_PROMPTS.slot1,
+                        2: img.prompts.slot2 || DEFAULT_IMAGE_PROMPTS.slot2,
+                        3: img.prompts.slot3 || DEFAULT_IMAGE_PROMPTS.slot3,
+                        4: img.prompts.slot4 || DEFAULT_IMAGE_PROMPTS.slot4,
+                    })
+                }
+            })
+            .catch(() => {})
+        return () => { cancelled = true }
+    }, [isOpen])
 
     if (!isOpen) return null
 
     const currentRawUrl = rawImages[selectedRawImageIdx] || rawImages[0] || '/placeholder.png'
+
+    const isSlotConfiguredFree = (slotId: number) => {
+        const key = `slot${slotId}` as keyof SlotModesConfig
+        return activeProvider === 'zero-cost' || slotModes[key] === 'free'
+    }
+
+    const activeEngineDisplayName =
+        activeProvider === 'cloudflare'
+            ? 'Cloudflare AI'
+            : activeProvider === 'gemini-imagen'
+                ? 'Google Imagen 3'
+                : 'Zero-Cost Only'
+
+    const activeModelShortLabel =
+        activeProvider === 'cloudflare'
+            ? getCloudflareModelMeta(cloudflareModel).shortLabel
+            : activeProvider === 'gemini-imagen'
+                ? getGeminiImageModelMeta(geminiImageModel).shortLabel
+                : 'Local Studio'
+
+    const configuredFreeIds = [1, 2, 3, 4].filter(id => isSlotConfiguredFree(id))
+
+    const getPreviewBadgeInfo = (slotId: number) => {
+        const engine = slotEngines[slotId]
+        if (engine === 'free-fallback') {
+            return {
+                label: 'Fallback · Local',
+                className: 'bg-amber-100 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 border-amber-300 dark:border-amber-700',
+                isFallback: true,
+            }
+        }
+        if (engine === 'free') {
+            return {
+                label: 'Free · Local',
+                className: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
+                isFallback: false,
+            }
+        }
+        if (typeof engine === 'string' && engine.startsWith('cloudflare:')) {
+            const cfId = engine.slice('cloudflare:'.length)
+            return {
+                label: `AI · ${getCloudflareModelMeta(cfId).shortLabel}`,
+                className: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800',
+                isFallback: false,
+            }
+        }
+        if (typeof engine === 'string' && engine.startsWith('gemini-imagen')) {
+            const gmId = engine.includes(':') ? engine.split(':')[1] : geminiImageModel
+            return {
+                label: `AI · ${getGeminiImageModelMeta(gmId).shortLabel}`,
+                className: 'bg-purple-100 text-purple-800 dark:bg-purple-950/40 dark:text-purple-300 border-purple-200 dark:border-purple-800',
+                isFallback: false,
+            }
+        }
+        const isFree = isSlotConfiguredFree(slotId)
+        return {
+            label: isFree ? 'Free · Local' : `AI · ${activeModelShortLabel}`,
+            className: isFree
+                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                : 'bg-purple-100 text-purple-800 dark:bg-purple-950/40 dark:text-purple-300 border-purple-200 dark:border-purple-800',
+            isFallback: false,
+        }
+    }
 
     // ── Selection helpers ────────────────────────────────────────────────────
     const toggleSlot = (id: number) => {
@@ -101,8 +213,10 @@ export default function DarazAiStudioModal({
 
     const selectPreset = (type: 'all' | 'free' | 'cover') => {
         if (type === 'all') setSelectedSlots([1, 2, 3, 4])
-        else if (type === 'free') setSelectedSlots([1, 3])
-        else if (type === 'cover') setSelectedSlots([1])
+        else if (type === 'free') {
+            const freeIds = [1, 2, 3, 4].filter(id => isSlotConfiguredFree(id))
+            setSelectedSlots(freeIds.length > 0 ? freeIds : [1, 3])
+        } else if (type === 'cover') setSelectedSlots([1])
     }
 
     // ── Main Generation ──────────────────────────────────────────────────────
@@ -118,13 +232,29 @@ export default function DarazAiStudioModal({
         }
 
         setStep('generating')
-        setStatusMessage('Isolating product & removing background clutter...')
+        const hasFreeSlotSelected = selectedSlots.some(id => isSlotConfiguredFree(id))
+        const hasAiSlotSelected = selectedSlots.some(id => !isSlotConfiguredFree(id))
 
         let activeCutout = cachedCutoutBase64
-        if (!activeCutout) {
+        if (hasFreeSlotSelected && !activeCutout) {
+            setStatusMessage('Isolating product & removing background clutter...')
             try {
+                let bgInput: string | Blob = currentRawUrl
+                if (currentRawUrl.startsWith('http://') || currentRawUrl.startsWith('https://')) {
+                    try {
+                        const directRes = await fetch(currentRawUrl)
+                        if (!directRes.ok) throw new Error(`HTTP ${directRes.status}`)
+                        bgInput = await directRes.blob()
+                    } catch {
+                        const proxyRes = await fetch(`/api/daraz/image-proxy?url=${encodeURIComponent(currentRawUrl)}`)
+                        if (proxyRes.ok) {
+                            bgInput = await proxyRes.blob()
+                        }
+                    }
+                }
+
                 const { removeBackground } = await import('@imgly/background-removal')
-                const blob = await removeBackground(currentRawUrl, {
+                const blob = await removeBackground(bgInput, {
                     progress: (key: string) => {
                         if (key.includes('fetch')) {
                             setStatusMessage('Loading AI isolation model (first run)...')
@@ -144,7 +274,11 @@ export default function DarazAiStudioModal({
             }
         }
 
-        setStatusMessage('Compositing 1000×1000 studio white cover & scenes...')
+        setStatusMessage(
+            hasAiSlotSelected
+                ? `Generating via ${activeEngineDisplayName} (${activeModelShortLabel})...`
+                : 'Compositing 1000×1000 studio white cover & scenes...'
+        )
 
         try {
             const res = await fetch('/api/daraz/products/ai-image-generate', {
@@ -152,6 +286,7 @@ export default function DarazAiStudioModal({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     rawImageUrl: currentRawUrl,
+                    rawImages,
                     cutoutBase64: activeCutout,
                     productName,
                     categoryPath,
@@ -166,8 +301,12 @@ export default function DarazAiStudioModal({
             }
 
             setGeneratedResults(data.results || {})
-            // Pre-select all successfully returned slots for approval
-            const returnedSlots = Object.keys(data.results || {}).map(Number)
+            setSlotEngines(data.slotEngines || {})
+            setGenerationWarnings(data.warnings || {})
+            // Pre-select slots that succeeded in their configured mode (do not auto-approve silent fallbacks)
+            const returnedSlots = Object.keys(data.results || {})
+                .map(Number)
+                .filter(id => data.slotEngines?.[id] !== 'free-fallback')
             setApprovedSlots(new Set(returnedSlots))
             setStep('preview')
         } catch (err: any) {
@@ -186,6 +325,7 @@ export default function DarazAiStudioModal({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     rawImageUrl: currentRawUrl,
+                    rawImages,
                     cutoutBase64: cachedCutoutBase64,
                     productName,
                     categoryPath,
@@ -204,7 +344,25 @@ export default function DarazAiStudioModal({
                     ...prev,
                     [slotId]: data.results[slotId]
                 }))
-                setApprovedSlots(prev => new Set(prev).add(slotId))
+                setSlotEngines(prev => ({
+                    ...prev,
+                    ...(data.slotEngines || {})
+                }))
+                setGenerationWarnings(prev => {
+                    const next = { ...prev }
+                    if (data.warnings?.[slotId]) next[slotId] = data.warnings[slotId]
+                    else delete next[slotId]
+                    return next
+                })
+                if (data.slotEngines?.[slotId] !== 'free-fallback') {
+                    setApprovedSlots(prev => new Set(prev).add(slotId))
+                } else {
+                    setApprovedSlots(prev => {
+                        const next = new Set(prev)
+                        next.delete(slotId)
+                        return next
+                    })
+                }
             }
         } catch (err: any) {
             alert(`Regeneration failed for Slot ${slotId}: ` + err.message)
@@ -353,11 +511,16 @@ export default function DarazAiStudioModal({
                             {/* Preset Buttons & Helper */}
                             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-gradient-to-r from-orange-50/50 to-amber-50/30 dark:from-zinc-800/60 dark:to-zinc-800/30 p-3.5 rounded-xl border border-orange-100 dark:border-zinc-700">
                                 <div>
-                                    <h4 className="text-xs font-bold text-gray-800 dark:text-zinc-200">
-                                        Choose Images to Generate (1 to 4 Slots)
-                                    </h4>
-                                    <p className="text-[11px] text-gray-500 dark:text-zinc-400">
-                                        Select only the slots you need to save time and API tokens.
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <h4 className="text-xs font-bold text-gray-800 dark:text-zinc-200">
+                                            Choose Images to Generate (1 to 4 Slots)
+                                        </h4>
+                                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                                            Engine: {activeEngineDisplayName}{activeProvider !== 'zero-cost' ? ` · ${activeModelShortLabel}` : ''}
+                                        </span>
+                                    </div>
+                                    <p className="text-[11px] text-gray-500 dark:text-zinc-400 mt-0.5">
+                                        Slot modes (Free vs AI), active model, and custom instructions are synced from Settings &gt; AI Integration.
                                     </p>
                                 </div>
                                 <div className="flex items-center gap-1.5 flex-wrap">
@@ -372,17 +535,20 @@ export default function DarazAiStudioModal({
                                     >
                                         Select All (4)
                                     </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => selectPreset('free')}
-                                        className={`px-2.5 py-1 text-xs font-semibold rounded-lg border transition-all ${
-                                            selectedSlots.length === 2 && selectedSlots.includes(1) && selectedSlots.includes(3)
-                                                ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                                                : 'bg-white dark:bg-zinc-800 text-gray-700 dark:text-zinc-300 border-gray-200 dark:border-zinc-700 hover:border-emerald-400'
-                                        }`}
-                                    >
-                                        Free Only (1 & 3)
-                                    </button>
+                                    {configuredFreeIds.length > 0 && (
+                                        <button
+                                            type="button"
+                                            onClick={() => selectPreset('free')}
+                                            className={`px-2.5 py-1 text-xs font-semibold rounded-lg border transition-all ${
+                                                selectedSlots.length === configuredFreeIds.length &&
+                                                configuredFreeIds.every(id => selectedSlots.includes(id))
+                                                    ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                                                    : 'bg-white dark:bg-zinc-800 text-gray-700 dark:text-zinc-300 border-gray-200 dark:border-zinc-700 hover:border-emerald-400'
+                                            }`}
+                                        >
+                                            Free Only ({configuredFreeIds.join(' & ')})
+                                        </button>
+                                    )}
                                     <button
                                         type="button"
                                         onClick={() => selectPreset('cover')}
@@ -401,6 +567,13 @@ export default function DarazAiStudioModal({
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                 {STUDIO_SLOTS.map(slot => {
                                     const isSelected = selectedSlots.includes(slot.id)
+                                    const slotIsFree = isSlotConfiguredFree(slot.id)
+                                    const slotBadge = slotIsFree ? 'Free · Local Studio' : `AI · ${activeEngineDisplayName}`
+                                    const slotBadgeColor = slotIsFree
+                                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                        : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                                    const promptPreview = (slotPrompts[slot.id] || '').trim()
+
                                     return (
                                         <div
                                             key={slot.id}
@@ -424,25 +597,31 @@ export default function DarazAiStudioModal({
                                                             Slot {slot.id}: {slot.title}
                                                         </span>
                                                     </div>
-                                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${slot.badgeColor}`}>
-                                                        {slot.badge}
+                                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${slotBadgeColor}`}>
+                                                        {slotBadge}
                                                     </span>
                                                 </div>
 
                                                 <p className="text-xs text-gray-600 dark:text-zinc-400 leading-relaxed pl-6">
                                                     {slot.desc}
                                                 </p>
+
+                                                {!slotIsFree && promptPreview && (
+                                                    <p className="mt-2 ml-6 text-[10px] font-mono text-indigo-700 dark:text-indigo-300 bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/40 rounded px-2 py-1 line-clamp-2">
+                                                        Instruction: {promptPreview}
+                                                    </p>
+                                                )}
                                             </div>
 
                                             <div className="mt-3 pt-2.5 border-t border-gray-100 dark:border-zinc-800/80 flex items-center justify-between text-[11px] pl-6 text-gray-400">
                                                 <span>{slot.previewTip}</span>
-                                                {slot.isFree ? (
+                                                {slotIsFree ? (
                                                     <span className="font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                                                         <ShieldCheck size={12} /> 0 Cost
                                                     </span>
                                                 ) : (
-                                                    <span className="font-semibold text-purple-600 dark:text-purple-400 flex items-center gap-1">
-                                                        <Wand2 size={12} /> Imagen 3
+                                                    <span className="font-semibold text-indigo-600 dark:text-indigo-400 flex items-center gap-1">
+                                                        <Wand2 size={12} /> {activeModelShortLabel}
                                                     </span>
                                                 )}
                                             </div>
@@ -498,6 +677,27 @@ export default function DarazAiStudioModal({
                     {/* ══ STEP 3: SIDE-BY-SIDE PREVIEW & APPROVAL ══ */}
                     {step === 'preview' && (
                         <div className="space-y-6">
+                            {Object.keys(generationWarnings).length > 0 && (
+                                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-1.5">
+                                    <div className="flex items-center gap-2 font-bold">
+                                        <AlertCircle size={16} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                                        <span>
+                                            AI Image Generation fell back to Local Studio for {Object.keys(generationWarnings).length} slot(s)
+                                        </span>
+                                    </div>
+                                    <ul className="list-disc pl-6 space-y-0.5 text-[11px]">
+                                        {Object.entries(generationWarnings).map(([sId, msg]) => (
+                                            <li key={sId}>
+                                                <strong>Slot {sId}:</strong> {msg}
+                                            </li>
+                                        ))}
+                                    </ul>
+                                    <p className="text-[11px] text-amber-800 dark:text-amber-300 pl-6">
+                                        Fallback images are unchecked by default so they aren&apos;t applied accidentally. Fix your API quota/model in <strong>Settings &gt; AI Integration</strong> and click <strong>Regenerate</strong>, or click <strong>+ Include</strong> if you want the local studio version.
+                                    </p>
+                                </div>
+                            )}
+
                             {/* Layout: Left = Raw Image, Right = Generated Studio Slots */}
                             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                                 {/* Left Column: Raw Capture (4 of 12 cols on desktop) */}
@@ -552,6 +752,8 @@ export default function DarazAiStudioModal({
 
                                             const isApproved = approvedSlots.has(slotId)
                                             const isRegenerating = regeneratingSlot === slotId
+                                            const badgeInfo = getPreviewBadgeInfo(slotId)
+                                            const slotWarning = generationWarnings[slotId]
 
                                             return (
                                                 <div
@@ -559,7 +761,9 @@ export default function DarazAiStudioModal({
                                                     className={`relative rounded-xl border-2 transition-all p-3 flex flex-col justify-between bg-white dark:bg-zinc-900 ${
                                                         isApproved
                                                             ? 'border-orange-500 shadow-md ring-1 ring-orange-500/20'
-                                                            : 'border-gray-200 dark:border-zinc-800 opacity-75'
+                                                            : badgeInfo.isFallback
+                                                                ? 'border-amber-300 dark:border-amber-800'
+                                                                : 'border-gray-200 dark:border-zinc-800 opacity-75'
                                                     }`}
                                                 >
                                                     <div>
@@ -580,10 +784,16 @@ export default function DarazAiStudioModal({
                                                                     Slot {slotId}: {slotMeta?.title.split(' ')[0]}
                                                                 </label>
                                                             </div>
-                                                            <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${slotMeta?.badgeColor}`}>
-                                                                {slotMeta?.isFree ? 'Free' : 'AI'}
+                                                            <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${badgeInfo.className}`}>
+                                                                {badgeInfo.label}
                                                             </span>
                                                         </div>
+
+                                                        {slotWarning && (
+                                                            <div className="mb-2 p-1.5 rounded bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[10px] text-amber-800 dark:text-amber-300 leading-snug">
+                                                                {slotWarning}
+                                                            </div>
+                                                        )}
 
                                                         {/* Generated Image Preview */}
                                                         <div className="relative rounded-lg overflow-hidden border border-gray-100 dark:border-zinc-800 aspect-square group bg-gray-50 dark:bg-zinc-800">

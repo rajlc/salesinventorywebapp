@@ -1,6 +1,12 @@
 import { createAdminClient } from '@/lib/supabase/server'
 import { NextResponse } from 'next/server'
-import { DEFAULT_IMAGE_PROMPTS } from '@/lib/daraz/image-studio-constants'
+import {
+    DEFAULT_CLOUDFLARE_IMAGE_MODEL,
+    DEFAULT_GEMINI_IMAGE_MODEL,
+    DEFAULT_IMAGE_PROMPTS,
+    DEFAULT_SLOT_MODES,
+    normalizeSlotModes,
+} from '@/lib/daraz/image-studio-constants'
 
 const DEFAULT_PROMPT = `You are an expert e-commerce product listing optimizer for Daraz Nepal.
 
@@ -88,15 +94,28 @@ export async function GET() {
         const openaiKey = aiRow?.value?.openaiApiKey || (!isGemini ? aiRow?.value?.apiKey : '') || process.env.OPENAI_API_KEY || ''
         const autoAiEnabled = aiRow?.value?.autoAiEnabled !== false // default true
 
+        const imgVal = imgRow?.value || {}
+        const imgProvider = imgVal.provider || 'gemini-imagen'
+        const cloudflareApiToken =
+            imgVal.cloudflareApiToken ||
+            (imgProvider === 'cloudflare' ? imgVal.apiKey : '') ||
+            process.env.CLOUDFLARE_API_TOKEN ||
+            ''
+
         const imageSettings = {
-            provider: imgRow?.value?.provider || 'gemini-imagen',
-            apiKey: imgRow?.value?.apiKey || '',
-            inheritGeminiKey: imgRow?.value?.inheritGeminiKey !== false,
+            provider: imgProvider,
+            apiKey: imgVal.apiKey || '',
+            inheritGeminiKey: imgVal.inheritGeminiKey !== false,
+            geminiImageModel: imgVal.geminiImageModel || DEFAULT_GEMINI_IMAGE_MODEL,
+            cloudflareAccountId: imgVal.cloudflareAccountId || process.env.CLOUDFLARE_ACCOUNT_ID || '',
+            cloudflareApiToken,
+            cloudflareModel: imgVal.cloudflareModel || DEFAULT_CLOUDFLARE_IMAGE_MODEL,
+            slotModes: normalizeSlotModes(imgVal.slotModes),
             prompts: {
-                slot1: imgRow?.value?.prompts?.slot1 || DEFAULT_IMAGE_PROMPTS.slot1,
-                slot2: imgRow?.value?.prompts?.slot2 || DEFAULT_IMAGE_PROMPTS.slot2,
-                slot3: imgRow?.value?.prompts?.slot3 || DEFAULT_IMAGE_PROMPTS.slot3,
-                slot4: imgRow?.value?.prompts?.slot4 || DEFAULT_IMAGE_PROMPTS.slot4,
+                slot1: imgVal.prompts?.slot1 || DEFAULT_IMAGE_PROMPTS.slot1,
+                slot2: imgVal.prompts?.slot2 || DEFAULT_IMAGE_PROMPTS.slot2,
+                slot3: imgVal.prompts?.slot3 || DEFAULT_IMAGE_PROMPTS.slot3,
+                slot4: imgVal.prompts?.slot4 || DEFAULT_IMAGE_PROMPTS.slot4,
             }
         }
 
@@ -125,6 +144,11 @@ export async function GET() {
                 provider: 'gemini-imagen',
                 apiKey: '',
                 inheritGeminiKey: true,
+                geminiImageModel: DEFAULT_GEMINI_IMAGE_MODEL,
+                cloudflareAccountId: '',
+                cloudflareApiToken: '',
+                cloudflareModel: DEFAULT_CLOUDFLARE_IMAGE_MODEL,
+                slotModes: DEFAULT_SLOT_MODES,
                 prompts: DEFAULT_IMAGE_PROMPTS
             }
         })
@@ -217,11 +241,37 @@ export async function POST(request: Request) {
 
         // Save Image AI settings if provided
         if (body.imageSettings !== undefined) {
+            const { data: existingImgRow } = await supabase
+                .from('app_settings')
+                .select('value')
+                .eq('key', 'daraz_image_ai_settings')
+                .maybeSingle()
+
+            const prevImg = existingImgRow?.value || {}
+            const nextImg = body.imageSettings || {}
+            const mergedImageSettings = {
+                ...prevImg,
+                ...nextImg,
+                geminiImageModel: nextImg.geminiImageModel || prevImg.geminiImageModel || DEFAULT_GEMINI_IMAGE_MODEL,
+                cloudflareAccountId: (nextImg.cloudflareAccountId ?? prevImg.cloudflareAccountId ?? '').trim(),
+                cloudflareApiToken: (nextImg.cloudflareApiToken ?? prevImg.cloudflareApiToken ?? '').trim(),
+                cloudflareModel: nextImg.cloudflareModel || prevImg.cloudflareModel || DEFAULT_CLOUDFLARE_IMAGE_MODEL,
+                slotModes: normalizeSlotModes({
+                    ...(prevImg.slotModes || {}),
+                    ...(nextImg.slotModes || {}),
+                }),
+                prompts: {
+                    ...DEFAULT_IMAGE_PROMPTS,
+                    ...(prevImg.prompts || {}),
+                    ...(nextImg.prompts || {}),
+                },
+            }
+
             const { error: imgError } = await supabase
                 .from('app_settings')
                 .upsert({
                     key: 'daraz_image_ai_settings',
-                    value: body.imageSettings,
+                    value: mergedImageSettings,
                     updated_at: new Date().toISOString()
                 }, { onConflict: 'key' })
 
