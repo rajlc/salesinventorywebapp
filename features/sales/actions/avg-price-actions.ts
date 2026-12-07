@@ -33,7 +33,15 @@ import {
 } from '@/features/sales/utils/daraz-fee-calculator'
 import type { OtherFeeItem } from '@/features/sales/utils/daraz-fee-calculator'
 
+export interface SkuPriceSet {
+    seller_sku: string | null
+    market_price: number | null
+    campaign_price: number | null
+    mega_campaign_price: number | null
+}
+
 export interface DarazAvgPriceItem {
+    sku_prices?: Record<number, SkuPriceSet> // key: slot 1..4 (Live 1..4)
     product_id: string
     product_name: string
     image_url: string | null
@@ -257,7 +265,8 @@ export async function getDarazAvgPrices(days: number | string = 60, forceFresh: 
                 const hasSkus = cached.some(item => (item.seller_skus && item.seller_skus.length > 0))
                 const hasCategories = cached.some(item => !!item.daraz_category)
                 const hasExactComm = cached.some(item => item.exact_total_commission != null)
-                if (hasSkus && hasCategories && hasExactComm) {
+                const hasSoldQty = days === 'new_listed' || cached.some(item => (item.sold_qty || 0) > 0)
+                if (hasSkus && hasCategories && hasExactComm && hasSoldQty) {
                     return cached
                 }
             }
@@ -265,7 +274,7 @@ export async function getDarazAvgPrices(days: number | string = 60, forceFresh: 
     }
 
     const fresh = await _getDarazAvgPricesInner(days)
-    if (fresh && fresh.length > 0) {
+    if (fresh && fresh.length > 0 && (days === 'new_listed' || fresh.some(item => (item.sold_qty || 0) > 0))) {
         inMemoryAvgPricesCache.set(key, { data: fresh, timestamp: now })
     }
     return fresh
@@ -341,6 +350,15 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
     // 11. Fetch Daraz Category Commissions (PAGINATED for full category tree)
     const commissionsPromise = fetchAllRows(supabase, 'daraz_category_commissions', 'leaf_category, category_path, commission_rate')
 
+    // 12. Per-SKU prices (table may not exist yet -> safe fallback)
+    const skuPricesPromise: Promise<any[]> = (async () => {
+        try {
+            return await fetchAllRows(supabase, 'daraz_sku_prices', '*')
+        } catch {
+            return []
+        }
+    })()
+
     // Await all independent calls concurrently!
     const [
         soldQtyMap,
@@ -353,6 +371,7 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
         webProducts,
         liveCountRes,
         otherFeesList,
+        skuPricesData,
         commissionsData
     ] = await Promise.all([
         soldQtyMapPromise,
@@ -365,8 +384,21 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
         ecommercePromise,
         liveCountPromise,
         otherFeesPromise,
+        skuPricesPromise,
         commissionsPromise
     ])
+
+    const skuPricesMap = new Map<string, Record<number, SkuPriceSet>>()
+    ;(skuPricesData || []).forEach((r: any) => {
+        const pid = String(r.product_id)
+        if (!skuPricesMap.has(pid)) skuPricesMap.set(pid, {})
+        skuPricesMap.get(pid)![Number(r.slot)] = {
+            seller_sku: r.seller_sku || null,
+            market_price: r.market_price != null ? Number(r.market_price) : null,
+            campaign_price: r.campaign_price != null ? Number(r.campaign_price) : null,
+            mega_campaign_price: r.mega_campaign_price != null ? Number(r.mega_campaign_price) : null
+        }
+    })
 
     // Parallel fetch live prices page-by-page concurrently!
     const allDbLivePrices: any[] = []
@@ -741,7 +773,22 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
         const weeklyCompetitorSold = productCompetitors.reduce((sum, c) => sum + (c.sold_7d || 0), 0)
         const hasPriceAlert = productCompetitors.some(c => c.is_price_updated_7d)
 
+        const dbSkuPricesForProd = skuPricesMap.get(String(p.product_id)) || {}
+        const effectiveSkuPrices: Record<number, SkuPriceSet> = { ...dbSkuPricesForProd }
+        for (let slot = 1; slot <= 4; slot++) {
+            const sku = rawSkus[slot - 1]
+            if (sku && !effectiveSkuPrices[slot] && (marketPrice !== null || campaignPrice !== null || megaCampaignPrice !== null)) {
+                effectiveSkuPrices[slot] = {
+                    seller_sku: sku,
+                    market_price: marketPrice,
+                    campaign_price: campaignPrice,
+                    mega_campaign_price: megaCampaignPrice
+                }
+            }
+        }
+
         return {
+            sku_prices: effectiveSkuPrices,
             product_id: p.product_id,
             product_name: p.product_name,
             image_url: p.image_url,
@@ -850,8 +897,8 @@ export async function bulkUpdateDarazAvgPrice(updates: { product_id: string, mar
 
     if (!updates || updates.length === 0) return { success: true }
 
-    // Single upsert replaces N×2 (SELECT + UPDATE/INSERT) loop.
-    // Requires unique index on daraz_avg_prices(product_id) — see migration 20260820_add_missing_indexes.sql
+    // Single upsert replaces NÃ—2 (SELECT + UPDATE/INSERT) loop.
+    // Requires unique index on daraz_avg_prices(product_id) â€” see migration 20260820_add_missing_indexes.sql
     const rows = updates.map(update => {
         const row: any = { product_id: update.product_id }
         if (update.market_price !== undefined) row.market_price = update.market_price
@@ -877,79 +924,194 @@ export async function bulkUpdateDarazAvgPrice(updates: { product_id: string, mar
     return { success: true }
 }
 
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ Per-SKU prices (Live 1-4 slots) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+export interface SkuPriceInput {
+    slot: number // 1..4
+    seller_sku?: string | null
+    market_price: number | null
+    campaign_price: number | null
+    mega_campaign_price: number | null
+}
+
+async function getWritableClient() {
+    try {
+        return await createAdminClient()
+    } catch {
+        return await createClient()
+    }
+}
+
+/**
+ * Upsert per-SKU prices for one product. Slots passed in replace those slots' values.
+ * Also mirrors the first slot that has a value into the global daraz_avg_prices row so legacy
+ * tools (bulk markups, website sync, etc.) keep working.
+ */
+export async function saveSkuPrices(productId: string, slots: SkuPriceInput[]) {
+    const supabase = await getWritableClient()
+    const clean = (v: number | null | undefined) => (v != null && !isNaN(Number(v)) && Number(v) > 0 ? Number(v) : null)
+
+    const rows = slots
+        .filter(s => s.slot >= 1 && s.slot <= 4)
+        .map(s => ({
+            product_id: productId,
+            slot: s.slot,
+            seller_sku: s.seller_sku || null,
+            market_price: clean(s.market_price),
+            campaign_price: clean(s.campaign_price),
+            mega_campaign_price: clean(s.mega_campaign_price),
+            updated_at: new Date().toISOString()
+        }))
+
+    if (rows.length === 0) return { success: true }
+
+    const { error } = await supabase.from('daraz_sku_prices').upsert(rows, { onConflict: 'product_id,slot' })
+    if (error) throw new Error(`${error.message}. Did you run migration 20261207_create_daraz_sku_prices.sql?`)
+
+    // Mirror lowest slot with a value into global price (fallback for legacy features)
+    const { data: all } = await supabase.from('daraz_sku_prices').select('*').eq('product_id', productId).order('slot', { ascending: true })
+    const first = (key: 'market_price' | 'campaign_price' | 'mega_campaign_price') => {
+        const r = (all || []).find((x: any) => x[key] != null)
+        return r ? Number(r[key]) : null
+    }
+    await updateDarazAvgPrice(productId, {
+        market_price: first('market_price'),
+        campaign_price: first('campaign_price'),
+        mega_campaign_price: first('mega_campaign_price')
+    })
+
+    inMemoryAvgPricesCache.clear()
+    revalidatePath('/dashboard/sales/daraz/average-sales-price')
+    return { success: true }
+}
+
+/**
+ * Bulk upsert per-SKU prices for multiple products and mirror first-slot prices to daraz_avg_prices.
+ */
+export async function bulkSaveSkuPrices(updates: { product_id: string, slots: SkuPriceInput[] }[]) {
+    if (!updates || updates.length === 0) return { success: true }
+    const supabase = await getWritableClient()
+    const clean = (v: number | null | undefined) => (v != null && !isNaN(Number(v)) && Number(v) > 0 ? Number(v) : null)
+    const now = new Date().toISOString()
+
+    const rows: any[] = []
+    const globalUpdates: { product_id: string, market_price?: number | null, campaign_price?: number | null, mega_campaign_price?: number | null }[] = []
+
+    for (const u of updates) {
+        const sortedSlots = [...(u.slots || [])].filter(s => s.slot >= 1 && s.slot <= 4).sort((a, b) => a.slot - b.slot)
+        for (const s of sortedSlots) {
+            rows.push({
+                product_id: u.product_id,
+                slot: s.slot,
+                seller_sku: s.seller_sku || null,
+                market_price: clean(s.market_price),
+                campaign_price: clean(s.campaign_price),
+                mega_campaign_price: clean(s.mega_campaign_price),
+                updated_at: now
+            })
+        }
+        if (sortedSlots.length > 0) {
+            const firstVal = (key: 'market_price' | 'campaign_price' | 'mega_campaign_price') => {
+                const found = sortedSlots.find(s => clean(s[key]) != null)
+                return found ? clean(found[key]) : null
+            }
+            globalUpdates.push({
+                product_id: u.product_id,
+                market_price: firstVal('market_price'),
+                campaign_price: firstVal('campaign_price'),
+                mega_campaign_price: firstVal('mega_campaign_price')
+            })
+        }
+    }
+
+    const BATCH_SIZE = 500
+    for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+        const batch = rows.slice(i, i + BATCH_SIZE)
+        const { error } = await supabase.from('daraz_sku_prices').upsert(batch, { onConflict: 'product_id,slot' })
+        if (error) {
+            throw new Error(`${error.message}. Did you run migration 20261207_create_daraz_sku_prices.sql?`)
+        }
+    }
+
+    if (globalUpdates.length > 0) {
+        await bulkUpdateDarazAvgPrice(globalUpdates)
+    }
+
+    inMemoryAvgPricesCache.clear()
+    revalidatePath('/dashboard/sales/daraz/average-sales-price')
+    return { success: true }
+}
+
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ Google Sheet sync â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Layout (A..W):
+// S.N | Product Name | Seller SKU 1 | SKU1 Daraz | SKU1 Campaign | SKU1 Mega | ... (x4) |
+// Purchasing Price | Commission (%) | Breakeven Price | Regular Sales Price | Product ID (DO NOT EDIT)
+
 const SHEET_ID = '1ztKJH0rrE1Od2lXJA2f8AoQ_FQ3fmnpqQietx2ZulZE'
-const RANGE = 'Daraz Avg Price!A:O'
+const SHEET_TAB = 'Daraz Avg Price'
+const RANGE = `${SHEET_TAB}!A:W`
+const SHEET_LAST_COL = 'W'
+const SHEET_ID_HEADER = 'Product ID (DO NOT EDIT)'
+
+function buildSheetHeaders() {
+    const h = ['S.N', 'Product Name']
+    for (let n = 1; n <= 4; n++) {
+        h.push(`Seller SKU ${n}`, `SKU${n} Daraz`, `SKU${n} Campaign`, `SKU${n} Mega`)
+    }
+    h.push('Purchasing Price', 'Commission (%)', 'Breakeven Price', 'Regular Sales Price', SHEET_ID_HEADER)
+    return h
+}
+
+function parseSheetPrice(v: any): number | null {
+    if (v === undefined || v === null || String(v).trim() === '') return null
+    const n = parseFloat(String(v).replace(/[^0-9.]/g, ''))
+    return isNaN(n) || n <= 0 ? null : n
+}
 
 export async function syncDarazAvgPricesGoogleSheets() {
     try {
         const sheets = await getGoogleSheetsClient()
-        const appData = await getDarazAvgPrices()
+        const appData = await getDarazAvgPrices(60, true)
 
-        // 1. Read Google Sheet
-        const response = await sheets.spreadsheets.values.get({
-            spreadsheetId: SHEET_ID,
-            range: RANGE,
-        }).catch((err: any) => {
-            console.error('Failed to read Sheet. Does it exist?', err.message)
-            return null
-        })
-
-        const rows = response?.data?.values || []
-        const headerRow = rows[0] || []
-        const sheetDataMap = new Map<string, any>()
-
-        // 2. Prepare latest Webapp data to write to Google Sheets (App -> Sheet)
-        // Note: We do NOT overwrite the database from the sheet during 'Sync with Sheets'
-        // 'Sync with Sheets' pushes current webapp prices to the Google Sheet.
-        // To pull from Sheet to Webapp, use 'Sync by Sheet' (pullDarazAvgPricesFromGoogleSheets).
-
-        // 4. Overwrite Sheet with latest combined data (App -> Sheet)
-        const headers = [
-            'S.N', 'Product Name', 'Seller SKU 1', 'Seller SKU 2', 'Seller SKU 3', 'Seller SKU 4',
-            'Purchasing Price', 'Commission (%)', 'Breakeven Price', 'Regular Sales Price',
-            'Market Price', 'Market Price Profit', 'Campaign Price', 'Mega Price', 'Product ID (DO NOT EDIT)'
-        ]
-
-        const writeValues = [headers]
+        // App -> Sheet. ('Sync with Sheets' never overwrites the DB; use 'Sync by Sheet' to pull.)
+        const writeValues: string[][] = [buildSheetHeaders()]
         appData.forEach((item, index) => {
-            writeValues.push([
-                String(index + 1),
-                item.product_name || '',
-                item.seller_sku1 || '',
-                item.seller_sku2 || '',
-                item.seller_sku3 || '',
-                item.seller_sku4 || '',
+            const skus = [item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4]
+            const row: string[] = [String(index + 1), item.product_name || '']
+            for (let slot = 1; slot <= 4; slot++) {
+                const sp = item.sku_prices?.[slot]
+                row.push(
+                    skus[slot - 1] || '',
+                    sp?.market_price != null ? String(sp.market_price) : '',
+                    sp?.campaign_price != null ? String(sp.campaign_price) : '',
+                    sp?.mega_campaign_price != null ? String(sp.mega_campaign_price) : ''
+                )
+            }
+            row.push(
                 item.purchasing_price.toFixed(2),
                 (item.commission_percent !== null ? item.commission_percent : 25).toFixed(2) + '%',
                 item.breakeven_price.toFixed(2),
                 item.regular_sales_price.toFixed(2),
-                item.market_price !== null ? String(item.market_price) : '',
-                item.market_price !== null ? (item.market_price - item.breakeven_price).toFixed(2) : '',
-                item.campaign_price !== null ? String(item.campaign_price) : '',
-                item.mega_campaign_price !== null ? String(item.mega_campaign_price) : '',
                 item.product_id
-            ])
+            )
+            writeValues.push(row)
         })
+
+        // Clear the whole tab area first (old layouts may have different widths)
+        await sheets.spreadsheets.values.clear({
+            spreadsheetId: SHEET_ID,
+            range: `${SHEET_TAB}!A1:Z${Math.max(1000, writeValues.length + 5)}`
+        }).catch(() => { })
 
         await sheets.spreadsheets.values.update({
             spreadsheetId: SHEET_ID,
-            range: 'Daraz Avg Price!A1:O' + writeValues.length,
+            range: `${SHEET_TAB}!A1:${SHEET_LAST_COL}${writeValues.length}`,
             valueInputOption: 'USER_ENTERED',
-            requestBody: {
-                values: writeValues
-            }
+            requestBody: { values: writeValues }
         })
 
-        // Clear any leftover rows below
-        await sheets.spreadsheets.values.clear({
-            spreadsheetId: SHEET_ID,
-            range: `Daraz Avg Price!A${writeValues.length + 1}:O1000` // Clear up to row 1000
-        }).catch(() => { })
-
         revalidatePath('/dashboard/sales/daraz/average-sales-price')
-
         return { success: true, message: 'Synced successfully with Google Sheets' }
-
     } catch (error: any) {
         console.error('Sync Error:', error)
         return { success: false, message: error.message || 'Unknown error occurred during sync' }
@@ -959,71 +1121,79 @@ export async function syncDarazAvgPricesGoogleSheets() {
 export async function pullDarazAvgPricesFromGoogleSheets() {
     try {
         const sheets = await getGoogleSheetsClient()
-        const appData = await getDarazAvgPrices()
+        const appData = await getDarazAvgPrices(60, true)
 
-        // 1. Read Google Sheet
-        const response = await sheets.spreadsheets.values.get({
-            spreadsheetId: SHEET_ID,
-            range: RANGE,
-        })
-
+        const response = await sheets.spreadsheets.values.get({ spreadsheetId: SHEET_ID, range: RANGE })
         const rows = response?.data?.values || []
-        const headerRow = rows[0] || []
-        const sheetDataMap = new Map<string, any>()
+        const headerRow: string[] = (rows[0] || []).map((h: any) => String(h || '').trim())
+        if (rows.length < 2) return { success: true, message: 'Sheet has no data rows' }
 
-        if (rows.length > 1) {
-            const idColIdx = headerRow.findIndex((h: string) => h === 'Product ID (DO NOT EDIT)')
-            const marketColIdx = headerRow.findIndex((h: string) => h === 'Market Price')
-            const campaignColIdx = headerRow.findIndex((h: string) => h === 'Campaign Price')
-            const megaColIdx = headerRow.findIndex((h: string) => h === 'Mega Price' || h === 'Mega Campaign Price' || h === 'M Campaign')
-
-            if (idColIdx !== -1 && marketColIdx !== -1 && campaignColIdx !== -1) {
-                for (let i = 1; i < rows.length; i++) {
-                    const row = rows[i]
-                    const productId = row[idColIdx]
-                    const marketStr = row[marketColIdx]
-                    const campaignStr = row[campaignColIdx]
-                    const megaStr = megaColIdx !== -1 ? row[megaColIdx] : null
-
-                    if (productId) {
-                        const marketVal = marketStr ? parseFloat(marketStr.replace(/[^0-9.]/g, '')) : null
-                        const campaignVal = campaignStr ? parseFloat(campaignStr.replace(/[^0-9.]/g, '')) : null
-                        const megaVal = megaStr ? parseFloat(megaStr.replace(/[^0-9.]/g, '')) : null
-
-                        sheetDataMap.set(productId, {
-                            market_price: isNaN(marketVal as any) ? null : marketVal,
-                            campaign_price: isNaN(campaignVal as any) ? null : campaignVal,
-                            mega_campaign_price: isNaN(megaVal as any) ? null : megaVal
-                        })
-                    }
-                }
-            }
+        const idCol = headerRow.indexOf(SHEET_ID_HEADER)
+        if (idCol === -1) {
+            return { success: false, message: `Column "${SHEET_ID_HEADER}" not found. Run "Webapp to Sheet" first to create the new layout.` }
+        }
+        const groups = [1, 2, 3, 4].map(n => ({
+            skuCol: headerRow.indexOf(`Seller SKU ${n}`),
+            marketCol: headerRow.indexOf(`SKU${n} Daraz`),
+            campaignCol: headerRow.indexOf(`SKU${n} Campaign`),
+            megaCol: headerRow.indexOf(`SKU${n} Mega`)
+        }))
+        if (groups.every(g => g.marketCol === -1)) {
+            return { success: false, message: 'New per-SKU columns not found in sheet. Run "Webapp to Sheet" first to create the new layout.' }
         }
 
-        // 2. Update DB with Sheet Data (FORCE Pull)
-        for (const item of appData) {
-            const sheetItem = sheetDataMap.get(item.product_id)
-            if (sheetItem) {
-                const updatedFields: any = {}
-                if (sheetItem.market_price !== null && sheetItem.market_price !== item.market_price) {
-                    updatedFields.market_price = sheetItem.market_price
-                }
-                if (sheetItem.campaign_price !== null && sheetItem.campaign_price !== item.campaign_price) {
-                    updatedFields.campaign_price = sheetItem.campaign_price
-                }
-                if (sheetItem.mega_campaign_price !== null && sheetItem.mega_campaign_price !== item.mega_campaign_price) {
-                    updatedFields.mega_campaign_price = sheetItem.mega_campaign_price
-                }
+        const appMap = new Map(appData.map(i => [String(i.product_id), i]))
+        let updatedProducts = 0
+        let skipped = 0
 
-                if (Object.keys(updatedFields).length > 0) {
-                    await updateDarazAvgPrice(item.product_id, updatedFields)
+        for (let r = 1; r < rows.length; r++) {
+            const row = rows[r]
+            const productId = row[idCol] ? String(row[idCol]).trim() : ''
+            const item = productId ? appMap.get(productId) : undefined
+            if (!item) continue
+
+            const appSkus = [item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4]
+            const changes: SkuPriceInput[] = []
+
+            groups.forEach((g, gi) => {
+                if (g.marketCol === -1) return
+                const sheetSku = g.skuCol !== -1 && row[g.skuCol] ? String(row[g.skuCol]).trim().toLowerCase() : ''
+                // Match by SKU text (safe if SKU order changed in app); fall back to same position
+                const slot = sheetSku ? appSkus.findIndex(s => s && s.trim().toLowerCase() === sheetSku) + 1 : (appSkus[gi] ? gi + 1 : 0)
+                if (slot <= 0) {
+                    if (sheetSku) skipped++
+                    return
                 }
+                const market = parseSheetPrice(g.marketCol !== -1 ? row[g.marketCol] : null)
+                const campaign = parseSheetPrice(g.campaignCol !== -1 ? row[g.campaignCol] : null)
+                const mega = parseSheetPrice(g.megaCol !== -1 ? row[g.megaCol] : null)
+                // Empty cell = "no change"
+                if (market === null && campaign === null && mega === null) return
+
+                const existing = item.sku_prices?.[slot]
+                const next = {
+                    market_price: market ?? existing?.market_price ?? null,
+                    campaign_price: campaign ?? existing?.campaign_price ?? null,
+                    mega_campaign_price: mega ?? existing?.mega_campaign_price ?? null
+                }
+                const same = next.market_price === (existing?.market_price ?? null)
+                    && next.campaign_price === (existing?.campaign_price ?? null)
+                    && next.mega_campaign_price === (existing?.mega_campaign_price ?? null)
+                if (same) return
+                changes.push({ slot, seller_sku: appSkus[slot - 1] || null, ...next })
+            })
+
+            if (changes.length > 0) {
+                await saveSkuPrices(item.product_id, changes)
+                updatedProducts++
             }
         }
 
         revalidatePath('/dashboard/sales/daraz/average-sales-price')
-        return { success: true, message: 'Data pulled successfully from Google Sheets' }
-
+        return {
+            success: true,
+            message: `Pulled per-SKU prices for ${updatedProducts} product(s)` + (skipped ? ` (${skipped} SKU cell(s) skipped: SKU not found in app)` : '')
+        }
     } catch (error: any) {
         console.error('Pull Sync Error:', error)
         return { success: false, message: error.message || 'Unknown error occurred during pull' }
@@ -1048,6 +1218,7 @@ export async function syncLiveSellerPrices() {
 
         const allLivePricesToUpsert: any[] = []
         const activeSkusPerStore = new Map<string, Set<string>>()
+        const failedStores = new Map<string, string>() // store_id -> reason (skip cleanup so live prices are not wiped)
 
         for (const token of tokens) {
             const storeName = STORE_NAME_MAP[token.account] || (token.account ? token.account.split('@')[0] : 'Unknown Store')
@@ -1075,6 +1246,12 @@ export async function syncLiveSellerPrices() {
 
                 try {
                     const res = await axios.get(`${apiUrl}${apiPath}`, { params })
+                    if (res.data?.code && String(res.data.code) !== '0') {
+                        failedStores.set(token.store_id, `${storeName}: ${res.data.message || 'API error ' + res.data.code}`)
+                        console.error(`Daraz API error for ${storeName}:`, res.data.code, res.data.message)
+                        hasMore = false
+                        break
+                    }
                     const data = res.data?.data?.products || []
 
                     for (const prod of data) {
@@ -1134,6 +1311,7 @@ export async function syncLiveSellerPrices() {
                     }
                 } catch (err: any) {
                     console.error(`Failed to fetch live prices & stock for ${storeName} at offset ${offset}:`, err.message)
+                    failedStores.set(token.store_id, `${storeName}: ${err.message}`)
                     hasMore = false // break this store loop on error and continue to next
                 }
             }
@@ -1164,7 +1342,8 @@ export async function syncLiveSellerPrices() {
         // Clean up: Delete any old SKUs in daraz_live_prices that are now inactive or deleted in Daraz
         for (const token of tokens) {
             const activeSet = activeSkusPerStore.get(token.store_id)
-            if (activeSet) {
+            // Never clean up a store whose fetch failed (or returned nothing): it would wipe its live prices
+            if (activeSet && activeSet.size > 0 && !failedStores.has(token.store_id)) {
                 const { data: existingRows } = await supabase
                     .from('daraz_live_prices')
                     .select('seller_sku')
@@ -1197,7 +1376,9 @@ export async function syncLiveSellerPrices() {
         }
 
         revalidatePath('/dashboard/sales/daraz/average-sales-price')
-        return { success: true, count: allLivePricesToUpsert.length, message: `Successfully synced Live Prices & Live Stock for ${allLivePricesToUpsert.length} SKUs across all stores` }
+        inMemoryAvgPricesCache.clear()
+        const failedMsg = failedStores.size > 0 ? ` | FAILED stores (token may be expired, reconnect): ${Array.from(failedStores.values()).join('; ')}` : ''
+        return { success: true, count: allLivePricesToUpsert.length, message: `Successfully synced Live Prices & Live Stock for ${allLivePricesToUpsert.length} SKUs across all stores${failedMsg}` }
     } catch (error: any) {
         console.error('syncLiveSellerPrices Error:', error)
         return { success: false, message: error.message || 'Unknown error occurred during live price sync' }
@@ -1368,8 +1549,22 @@ export async function pushPriceToDaraz(productId: string, targetStoreIds?: strin
             if (priceByProdId) priceRow = priceByProdId
         }
 
+        // Per-SKU Daraz prices (Live 1-4 slots). Keyed by lowercase seller SKU.
+        const perSkuPrice = new Map<string, number>()
+        if (!customPrice) {
+            try {
+                const { data: skuRows } = await supabase
+                    .from('daraz_sku_prices')
+                    .select('seller_sku, market_price')
+                    .eq('product_id', String(productRow.product_id))
+                for (const r of skuRows || []) {
+                    if (r.seller_sku && Number(r.market_price) > 0) perSkuPrice.set(String(r.seller_sku).toLowerCase().trim(), Number(r.market_price))
+                }
+            } catch { /* table not created yet */ }
+        }
+
         const marketPrice = Number(customPrice) || Number(priceRow?.market_price) || Number(productRow?.special_price) || Number(productRow?.regular_price) || Number(productRow?.est_price) || 0
-        if (!marketPrice || marketPrice <= 0) throw new Error('Daraz Price is 0 or not set - enter a price first')
+        if ((!marketPrice || marketPrice <= 0) && perSkuPrice.size === 0) throw new Error('Daraz Price is 0 or not set - enter a price first')
 
         let { data: tokens, error: tokensErr } = await supabase.from('daraz_api_tokens').select('*').eq('app_type', 'order')
         if (tokensErr || !tokens || tokens.length === 0) throw new Error('No connected seller stores found')
@@ -1417,9 +1612,11 @@ export async function pushPriceToDaraz(productId: string, targetStoreIds?: strin
 
             // Daraz now requires SkuId (not SellerSku). Use SkuId if available, else fall back to SellerSku.
             const skuXml = skusForStore.map(({ sku, skuId, currentPrice }) => {
-                const regularPrice = currentPrice > marketPrice
+                const skuMarketPrice = perSkuPrice.get(String(sku).toLowerCase().trim()) || marketPrice
+                if (!skuMarketPrice || skuMarketPrice <= 0) return ''
+                const regularPrice = currentPrice > skuMarketPrice
                     ? currentPrice
-                    : Math.ceil(marketPrice * 1.2)
+                    : Math.ceil(skuMarketPrice * 1.2)
                 // Daraz requires SkuId now; SellerSku is deprecated
                 const identifierXml = skuId
                     ? '<SkuId>' + skuId + '</SkuId>'
@@ -1427,7 +1624,7 @@ export async function pushPriceToDaraz(productId: string, targetStoreIds?: strin
                 return '<Sku>' +
                     identifierXml +
                     '<Price>' + regularPrice.toFixed(2) + '</Price>' +
-                    '<SalePrice>' + marketPrice.toFixed(2) + '</SalePrice>' +
+                    '<SalePrice>' + skuMarketPrice.toFixed(2) + '</SalePrice>' +
                     '<SaleStartDate>' + startDate + '</SaleStartDate>' +
                     '<SaleEndDate>' + endDate + '</SaleEndDate>' +
                     '</Sku>'
@@ -1473,6 +1670,130 @@ export async function pushPriceToDaraz(productId: string, targetStoreIds?: strin
     }
 }
 
+
+export interface SkuPushEntry {
+    seller_sku: string
+    store_id?: string | null // preferred: exact store
+    account?: string | null  // fallback: seller account name (e.g. "Balaju Shop")
+    price: number
+}
+
+/**
+ * Push a different Daraz special price for each seller SKU (each SKU belongs to one seller account/store).
+ * Special price date range: today -> 4 years from today.
+ */
+export async function pushSkuPricesToDaraz(entries: SkuPushEntry[]) {
+    try {
+        let supabase
+        try {
+            supabase = await createAdminClient()
+        } catch {
+            supabase = await createClient()
+        }
+
+        const appKey = process.env.NEXT_PUBLIC_DARAZ_APP_KEY
+        const appSecret = process.env.DARAZ_APP_SECRET
+        const apiUrl = process.env.DARAZ_API_URL || 'https://api.daraz.com.np/rest'
+        if (!appKey || !appSecret) throw new Error('Missing Daraz API credentials')
+
+        const valid = (entries || []).filter(e => e.seller_sku && Number(e.price) > 0)
+        if (valid.length === 0) throw new Error('No SKU with a Daraz price to push')
+
+        const { data: tokens, error: tokensErr } = await supabase.from('daraz_api_tokens').select('*').eq('app_type', 'order')
+        if (tokensErr || !tokens || tokens.length === 0) throw new Error('No connected seller stores found')
+
+        const resolveToken = (e: SkuPushEntry) => {
+            if (e.store_id) {
+                const t = tokens.find((x: any) => x.store_id === e.store_id)
+                if (t) return t
+            }
+            if (e.account) {
+                const a = e.account.toLowerCase().trim()
+                return tokens.find((x: any) => {
+                    const n = (STORE_NAME_MAP[x.account] || '').toLowerCase()
+                    return (n && (a.includes(n) || n.includes(a))) || String(x.account || '').toLowerCase().includes(a)
+                }) || null
+            }
+            return null
+        }
+
+        const { data: liveRows } = await supabase
+            .from('daraz_live_prices')
+            .select('seller_sku, store_id, price, sku_id')
+            .in('seller_sku', valid.map(v => v.seller_sku))
+
+        const now = new Date()
+        const pad = (n: number) => String(n).padStart(2, '0')
+        const fmt = (d: Date) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+        const startDate = fmt(now)
+        const endDate = fmt(new Date(now.getFullYear() + 4, now.getMonth(), now.getDate()))
+
+        // Group by store token
+        const groups = new Map<string, { token: any, items: SkuPushEntry[] }>()
+        const results: { store: string; skus: string[]; success: boolean; message: string }[] = []
+        for (const e of valid) {
+            const token = resolveToken(e)
+            if (!token) {
+                results.push({ store: e.account || 'Unknown', skus: [e.seller_sku], success: false, message: 'Seller account not connected' })
+                continue
+            }
+            if (!groups.has(token.store_id)) groups.set(token.store_id, { token, items: [] })
+            groups.get(token.store_id)!.items.push(e)
+        }
+
+        for (const { token, items } of Array.from(groups.values())) {
+            const storeName = STORE_NAME_MAP[token.account] || token.account
+            const skuXml = items.map(e => {
+                const live = (liveRows || []).find((l: any) => l.store_id === token.store_id && String(l.seller_sku).toLowerCase() === e.seller_sku.toLowerCase())
+                const salePrice = Number(e.price)
+                const currentPrice = Number(live?.price) || 0
+                const regularPrice = currentPrice > salePrice ? currentPrice : Math.ceil(salePrice * 1.2)
+                const identifierXml = live?.sku_id
+                    ? '<SkuId>' + live.sku_id + '</SkuId>'
+                    : '<SellerSku><![CDATA[' + e.seller_sku + ']]></SellerSku>'
+                return '<Sku>' + identifierXml +
+                    '<Price>' + regularPrice.toFixed(2) + '</Price>' +
+                    '<SalePrice>' + salePrice.toFixed(2) + '</SalePrice>' +
+                    '<SaleStartDate>' + startDate + '</SaleStartDate>' +
+                    '<SaleEndDate>' + endDate + '</SaleEndDate>' +
+                    '</Sku>'
+            }).join('')
+
+            const apiPath = '/product/price_quantity/update'
+            const callParams: Record<string, any> = {
+                app_key: appKey,
+                access_token: token.access_token,
+                timestamp: String(new Date().getTime()),
+                sign_method: 'sha256',
+                payload: '<Request><Product><Skus>' + skuXml + '</Skus></Product></Request>'
+            }
+            let signStr = apiPath
+            Object.keys(callParams).sort().forEach(k => { signStr += k + callParams[k] })
+            callParams.sign = crypto.createHmac('sha256', appSecret).update(signStr).digest('hex').toUpperCase()
+
+            const skuList = items.map(i => i.seller_sku)
+            try {
+                const res = await axios.post(apiUrl + apiPath, null, { params: callParams })
+                const code = String(res.data?.code)
+                if (code === '0') {
+                    results.push({ store: storeName, skus: skuList, success: true, message: 'Price pushed' })
+                } else {
+                    const detail = res.data?.detail ? JSON.stringify(res.data.detail) : ''
+                    results.push({ store: storeName, skus: skuList, success: false, message: `${res.data?.message || 'API error code ' + code} ${detail}` })
+                }
+            } catch (err: any) {
+                results.push({ store: storeName, skus: skuList, success: false, message: err?.response?.data?.message || err.message })
+            }
+        }
+
+        const anySuccess = results.some(r => r.success)
+        const summary = results.map(r => `${r.store} (${r.skus.join(', ')}): ${r.message}`).join(' | ')
+        return { success: anySuccess, message: summary, results }
+    } catch (error: any) {
+        console.error('pushSkuPricesToDaraz Error:', error)
+        return { success: false, message: error.message || 'Unknown error' }
+    }
+}
 
 export async function getProductActiveOrderQtyByStore(
     productId: string,

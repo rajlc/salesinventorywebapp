@@ -7,7 +7,7 @@ import { Search, ChevronLeft, ChevronRight, Edit2, Check, X, Loader2, RefreshCw,
 import Image from 'next/image'
 import Link from 'next/link'
 import { getCachedImageUrl } from '@/lib/utils/cached-image'
-import { getDarazAvgPrices, updateDarazAvgPrice, bulkUpdateDarazAvgPrice, syncDarazAvgPricesGoogleSheets, pullDarazAvgPricesFromGoogleSheets, syncLiveSellerPrices, pushPriceToDaraz, DarazAvgPriceItem, updateWebsitePricesBulk, syncLiveSellerPricesForProduct, toggleProductPriceLock, autoUpdateWebsitePrices, setProductFinalStock, releaseProductFinalStock } from '@/features/sales/actions/avg-price-actions'
+import { getDarazAvgPrices, updateDarazAvgPrice, bulkUpdateDarazAvgPrice, syncDarazAvgPricesGoogleSheets, pullDarazAvgPricesFromGoogleSheets, syncLiveSellerPrices, pushPriceToDaraz, DarazAvgPriceItem, updateWebsitePricesBulk, syncLiveSellerPricesForProduct, toggleProductPriceLock, autoUpdateWebsitePrices, setProductFinalStock, releaseProductFinalStock, saveSkuPrices, bulkSaveSkuPrices, pushSkuPricesToDaraz } from '@/features/sales/actions/avg-price-actions'
 import { saveCompetitorLinks, syncAllCompetitorsCron, CompetitorItem } from '@/features/sales/actions/competitor-actions'
 import { getDarazOtherFees } from '@/features/sales/actions/daraz-commission-actions'
 import {
@@ -98,7 +98,7 @@ export default function DarazAverageSalesPricePage() {
     const [applyBulkOnlyIfMrp, setApplyBulkOnlyIfMrp] = useState(false)
     const [bulkMathAction, setBulkMathAction] = useState<string>('')
     const [campaignMathAction, setCampaignMathAction] = useState<string>('')
-    const [targetPlatform, setTargetPlatform] = useState<'daraz' | 'website' | 'campaign'>('daraz')
+    const [targetPlatform, setTargetPlatform] = useState<'daraz' | 'website' | 'campaign' | 'mega_campaign'>('daraz')
     const [websiteDiscountType, setWebsiteDiscountType] = useState<'amount' | 'percent' | 'daraz_price' | 'daraz_campaign'>('daraz_price')
     const [websiteDiscountValue, setWebsiteDiscountValue] = useState<string>('')
     const [isWebsitePushing, setIsWebsitePushing] = useState(false)
@@ -391,6 +391,23 @@ export default function DarazAverageSalesPricePage() {
         }
     }
 
+    const handlePushSkuPrices = async (item: DarazAvgPriceItem, entries: { seller_sku: string, store_id?: string | null, account?: string | null, price: number }[], label: string) => {
+        const lines = entries.map(e => `  - ${e.account || 'Account'} | ${e.seller_sku} -> Rs. ${e.price}`).join('\n')
+        if (!confirm(`Push Daraz price to Daraz for "${item.product_name}"?\n\n${lines}\n\nTarget: ${label}`)) return
+        setPushingId(item.product_id)
+        try {
+            const res = await pushSkuPricesToDaraz(entries)
+            if (res.success) {
+                alert(`Price pushed!\n${res.message}`)
+            } else {
+                alert(`Push failed:\n${res.message}`)
+            }
+        } catch (err: any) {
+            alert(`Push error: ${err.message}`)
+        } finally {
+            setPushingId(null)
+        }
+    }
     const handleSyncLiveForProduct = async (productId: string, productName: string) => {
         setSyncingLiveProductId(productId)
         try {
@@ -469,6 +486,16 @@ export default function DarazAverageSalesPricePage() {
         })
     }
 
+    const getSlotBasePrices = (item: DarazAvgPriceItem, slot: number, sku: string) => {
+        const existing = item.sku_prices?.[slot]
+        return {
+            seller_sku: sku,
+            market_price: existing ? existing.market_price : (item.market_price ?? null),
+            campaign_price: existing ? existing.campaign_price : (item.campaign_price ?? null),
+            mega_campaign_price: existing ? existing.mega_campaign_price : (item.mega_campaign_price ?? null)
+        }
+    }
+
     const handleBulkMath = (type: 'increase' | 'decrease' | 'regular' | 'mrp' | 'lowest_live' | 'live_1' | 'live_2' | 'live_3' | 'live_4' | 'breakeven') => {
         let amount = 0
         if (type === 'increase' || type === 'decrease') {
@@ -480,87 +507,138 @@ export default function DarazAverageSalesPricePage() {
         setData(prev => prev.map(item => {
             if (!selectedProductIds.has(item.product_id)) return item
 
-            if (applyBulkOnlyIfEmpty && item.market_price && item.market_price > 0) {
-                return item // Skip because it is not empty
-            }
-
             if (applyBulkOnlyIfPurchase && (!item.purchasing_price || item.purchasing_price < 1)) {
-                return item // Skip because it has no valid purchasing price
+                return item
             }
 
             if (applyBulkOnlyIfMrp && (!item.mrp_price || item.mrp_price <= 0)) {
-                return item // Skip because it has no MRP price
+                return item
             }
 
-            let newPrice = item.market_price || 0
-            if (type === 'increase') newPrice += amount
-            if (type === 'decrease') newPrice -= amount
-            if (type === 'mrp') {
-                if (item.mrp_price && item.mrp_price > 0) {
-                    newPrice = item.mrp_price
+            const skus = [item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4]
+            const activeSlots = [0, 1, 2, 3].filter(i => !!skus[i])
+
+            const calcFixedTarget = (): number | null => {
+                if (type === 'mrp') {
+                    return (item.mrp_price && item.mrp_price > 0) ? item.mrp_price : null
                 }
-            }
-            if (type === 'regular') {
-                const commPct = (item.exact_category_commission !== null && item.exact_category_commission !== undefined)
-                    ? item.exact_category_commission
-                    : (item.commission_percent !== null ? item.commission_percent : 25)
-                const breakeven = calculateExactBreakevenPrice({
-                    purchasingPrice: item.purchasing_price,
-                    categoryCommissionRate: commPct,
-                    otherFees
-                }) || (item.purchasing_price / (1 - commPct / 100))
-                const rawReg = breakeven * (1 + regularPct / 100)
-                newPrice = Math.ceil(rawReg / 5) * 5
-            }
-            if (type === 'breakeven') {
-                const commPct = (item.exact_category_commission !== null && item.exact_category_commission !== undefined)
-                    ? item.exact_category_commission
-                    : (item.commission_percent !== null ? item.commission_percent : 25)
-                const breakeven = calculateExactBreakevenPrice({
-                    purchasingPrice: item.purchasing_price,
-                    categoryCommissionRate: commPct,
-                    otherFees
-                }) || (item.purchasing_price / (1 - commPct / 100))
-                newPrice = Math.round(breakeven / 5) * 5
-            }
-            if (type === 'lowest_live') {
-                let lowest = Infinity
-                Object.values(item.live_prices || {}).forEach(lp => {
-                    const price = lp.special_price || lp.price
-                    if (price > 0 && price < lowest) lowest = price
-                })
-                if (lowest !== Infinity) newPrice = lowest
-            }
-            if (type === 'live_1' && item.seller_sku1 && item.live_prices?.[item.seller_sku1]) {
-                newPrice = item.live_prices[item.seller_sku1].special_price || item.live_prices[item.seller_sku1].price
-            }
-            if (type === 'live_2' && item.seller_sku2 && item.live_prices?.[item.seller_sku2]) {
-                newPrice = item.live_prices[item.seller_sku2].special_price || item.live_prices[item.seller_sku2].price
-            }
-            if (type === 'live_3' && item.seller_sku3 && item.live_prices?.[item.seller_sku3]) {
-                newPrice = item.live_prices[item.seller_sku3].special_price || item.live_prices[item.seller_sku3].price
-            }
-            if (type === 'live_4' && item.seller_sku4 && item.live_prices?.[item.seller_sku4]) {
-                newPrice = item.live_prices[item.seller_sku4].special_price || item.live_prices[item.seller_sku4].price
+                if (type === 'regular') {
+                    const commPct = (item.exact_category_commission !== null && item.exact_category_commission !== undefined)
+                        ? item.exact_category_commission
+                        : (item.commission_percent !== null ? item.commission_percent : 25)
+                    const breakeven = calculateExactBreakevenPrice({
+                        purchasingPrice: item.purchasing_price,
+                        categoryCommissionRate: commPct,
+                        otherFees
+                    }) || (item.purchasing_price / (1 - commPct / 100))
+                    const rawReg = breakeven * (1 + regularPct / 100)
+                    return Math.ceil(rawReg / 5) * 5
+                }
+                if (type === 'breakeven') {
+                    const commPct = (item.exact_category_commission !== null && item.exact_category_commission !== undefined)
+                        ? item.exact_category_commission
+                        : (item.commission_percent !== null ? item.commission_percent : 25)
+                    const breakeven = calculateExactBreakevenPrice({
+                        purchasingPrice: item.purchasing_price,
+                        categoryCommissionRate: commPct,
+                        otherFees
+                    }) || (item.purchasing_price / (1 - commPct / 100))
+                    return Math.round(breakeven / 5) * 5
+                }
+                if (type === 'lowest_live') {
+                    let lowest = Infinity
+                    Object.values(item.live_prices || {}).forEach(lp => {
+                        const price = lp.special_price || lp.price
+                        if (price > 0 && price < lowest) lowest = price
+                    })
+                    return lowest !== Infinity ? lowest : null
+                }
+                if (type === 'live_1' || type === 'live_2' || type === 'live_3' || type === 'live_4') {
+                    const idx = Number(type.split('_')[1]) - 1
+                    const sku = skus[idx]
+                    const lp = sku ? (item.live_prices?.[`${sku}_slot_${idx}`] || item.live_prices?.[sku]) : null
+                    return lp ? (lp.special_price || lp.price) : null
+                }
+                return null
             }
 
-            return { ...item, market_price: newPrice }
+            const fixedTarget = (type !== 'increase' && type !== 'decrease') ? calcFixedTarget() : null
+
+            if (activeSlots.length === 0) {
+                if (applyBulkOnlyIfEmpty && item.market_price && item.market_price > 0) return item
+                let newPrice = item.market_price || 0
+                if (type === 'increase') newPrice += amount
+                else if (type === 'decrease') newPrice = Math.max(0, newPrice - amount)
+                else if (fixedTarget !== null) newPrice = fixedTarget
+                return { ...item, market_price: newPrice }
+            }
+
+            const nextSkuPrices: Record<number, any> = { ...(item.sku_prices || {}) }
+            let firstMarket: number | null = null
+
+            for (const i of activeSlots) {
+                const slot = i + 1
+                const sku = skus[i] as string
+                const base = getSlotBasePrices(item, slot, sku)
+                const cur = base.market_price
+
+                let nextMarket = cur
+                if (!(applyBulkOnlyIfEmpty && cur && cur > 0)) {
+                    if (type === 'increase') {
+                        nextMarket = (cur || 0) + amount
+                    } else if (type === 'decrease') {
+                        nextMarket = Math.max(0, (cur || 0) - amount)
+                    } else if (fixedTarget !== null) {
+                        nextMarket = fixedTarget
+                    }
+                }
+                nextSkuPrices[slot] = { ...base, market_price: nextMarket }
+                if (firstMarket === null && nextMarket != null) firstMarket = nextMarket
+            }
+
+            return { ...item, sku_prices: nextSkuPrices, market_price: firstMarket ?? item.market_price }
         }))
     }
 
-    const handleBulkSave = async () => {
-        if (!confirm(`Save Daraz Price changes for ${selectedProductIds.size} products?`)) return
+    const saveSelectedSkuAndGlobalPrices = async (fieldLabel: string) => {
+        const selected = data.filter(d => selectedProductIds.has(d.product_id))
+        if (selected.length === 0) return
+        if (!confirm(`Save ${fieldLabel} changes for ${selected.length} products (all SKUs)?`)) return
         setIsBulkSaving(true)
         try {
-            const updates = data.filter(d => selectedProductIds.has(d.product_id)).map(d => ({
-                product_id: d.product_id,
-                market_price: d.market_price
-            }))
-            const res = await bulkUpdateDarazAvgPrice(updates)
-            if (res.success) {
-                alert('✓ Bulk update successful!')
-                loadData()
+            const skuUpdates: { product_id: string, slots: { slot: number, seller_sku: string | null, market_price: number | null, campaign_price: number | null, mega_campaign_price: number | null }[] }[] = []
+            const fallbackGlobalUpdates: { product_id: string, market_price?: number | null, campaign_price?: number | null, mega_campaign_price?: number | null }[] = []
+
+            for (const d of selected) {
+                const skus = [d.seller_sku1, d.seller_sku2, d.seller_sku3, d.seller_sku4]
+                const activeSlots = [0, 1, 2, 3].filter(i => !!skus[i])
+                if (activeSlots.length > 0) {
+                    skuUpdates.push({
+                        product_id: d.product_id,
+                        slots: activeSlots.map(i => {
+                            const slot = i + 1
+                            const base = getSlotBasePrices(d, slot, skus[i] as string)
+                            return { slot, ...base }
+                        })
+                    })
+                } else {
+                    fallbackGlobalUpdates.push({
+                        product_id: d.product_id,
+                        market_price: d.market_price,
+                        campaign_price: d.campaign_price,
+                        mega_campaign_price: d.mega_campaign_price ?? null
+                    })
+                }
             }
+
+            if (skuUpdates.length > 0) {
+                await bulkSaveSkuPrices(skuUpdates)
+            }
+            if (fallbackGlobalUpdates.length > 0) {
+                await bulkUpdateDarazAvgPrice(fallbackGlobalUpdates)
+            }
+            alert(`✓ ${fieldLabel} prices saved successfully!`)
+            loadData()
         } catch (err: any) {
             alert(`Bulk save error: ${err.message}`)
         } finally {
@@ -568,77 +646,98 @@ export default function DarazAverageSalesPricePage() {
         }
     }
 
-    const handleCampaignBulkMath = (type: 'discount_pct' | 'discount_amt' | 'breakeven_pct' | 'breakeven_amt' | 'regular') => {
+    const handleBulkSave = async () => {
+        await saveSelectedSkuAndGlobalPrices('Daraz Price')
+    }
+
+    const handleCampaignBulkMath = (type: 'increase' | 'decrease' | 'discount_pct' | 'discount_amt' | 'breakeven_pct' | 'breakeven_amt' | 'regular') => {
         let amount = 0
         if (type !== 'regular') {
-            const val = prompt(`Enter value for ${type.replace('_', ' ')}:`)
+            const label = type === 'increase' ? 'increase amount' : type === 'decrease' ? 'decrease amount' : type.replace('_', ' ')
+            const val = prompt(`Enter value for ${label}:`)
             if (!val || isNaN(parseFloat(val))) return
             amount = parseFloat(val)
         }
 
+        const targetField: 'campaign_price' | 'mega_campaign_price' =
+            targetPlatform === 'mega_campaign' ? 'mega_campaign_price' : 'campaign_price'
+
         setData(prev => prev.map(item => {
             if (!selectedProductIds.has(item.product_id)) return item
 
-            if (applyBulkOnlyIfEmpty && item.campaign_price && item.campaign_price > 0) {
-                return item // Skip because campaign price is not empty
-            }
-
             if (applyBulkOnlyIfPurchase && (!item.purchasing_price || item.purchasing_price < 1)) {
-                return item // Skip because it has no valid purchasing price
+                return item
             }
 
-            let newCampaignPrice = item.campaign_price || 0
+            const commPct = (item.exact_category_commission !== null && item.exact_category_commission !== undefined)
+                ? item.exact_category_commission
+                : (item.commission_percent !== null ? item.commission_percent : 25)
+            const breakeven = calculateExactBreakevenPrice({
+                purchasingPrice: item.purchasing_price,
+                categoryCommissionRate: commPct,
+                otherFees
+            }) || (item.purchasing_price / (1 - commPct / 100))
 
-            if (type === 'regular') {
-                newCampaignPrice = item.regular_sales_price || 0
-            } else if (type === 'discount_pct') {
-                const darazPrice = item.market_price || 0
-                newCampaignPrice = Math.round(darazPrice - (darazPrice * (amount / 100)))
-            } else if (type === 'discount_amt') {
-                const darazPrice = item.market_price || 0
-                newCampaignPrice = Math.round(darazPrice - amount)
-            } else if (type === 'breakeven_pct' || type === 'breakeven_amt') {
-                const commPct = (item.exact_category_commission !== null && item.exact_category_commission !== undefined)
-                    ? item.exact_category_commission
-                    : (item.commission_percent !== null ? item.commission_percent : 25)
-                const breakeven = calculateExactBreakevenPrice({
-                    purchasingPrice: item.purchasing_price,
-                    categoryCommissionRate: commPct,
-                    otherFees
-                }) || (item.purchasing_price / (1 - commPct / 100))
-                if (type === 'breakeven_pct') {
-                    newCampaignPrice = Math.round(breakeven + (breakeven * (amount / 100)))
-                } else {
-                    newCampaignPrice = Math.round(breakeven + amount)
+            const computeNext = (curVal: number | null | undefined, darazVal: number | null | undefined): number => {
+                if (type === 'increase') return (curVal || 0) + amount
+                if (type === 'decrease') return Math.max(0, (curVal || 0) - amount)
+                if (type === 'regular') return item.regular_sales_price || 0
+                if (type === 'discount_pct') {
+                    const d = darazVal || 0
+                    return Math.round(d - (d * (amount / 100)))
                 }
+                if (type === 'discount_amt') {
+                    const d = darazVal || 0
+                    return Math.max(0, Math.round(d - amount))
+                }
+                if (type === 'breakeven_pct') return Math.round(breakeven + (breakeven * (amount / 100)))
+                return Math.round(breakeven + amount)
             }
 
-            return { ...item, campaign_price: newCampaignPrice }
+            const skus = [item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4]
+            const activeSlots = [0, 1, 2, 3].filter(i => !!skus[i])
+
+            if (activeSlots.length === 0) {
+                const cur = item[targetField]
+                if (applyBulkOnlyIfEmpty && cur && cur > 0) return item
+                return { ...item, [targetField]: computeNext(cur, item.market_price) }
+            }
+
+            const nextSkuPrices: Record<number, any> = { ...(item.sku_prices || {}) }
+            let firstTarget: number | null = null
+
+            for (const i of activeSlots) {
+                const slot = i + 1
+                const sku = skus[i] as string
+                const base = getSlotBasePrices(item, slot, sku)
+                const cur = base[targetField]
+
+                let nextVal = cur
+                if (!(applyBulkOnlyIfEmpty && cur && cur > 0)) {
+                    nextVal = computeNext(cur, base.market_price)
+                }
+                nextSkuPrices[slot] = { ...base, [targetField]: nextVal }
+                if (firstTarget === null && nextVal != null) firstTarget = nextVal
+            }
+
+            return {
+                ...item,
+                sku_prices: nextSkuPrices,
+                [targetField]: firstTarget ?? item[targetField]
+            }
         }))
     }
 
     const handleCampaignBulkSave = async () => {
-        if (!confirm(`Save Campaign Price changes for ${selectedProductIds.size} products?`)) return
-        setIsBulkSaving(true)
-        try {
-            const updates = data.filter(d => selectedProductIds.has(d.product_id)).map(d => ({
-                product_id: d.product_id,
-                campaign_price: d.campaign_price
-            }))
-            const res = await bulkUpdateDarazAvgPrice(updates)
-            if (res.success) {
-                alert('✓ Campaign prices saved successfully!')
-                loadData()
-            }
-        } catch (err: any) {
-            alert(`Campaign save error: ${err.message}`)
-        } finally {
-            setIsBulkSaving(false)
-        }
+        const label = targetPlatform === 'mega_campaign' ? 'M. Campaign Price' : 'Campaign Price'
+        await saveSelectedSkuAndGlobalPrices(label)
     }
 
     const handleBulkPush = async (targetStoreIds?: string[]) => {
-        const selected = data.filter(d => selectedProductIds.has(d.product_id) && (d.market_price ?? 0) > 0)
+        const selected = data.filter(d =>
+            selectedProductIds.has(d.product_id) &&
+            ((d.market_price ?? 0) > 0 || Object.values(d.sku_prices || {}).some(sp => (sp.market_price ?? 0) > 0))
+        )
         if (selected.length === 0) {
             alert('No valid items selected (make sure Daraz Price is set).')
             return
@@ -1231,6 +1330,87 @@ export default function DarazAverageSalesPricePage() {
         }
     }
 
+    // ───── Per-SKU (Live 1-4) price modal ─────
+    type SkuDraft = { market: string, campaign: string, mega: string }
+    const emptyDraft = (): SkuDraft => ({ market: '', campaign: '', mega: '' })
+    const [skuModalProduct, setSkuModalProduct] = useState<DarazAvgPriceItem | null>(null)
+    const [skuDrafts, setSkuDrafts] = useState<SkuDraft[]>([emptyDraft(), emptyDraft(), emptyDraft(), emptyDraft()])
+    const [skuCopyFirst, setSkuCopyFirst] = useState(false)
+    const [isSavingSkuPrices, setIsSavingSkuPrices] = useState(false)
+
+    const openSkuPriceModal = (item: DarazAvgPriceItem) => {
+        const drafts = [1, 2, 3, 4].map(slot => {
+            const sp = item.sku_prices?.[slot]
+            const m = sp ? sp.market_price : item.market_price
+            const c = sp ? sp.campaign_price : item.campaign_price
+            const g = sp ? sp.mega_campaign_price : item.mega_campaign_price
+            return {
+                market: m != null ? String(m) : '',
+                campaign: c != null ? String(c) : '',
+                mega: g != null ? String(g) : ''
+            }
+        })
+        setSkuDrafts(drafts)
+        setSkuCopyFirst(false)
+        setSkuModalProduct(item)
+    }
+
+    const updateSkuDraft = (idx: number, field: keyof SkuDraft, value: string) => {
+        setSkuDrafts(prev => {
+            const next = prev.map(d => ({ ...d }))
+            next[idx][field] = value
+            if (idx === 0 && skuCopyFirst) {
+                for (let i = 1; i < 4; i++) next[i] = { ...next[0] }
+            }
+            return next
+        })
+    }
+
+    const copyFirstToAll = () => {
+        setSkuDrafts(prev => prev.map((d, i) => (i === 0 ? d : { ...prev[0] })))
+    }
+
+    const handleSaveSkuPrices = async () => {
+        if (!skuModalProduct) return
+        const item = skuModalProduct
+        const skus = [item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4]
+        const parse = (s: string) => (s.trim() === '' ? null : parseFloat(s))
+        const slots: { slot: number, seller_sku: string | null, market_price: number | null, campaign_price: number | null, mega_campaign_price: number | null }[] = []
+        for (let i = 0; i < 4; i++) {
+            if (!skus[i]) continue
+            const m = parse(skuDrafts[i].market), c = parse(skuDrafts[i].campaign), g = parse(skuDrafts[i].mega)
+            if ([m, c, g].some(v => v !== null && (isNaN(v as number) || (v as number) < 0))) {
+                alert('Please enter valid numeric prices')
+                return
+            }
+            slots.push({ slot: i + 1, seller_sku: skus[i], market_price: m, campaign_price: c, mega_campaign_price: g })
+        }
+        setIsSavingSkuPrices(true)
+        try {
+            await saveSkuPrices(item.product_id, slots)
+            const skuPricesNew: Record<number, any> = {}
+            slots.forEach(s => {
+                skuPricesNew[s.slot] = { seller_sku: s.seller_sku, market_price: s.market_price, campaign_price: s.campaign_price, mega_campaign_price: s.mega_campaign_price }
+            })
+            const firstVal = (k: 'market_price' | 'campaign_price' | 'mega_campaign_price') => {
+                const f = slots.find(s => s[k] != null)
+                return f ? (f[k] as number) : null
+            }
+            setData(prev => prev.map(it => it.product_id === item.product_id ? {
+                ...it,
+                sku_prices: skuPricesNew,
+                market_price: firstVal('market_price'),
+                campaign_price: firstVal('campaign_price'),
+                mega_campaign_price: firstVal('mega_campaign_price')
+            } : it))
+            setSkuModalProduct(null)
+        } catch (err: any) {
+            alert(`Save failed: ${err.message}`)
+        } finally {
+            setIsSavingSkuPrices(false)
+        }
+    }
+
     const openEditPriceModal = (item: DarazAvgPriceItem) => {
         setEditPriceModalProduct(item)
         setModalMarketPrice(item.market_price != null ? item.market_price.toString() : '')
@@ -1494,19 +1674,32 @@ export default function DarazAverageSalesPricePage() {
         }
 
         if (targetPlatform === 'daraz' && applyBulkOnlyIfEmpty && matches) {
-            matches = (!item.market_price || item.market_price === 0);
+            const activeSlots = [0, 1, 2, 3].filter(i => !![item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4][i]);
+            matches = activeSlots.length > 0
+                ? activeSlots.some(i => !(item.sku_prices?.[i + 1]?.market_price ?? item.market_price))
+                : (!item.market_price || item.market_price === 0);
         }
 
         if (targetPlatform === 'daraz' && applyBulkOnlyIfMrp && matches) {
             matches = (item.mrp_price != null && item.mrp_price > 0);
         }
 
-        if (targetPlatform === 'campaign' && applyBulkOnlyIfPurchase && matches) {
+        if ((targetPlatform === 'campaign' || targetPlatform === 'mega_campaign') && applyBulkOnlyIfPurchase && matches) {
             matches = (item.purchasing_price != null && item.purchasing_price >= 1);
         }
 
         if (targetPlatform === 'campaign' && applyBulkOnlyIfEmpty && matches) {
-            matches = (!item.campaign_price || item.campaign_price === 0);
+            const activeSlots = [0, 1, 2, 3].filter(i => !![item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4][i]);
+            matches = activeSlots.length > 0
+                ? activeSlots.some(i => !(item.sku_prices?.[i + 1]?.campaign_price ?? item.campaign_price))
+                : (!item.campaign_price || item.campaign_price === 0);
+        }
+
+        if (targetPlatform === 'mega_campaign' && applyBulkOnlyIfEmpty && matches) {
+            const activeSlots = [0, 1, 2, 3].filter(i => !![item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4][i]);
+            matches = activeSlots.length > 0
+                ? activeSlots.some(i => !(item.sku_prices?.[i + 1]?.mega_campaign_price ?? item.mega_campaign_price))
+                : (!item.mega_campaign_price || item.mega_campaign_price === 0);
         }
 
         if (stockFilter !== 'all' && matches) {
@@ -1553,6 +1746,8 @@ export default function DarazAverageSalesPricePage() {
 
     if (competitorFilter === 'most_sold') {
         filteredData.sort((a, b) => (b.weekly_competitor_sold || 0) - (a.weekly_competitor_sold || 0))
+    } else if (salesDays !== 'new_listed') {
+        filteredData.sort((a, b) => (b.sold_qty || 0) - (a.sold_qty || 0))
     }
 
     const totalPages = Math.ceil(filteredData.length / itemsPerPage)
@@ -2324,8 +2519,8 @@ export default function DarazAverageSalesPricePage() {
                                             </div>
                                         </div>
 
-                                        {/* ─── 3. Live Price Section (4 Mini Cards) ─── */}
-                                        <div className="flex items-center gap-2.5 w-[580px] shrink-0 border-l border-[#ECEEF3] pl-5">
+                                        {/* ─── 3. Live Price Section (per-SKU compartments: live info | Daraz/Campaign/M Campaign) ─── */}
+                                        <div className="flex items-center gap-2.5 w-[1250px] shrink-0 border-l border-[#ECEEF3] pl-5">
                                             {[item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4].map((sku, idx) => {
                                                 const slotKey = sku ? `${sku}_slot_${idx}` : null
                                                 const liveDetails = (slotKey && item.live_prices?.[slotKey])
@@ -2335,23 +2530,25 @@ export default function DarazAverageSalesPricePage() {
                                                 const accountName = [item.seller_account1, item.seller_account2, item.seller_account3, item.seller_account4][idx]
                                                 const accountSoldQty = accountName ? (item.sold_qty_by_account?.[accountName] || 0) : 0
 
-                                                if (!liveDetails || isInactive) {
+                                                // Empty slot (no SKU configured)
+                                                if (!sku) {
                                                     return (
-                                                        <div key={idx} className="flex-1 rounded-xl border border-dashed border-[#E5E7EB] bg-[#F9FAFB] flex flex-col items-center justify-center gap-1 h-[112px]">
+                                                        <div key={idx} className="w-[84px] shrink-0 rounded-xl border border-dashed border-[#E5E7EB] bg-[#F9FAFB] flex flex-col items-center justify-center gap-1 h-[112px]">
                                                             <span className="text-[11px] font-semibold uppercase tracking-[0.8px] text-[#9CA3AF]">LIVE {idx + 1}</span>
                                                             <span className="text-[11px] text-[#9CA3AF]">—</span>
                                                         </div>
                                                     )
                                                 }
 
-                                                const sellingPrice = liveDetails.special_price || liveDetails.price
-                                                const originalPrice = liveDetails.special_price ? liveDetails.price : null
-                                                const stockQty = liveDetails.quantity || 0
-                                                const isStockOut = stockQty === 0
-                                                const isLowStock = stockQty > 0 && stockQty <= 5
-                                                const isAboveMrpLive = mrpVal != null && sellingPrice > mrpVal
-                                                const liveProfitInfo = calcPriceProfitDetail(sellingPrice)
-                                                const liveProfit = liveProfitInfo.profit
+                                                const hasLive = !!liveDetails && !isInactive
+                                                const sellingPrice = hasLive ? (liveDetails!.special_price || liveDetails!.price) : 0
+                                                const originalPrice = hasLive && liveDetails!.special_price ? liveDetails!.price : null
+                                                const stockQty = hasLive ? (liveDetails!.quantity || 0) : 0
+                                                const isStockOut = hasLive && stockQty === 0
+                                                const isLowStock = hasLive && stockQty > 0 && stockQty <= 5
+                                                const isAboveMrpLive = hasLive && mrpVal != null && sellingPrice > mrpVal
+                                                const liveProfitInfo = hasLive ? calcPriceProfitDetail(sellingPrice) : { profit: null, tooltip: '' } as any
+                                                const liveProfit: number | null = liveProfitInfo.profit
 
                                                 const getStoreAlias = (storeName?: string | null) => {
                                                     if (!storeName) return 'STORE'
@@ -2363,13 +2560,13 @@ export default function DarazAverageSalesPricePage() {
                                                     return storeName.toUpperCase().slice(0, 10)
                                                 }
 
-                                                const storeAlias = getStoreAlias(liveDetails.store_name)
+                                                const storeAlias = getStoreAlias(hasLive ? liveDetails!.store_name : accountName)
                                                 const storeTheme = (storeColorMap[storeAlias] || DEFAULT_STORE_THEME) as { bg: string; text: string; border: string }
 
-                                                let miniCardBg = 'bg-white border-[#E5E7EB]'
+                                                let miniCardBg = hasLive ? 'bg-white border-[#E5E7EB]' : 'bg-[#F9FAFB] border-dashed border-[#D1D5DB]'
                                                 let priceClass = isAboveMrpLive ? 'text-[#DC2626]' : 'text-[#111827]'
-                                                let stockText = `📦 ${stockQty}`
-                                                let stockBadgeClass = 'bg-[#DCFCE7] text-[#16A34A] border-transparent'
+                                                let stockText = hasLive ? `📦 ${stockQty}` : '📦 —'
+                                                let stockBadgeClass = hasLive ? 'bg-[#DCFCE7] text-[#16A34A] border-transparent' : 'bg-[#F3F4F6] text-[#6B7280] border-transparent'
 
                                                 if (isStockOut) {
                                                     miniCardBg = 'bg-[#FEF2F2] border-[#F87171]'
@@ -2382,49 +2579,86 @@ export default function DarazAverageSalesPricePage() {
                                                     stockText = `Low Stock (${stockQty})`
                                                 }
 
+                                                const priceRows = [
+                                                    { icon: '🛒', label: 'Daraz', color: 'text-[#6B7280]', v: item.sku_prices?.[idx + 1]?.market_price },
+                                                    { icon: '🏷', label: 'Campaign', color: 'text-[#6B7280]', v: item.sku_prices?.[idx + 1]?.campaign_price },
+                                                    { icon: '⚡', label: 'M Campaign', color: 'text-[#E11D48]', v: item.sku_prices?.[idx + 1]?.mega_campaign_price }
+                                                ] as { icon: string, label: string, color: string, v: number | null | undefined }[]
+
                                                 return (
                                                     <div
                                                         key={idx}
-                                                        className={`flex-1 rounded-xl border ${miniCardBg} p-2 flex flex-col justify-between h-[112px] cursor-default overflow-hidden`}
-                                                        title={isAboveMrpLive ? `Price is above MRP (MRP: Rs.${mrpVal})` : undefined}
+                                                        className={`w-[300px] shrink-0 rounded-xl border ${miniCardBg} flex h-[112px] cursor-default overflow-hidden`}
+                                                        title={isAboveMrpLive ? `Price is above MRP (MRP: Rs.${mrpVal})` : (!hasLive ? (isInactive ? 'Listing inactive on Daraz' : 'No live price synced for this SKU') : undefined)}
                                                     >
-                                                        <div className="flex items-center justify-between">
-                                                            <span className="text-[11px] font-semibold uppercase tracking-[0.8px] text-[#6C4CF1]">LIVE {idx + 1}</span>
-                                                            <span className={`inline-flex text-[10px] font-extrabold px-[7px] py-[1.5px] rounded-[6px] border ${storeTheme.bg} ${storeTheme.text} ${storeTheme.border}`}>
-                                                                {storeAlias}
-                                                            </span>
-                                                        </div>
-
-                                                        <div className="flex items-baseline justify-between gap-1 leading-tight my-0.5">
-                                                            <div className="flex items-baseline gap-1 truncate">
-                                                                <span className={`text-[14px] font-bold ${priceClass}`}>
-                                                                    Rs.{sellingPrice.toLocaleString()}
+                                                        {/* Column 1: live price / sold / stock */}
+                                                        <div className="w-[128px] shrink-0 p-2 flex flex-col justify-between">
+                                                            <div className="flex items-center justify-between gap-1">
+                                                                <span className={`text-[11px] font-semibold uppercase tracking-[0.8px] ${hasLive ? 'text-[#6C4CF1]' : 'text-[#9CA3AF]'}`}>LIVE {idx + 1}</span>
+                                                                <span className={`inline-flex text-[10px] font-extrabold px-[6px] py-[1.5px] rounded-[6px] border truncate ${storeTheme.bg} ${storeTheme.text} ${storeTheme.border}`}>
+                                                                    {storeAlias}
                                                                 </span>
-                                                                {originalPrice && (
-                                                                    <span className="text-[10px] font-medium text-[#9CA3AF] line-through">
-                                                                        Rs.{originalPrice.toLocaleString()}
+                                                            </div>
+
+                                                            {hasLive ? (
+                                                                <div className="leading-tight my-0.5">
+                                                                    <div className="flex items-baseline gap-1">
+                                                                        <span className={`text-[14px] font-bold ${priceClass}`}>Rs.{sellingPrice.toLocaleString()}</span>
+                                                                        {originalPrice && (
+                                                                            <span className="text-[10px] font-medium text-[#9CA3AF] line-through">Rs.{originalPrice.toLocaleString()}</span>
+                                                                        )}
+                                                                    </div>
+                                                                    {liveProfit !== null && (
+                                                                        <span
+                                                                            className={`text-[11px] font-bold cursor-help ${liveProfit >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}
+                                                                            title={liveProfitInfo.tooltip || undefined}
+                                                                        >
+                                                                            {liveProfit >= 0 ? '+' : ''}Rs.{liveProfit.toFixed(1)}
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                            ) : (
+                                                                <div className="text-[11px] text-[#9CA3AF] my-0.5">{isInactive ? 'Inactive' : 'No live price'}</div>
+                                                            )}
+
+                                                            <div className="flex items-center gap-1 flex-wrap">
+                                                                {accountSoldQty > 0 && (
+                                                                    <span className="inline-flex text-[10px] font-semibold bg-[#EEF2FF] text-[#4F46E5] px-[6px] py-[2px] rounded-full">
+                                                                        {accountSoldQty} Sold
                                                                     </span>
                                                                 )}
-                                                            </div>
-                                                            {liveProfit !== null && (
-                                                                <span
-                                                                    className={`text-[11px] font-bold shrink-0 cursor-help ${liveProfit >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}
-                                                                    title={liveProfitInfo.tooltip || undefined}
-                                                                >
-                                                                    {liveProfit >= 0 ? '+' : ''}Rs.{liveProfit.toFixed(1)}
+                                                                <span className={`inline-flex items-center text-[10px] px-[6px] py-[2px] rounded-full border ${stockBadgeClass}`}>
+                                                                    {stockText}
                                                                 </span>
-                                                            )}
+                                                            </div>
                                                         </div>
 
-                                                        <div className="flex items-center gap-1 flex-wrap">
-                                                            {accountSoldQty > 0 && (
-                                                                <span className="inline-flex text-[10px] font-semibold bg-[#EEF2FF] text-[#4F46E5] px-[6px] py-[2px] rounded-full">
-                                                                    {accountSoldQty} Sold
-                                                                </span>
-                                                            )}
-                                                            <span className={`inline-flex items-center text-[10px] px-[6px] py-[2px] rounded-full border ${stockBadgeClass}`}>
-                                                                {stockText}
-                                                            </span>
+                                                        {/* Column 2: Daraz / Campaign / M Campaign with profit */}
+                                                        <div className="flex-1 min-w-0 border-l border-[#ECEEF3] bg-[#FAFAFB]/60 p-2 flex flex-col justify-center gap-1 relative">
+                                                            <button
+                                                                onClick={() => openSkuPriceModal(item)}
+                                                                className="absolute top-1 right-1 p-0.5 rounded text-[#6B7280] hover:text-[#111827] hover:bg-[#F3F4F6] cursor-pointer"
+                                                                title="Edit Daraz / Campaign / M Campaign prices"
+                                                            >
+                                                                <Edit2 size={11} />
+                                                            </button>
+                                                            {priceRows.map(row => {
+                                                                const pv = row.v != null ? calcPriceProfitDetail(row.v).profit : null
+                                                                const aboveMrp = row.v != null && mrpVal != null && row.v > mrpVal
+                                                                return (
+                                                                    <div key={row.label} className="flex items-center justify-between gap-1 leading-tight" title={row.label}>
+                                                                        <span className="text-[15px] leading-none" title={row.label}>{row.icon}</span>
+                                                                        {row.v != null ? (
+                                                                            <span className="flex items-baseline gap-1 whitespace-nowrap">
+                                                                                <span className={`text-[12px] font-bold ${aboveMrp ? 'text-[#DC2626]' : 'text-[#111827]'}`}>Rs.{row.v.toLocaleString()}</span>
+                                                                                {pv !== null && (
+                                                                                    <span className={`text-[10px] font-bold ${pv >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>{pv >= 0 ? '+' : ''}{pv.toFixed(1)}</span>
+                                                                                )}
+                                                                            </span>
+                                                                        ) : <span className="text-[12px] font-semibold text-[#9CA3AF]">—</span>}
+                                                                    </div>
+                                                                )
+                                                            })}
                                                         </div>
                                                     </div>
                                                 )
@@ -2482,81 +2716,12 @@ export default function DarazAverageSalesPricePage() {
                                             </div>
                                         </div>
 
-                                        {/* ─── 5. Marketplace Prices (Daraz, Campaign, M Campaign) ─── */}
-                                        <div className="flex flex-col justify-center gap-1.5 w-[240px] shrink-0 border-l border-[#ECEEF3] pl-4 pr-1">
-                                            {/* Daraz (Top) */}
-                                            <div className="flex items-center justify-between gap-1">
-                                                <span className="text-[11px] font-semibold text-[#6B7280]">🛒 Daraz</span>
-                                                <div className="flex items-center gap-1.5">
-                                                    {item.market_price != null ? (
-                                                        <span className={`text-[14px] font-semibold ${(mrpVal != null && item.market_price > mrpVal) ? 'text-[#DC2626]' : 'text-[#111827]'}`}>
-                                                            Rs.{item.market_price.toLocaleString()}
-                                                        </span>
-                                                    ) : (
-                                                        <span className="text-[14px] font-semibold text-[#9CA3AF]">—</span>
-                                                    )}
-                                                    {darazProfit !== null && (
-                                                        <span
-                                                            className={`text-[11px] font-bold cursor-help ${darazProfit >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}
-                                                            title={darazProfitInfo.tooltip || undefined}
-                                                        >
-                                                            {darazProfit >= 0 ? '+' : ''}Rs.{darazProfit.toFixed(1)}
-                                                        </span>
-                                                    )}
-                                                </div>
-                                            </div>
-
-                                            {/* Campaign (Middle) */}
-                                            <div className="flex items-center justify-between gap-1">
-                                                <span className="text-[11px] font-semibold text-[#6B7280]">🏷 Campaign</span>
-                                                <div className="flex items-center gap-1.5">
-                                                    {item.campaign_price != null ? (
-                                                        <span className={`text-[14px] font-semibold ${(mrpVal != null && item.campaign_price > mrpVal) ? 'text-[#DC2626]' : 'text-[#111827]'}`}>
-                                                            Rs.{item.campaign_price.toLocaleString()}
-                                                        </span>
-                                                    ) : (
-                                                        <span className="text-[14px] font-semibold text-[#9CA3AF]">—</span>
-                                                    )}
-                                                    {campaignProfit !== null && (
-                                                        <span
-                                                            className={`text-[11px] font-bold cursor-help ${campaignProfit >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}
-                                                            title={campaignProfitInfo.tooltip || undefined}
-                                                        >
-                                                            {campaignProfit >= 0 ? '+' : ''}Rs.{campaignProfit.toFixed(1)}
-                                                        </span>
-                                                    )}
-                                                </div>
-                                            </div>
-
-                                            {/* M Campaign (Mega Campaign - Bottom) */}
-                                            <div className="flex items-center justify-between gap-1">
-                                                <span className="text-[11px] font-semibold text-[#E11D48]" title="Mega Campaign">⚡ M Campaign</span>
-                                                <div className="flex items-center gap-1.5">
-                                                    {item.mega_campaign_price != null ? (
-                                                        <span className={`text-[14px] font-semibold ${(mrpVal != null && item.mega_campaign_price > mrpVal) ? 'text-[#DC2626]' : 'text-[#111827]'}`}>
-                                                            Rs.{item.mega_campaign_price.toLocaleString()}
-                                                        </span>
-                                                    ) : (
-                                                        <span className="text-[14px] font-semibold text-[#9CA3AF]">—</span>
-                                                    )}
-                                                    {megaCampaignProfit !== null && (
-                                                        <span
-                                                            className={`text-[11px] font-bold cursor-help ${megaCampaignProfit >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}
-                                                            title={megaCampaignProfitInfo.tooltip || undefined}
-                                                        >
-                                                            {megaCampaignProfit >= 0 ? '+' : ''}Rs.{megaCampaignProfit.toFixed(1)}
-                                                        </span>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        </div>
-
                                         {/* ─── 6. Action Buttons ─── */}
                                         <div className="flex flex-col items-center justify-center gap-2 w-[50px] shrink-0 border-l border-[#ECEEF3] pl-5">
                                             <button
-                                                onClick={() => openEditPriceModal(item)}
+                                                onClick={() => openSkuPriceModal(item)}
                                                 className="w-[36px] h-[36px] flex items-center justify-center rounded-[10px] text-[#6B7280] hover:text-[#111827] hover:bg-[#F3F4F6] transition-colors cursor-pointer"
-                                                title="Edit Daraz, Campaign & M Campaign Prices"
+                                                title="Edit Daraz, Campaign & M Campaign Prices (per SKU)"
                                             >
                                                 <Edit2 size={16} />
                                             </button>
@@ -2795,7 +2960,7 @@ export default function DarazAverageSalesPricePage() {
                         <select
                             value={targetPlatform}
                             onChange={(e) => {
-                                const val = e.target.value as 'daraz' | 'website' | 'campaign';
+                                const val = e.target.value as 'daraz' | 'website' | 'campaign' | 'mega_campaign';
                                 setTargetPlatform(val);
                                 setBulkMathAction('');
                                 setCampaignMathAction('');
@@ -2804,6 +2969,7 @@ export default function DarazAverageSalesPricePage() {
                         >
                             <option value="daraz">Target: Daraz</option>
                             <option value="campaign">Target: Campaign</option>
+                            <option value="mega_campaign">Target: M. Campaign</option>
                             <option value="website">Target: Website</option>
                         </select>
                     </div>
@@ -2897,7 +3063,7 @@ export default function DarazAverageSalesPricePage() {
                                 </button>
                             </div>
                         </>
-                    ) : targetPlatform === 'campaign' ? (
+                    ) : (targetPlatform === 'campaign' || targetPlatform === 'mega_campaign') ? (
                         <>
                             <div className="flex items-center gap-3 border-r border-gray-200 dark:border-zinc-800 pr-3">
                                 <div className="flex flex-col gap-1 pr-2">
@@ -2908,7 +3074,7 @@ export default function DarazAverageSalesPricePage() {
                                             onChange={(e) => setApplyBulkOnlyIfEmpty(e.target.checked)}
                                             className="rounded border-gray-300 text-amber-600 focus:ring-amber-600 w-3.5 h-3.5 cursor-pointer"
                                         />
-                                        Empty Daraz Price
+                                        {targetPlatform === 'mega_campaign' ? 'Empty M. Campaign' : 'Empty Campaign'}
                                     </label>
                                     <label className="flex items-center gap-1.5 text-[11px] font-medium text-gray-600 dark:text-gray-400 cursor-pointer whitespace-nowrap">
                                         <input
@@ -2932,7 +3098,9 @@ export default function DarazAverageSalesPricePage() {
                                     }}
                                     className="h-[38px] text-[13px] rounded-xl border border-gray-200 dark:border-zinc-700 bg-gray-50 dark:bg-zinc-800 px-3 font-medium outline-none focus:ring-2 focus:ring-amber-500/20 cursor-pointer"
                                 >
-                                    <option value="">Apply Campaign Math...</option>
+                                    <option value="">{targetPlatform === 'mega_campaign' ? 'Apply M. Campaign Math...' : 'Apply Campaign Math...'}</option>
+                                    <option value="increase">Increase Amount...</option>
+                                    <option value="decrease">Decrease Amount...</option>
                                     <option value="discount_pct">Discount by % from Daraz</option>
                                     <option value="discount_amt">Discount by Amount from Daraz</option>
                                     <option value="breakeven_pct">Breakeven + %</option>
@@ -2945,10 +3113,10 @@ export default function DarazAverageSalesPricePage() {
                                 <button
                                     onClick={handleCampaignBulkSave}
                                     disabled={isBulkSaving}
-                                    className="flex items-center gap-2 h-[38px] px-4 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-[13px] font-semibold transition-colors disabled:opacity-50 shadow-sm"
+                                    className={`flex items-center gap-2 h-[38px] px-4 ${targetPlatform === 'mega_campaign' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-amber-500 hover:bg-amber-600'} text-white rounded-xl text-[13px] font-semibold transition-colors disabled:opacity-50 shadow-sm whitespace-nowrap`}
                                 >
                                     {isBulkSaving ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
-                                    Save Price
+                                    Save Prices
                                 </button>
                             </div>
                         </>
@@ -3138,6 +3306,163 @@ export default function DarazAverageSalesPricePage() {
                     )}
                 </div>
             )}
+
+            {/* Per-SKU Marketplace Prices Modal (Live 1-4: Daraz, Campaign, M. Campaign) */}
+            {skuModalProduct && (() => {
+                const item = skuModalProduct
+                const commPct = (item.exact_category_commission !== null && item.exact_category_commission !== undefined)
+                    ? item.exact_category_commission
+                    : (item.commission_percent !== null ? item.commission_percent : 25)
+                const purchasing = item.purchasing_price || 0
+                const breakeven = calculateExactBreakevenPrice({ purchasingPrice: purchasing, categoryCommissionRate: commPct, otherFees }) || item.breakeven_price
+                const skus = [item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4]
+                const accounts = [item.seller_account1, item.seller_account2, item.seller_account3, item.seller_account4]
+                const profitOf = (s: string) => {
+                    const p = s.trim() === '' ? NaN : parseFloat(s)
+                    if (isNaN(p) || p <= 0 || purchasing <= 0) return null
+                    const profit = calculateExactProductProfit({ sellingPrice: p, purchasingPrice: purchasing, categoryCommissionRate: commPct, otherFees }).profit
+                    if (profit === null || profit === undefined) return null
+                    return { profit: profit as number, pct: ((profit as number) / p) * 100 }
+                }
+                const cols: { key: keyof SkuDraft, icon: string, label: string, head: string, ring: string }[] = [
+                    { key: 'market', icon: '🛒', label: 'Daraz Price', head: 'text-blue-700', ring: 'focus:ring-blue-500 focus:border-blue-500' },
+                    { key: 'campaign', icon: '🏷', label: 'Campaign Price', head: 'text-purple-700', ring: 'focus:ring-purple-500 focus:border-purple-500' },
+                    { key: 'mega', icon: '⚡', label: 'M. Campaign Price', head: 'text-rose-700', ring: 'focus:ring-rose-500 focus:border-rose-500' }
+                ]
+                const activeIdx = [0, 1, 2, 3].filter(i => !!skus[i])
+                return (
+                    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-4">
+                        <Card className="w-full max-w-4xl bg-white shadow-2xl border border-gray-100 rounded-2xl overflow-hidden max-h-[92vh] flex flex-col">
+                            {/* Header */}
+                            <div className="px-7 py-5 border-b border-gray-100 flex items-start justify-between">
+                                <div className="min-w-0">
+                                    <h2 className="text-lg font-bold text-gray-900">Set Prices for Each Seller SKU</h2>
+                                    <p className="text-sm text-gray-500 mt-0.5 truncate" title={item.product_name}>{item.product_name}</p>
+                                </div>
+                                <button onClick={() => setSkuModalProduct(null)} className="p-2 hover:bg-gray-100 rounded-full text-gray-400 hover:text-gray-700 cursor-pointer"><X size={20} /></button>
+                            </div>
+
+                            {/* Cost summary */}
+                            <div className="px-7 py-4 bg-gray-50 border-b border-gray-100 grid grid-cols-3 gap-4">
+                                {[
+                                    { label: 'Purchasing Price', value: purchasing ? `Rs. ${purchasing.toLocaleString()}` : '—' },
+                                    { label: 'Commission', value: `${commPct}%` },
+                                    { label: 'Breakeven Price', value: breakeven ? `Rs. ${breakeven.toFixed(1)}` : '—' }
+                                ].map(s => (
+                                    <div key={s.label} className="bg-white border border-gray-200 rounded-xl px-4 py-2.5">
+                                        <div className="text-xs font-medium text-gray-500">{s.label}</div>
+                                        <div className="text-lg font-bold text-gray-900">{s.value}</div>
+                                    </div>
+                                ))}
+                            </div>
+
+                            {/* Copy options */}
+                            <div className="px-7 py-3 border-b border-gray-100 flex flex-wrap items-center gap-x-6 gap-y-2">
+                                <label className="flex items-center gap-2 text-sm font-medium text-gray-800 cursor-pointer select-none">
+                                    <input
+                                        type="checkbox"
+                                        className="w-4 h-4"
+                                        checked={skuCopyFirst}
+                                        onChange={(e) => {
+                                            setSkuCopyFirst(e.target.checked)
+                                            if (e.target.checked) copyFirstToAll()
+                                        }}
+                                    />
+                                    Copy Price: use the same prices as Live 1
+                                </label>
+                                <button
+                                    onClick={copyFirstToAll}
+                                    className="px-3.5 py-1.5 rounded-lg border border-blue-300 bg-blue-50 text-blue-700 text-sm font-semibold hover:bg-blue-100 cursor-pointer"
+                                    title="Copy Live 1's three prices to all other SKUs one time"
+                                >
+                                    Global Copy
+                                </button>
+                                <span className="text-xs text-gray-500">Global Copy fills the other SKUs once. You can still change them after.</span>
+                            </div>
+
+                            {/* SKU table */}
+                            <div className="px-7 py-5 overflow-y-auto">
+                                {activeIdx.length === 0 ? (
+                                    <p className="text-sm text-gray-500">This product has no seller SKUs configured.</p>
+                                ) : (
+                                    <div className="space-y-3">
+                                        <div className="grid grid-cols-[210px_1fr_1fr_1fr] gap-4 px-1">
+                                            <div className="text-xs font-semibold uppercase tracking-wide text-gray-500">Seller SKU</div>
+                                            {cols.map(c => (
+                                                <div key={c.key} className={`text-sm font-bold ${c.head}`}>{c.icon} {c.label}</div>
+                                            ))}
+                                        </div>
+
+                                        {activeIdx.map(i => {
+                                            const linked = skuCopyFirst && i > 0
+                                            const ld = item.live_prices?.[`${skus[i]}_slot_${i}`] || item.live_prices?.[skus[i] as string]
+                                            return (
+                                                <div key={i} className={`grid grid-cols-[210px_1fr_1fr_1fr] gap-4 items-start border rounded-xl p-4 ${linked ? 'bg-blue-50/40 border-blue-100' : 'bg-white border-gray-200'}`}>
+                                                    {/* SKU info */}
+                                                    <div className="min-w-0 space-y-1">
+                                                        <div className="flex items-center gap-2">
+                                                            <span className="text-sm font-bold text-[#6C4CF1]">LIVE {i + 1}</span>
+                                                            {accounts[i] && <span className="text-xs font-semibold bg-gray-100 text-gray-700 px-2 py-0.5 rounded-md truncate">{accounts[i]}</span>}
+                                                        </div>
+                                                        <div className="text-xs text-gray-500 font-mono break-all">{skus[i]}</div>
+                                                        <div className="text-sm text-gray-600">
+                                                            Live price: {ld ? <b className="text-gray-900">Rs. {(ld.special_price || ld.price).toLocaleString()}</b> : <span className="text-gray-400">not available</span>}
+                                                        </div>
+                                                        {linked && <div className="text-xs font-medium text-blue-600">Same as Live 1</div>}
+                                                    </div>
+
+                                                    {/* Price inputs */}
+                                                    {cols.map(c => {
+                                                        const val = skuDrafts[i][c.key]
+                                                        const pf = profitOf(val)
+                                                        const below = val.trim() !== '' && breakeven > 0 && parseFloat(val) < breakeven
+                                                        return (
+                                                            <div key={c.key} className="space-y-1.5">
+                                                                <div className="relative">
+                                                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 text-sm font-medium">Rs.</span>
+                                                                    <input
+                                                                        type="number"
+                                                                        value={val}
+                                                                        disabled={linked}
+                                                                        placeholder="0"
+                                                                        onChange={(e) => updateSkuDraft(i, c.key, e.target.value)}
+                                                                        onKeyDown={(e) => { if (e.key === 'Enter') handleSaveSkuPrices() }}
+                                                                        className={`w-full h-11 pl-10 pr-3 text-base font-semibold text-gray-900 bg-white border ${below ? 'border-rose-400' : 'border-gray-300'} rounded-lg focus:outline-none focus:ring-2 ${c.ring} disabled:bg-gray-100 disabled:text-gray-500`}
+                                                                    />
+                                                                </div>
+                                                                {pf ? (
+                                                                    <div className={`text-sm font-semibold ${pf.profit >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                                                        {pf.profit >= 0 ? 'Profit' : 'Loss'}: {pf.profit >= 0 ? '+' : '-'}Rs. {Math.abs(pf.profit).toFixed(1)}
+                                                                        <span className="text-xs font-medium text-gray-500"> ({pf.pct.toFixed(1)}%)</span>
+                                                                    </div>
+                                                                ) : (
+                                                                    <div className="text-sm text-gray-400">Enter price to see profit</div>
+                                                                )}
+                                                                {below && <div className="text-xs font-semibold text-rose-600">Below breakeven (Rs. {breakeven.toFixed(1)})</div>}
+                                                            </div>
+                                                        )
+                                                    })}
+                                                </div>
+                                            )
+                                        })}
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Footer */}
+                            <div className="px-7 py-4 bg-gray-50 border-t border-gray-100 flex items-center justify-between">
+                                <span className="text-xs text-gray-500">Leave a price empty if it is not used.</span>
+                                <div className="flex items-center gap-2">
+                                    <Button variant="outline" onClick={() => setSkuModalProduct(null)} disabled={isSavingSkuPrices} className="border-gray-300 text-gray-700 text-sm h-10 px-5">Cancel</Button>
+                                    <Button onClick={handleSaveSkuPrices} disabled={isSavingSkuPrices} className="bg-[#16A34A] hover:bg-[#15803D] text-white font-semibold text-sm h-10 px-6 flex items-center gap-2 cursor-pointer">
+                                        {isSavingSkuPrices ? (<><Loader2 size={16} className="animate-spin" />Saving...</>) : (<><Check size={16} />Save Prices</>)}
+                                    </Button>
+                                </div>
+                            </div>
+                        </Card>
+                    </div>
+                )
+            })()}
 
             {/* Edit Marketplace Prices Modal (Daraz, Campaign, M. Campaign) */}
             {editPriceModalProduct && (() => {
@@ -3577,88 +3902,97 @@ export default function DarazAverageSalesPricePage() {
                 )
             })()}
 
-            {/* Push single product selection modal */}
-            {pushSelectProduct && (
-                <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-in fade-in duration-200">
-                    <Card className="w-full max-w-md bg-white dark:bg-zinc-900 shadow-2xl border-none rounded-2xl overflow-hidden">
-                        <div className="p-6">
-                            <div className="flex items-center justify-between mb-4">
-                                <h2 className="text-lg font-bold text-gray-900 dark:text-gray-100 flex items-center gap-2">
-                                    <UploadCloud className="text-green-500" size={22} />
-                                    Push Price to Daraz
-                                </h2>
-                                <button onClick={() => setPushSelectProduct(null)} className="p-2 hover:bg-gray-100 dark:hover:bg-zinc-800 rounded-full transition-colors">
-                                    <X size={20} className="text-gray-500" />
-                                </button>
+            {/* Push single product modal: one row per seller SKU / account with its own Daraz price */}
+            {pushSelectProduct && (() => {
+                const item = pushSelectProduct
+                const skus = [item.seller_sku1, item.seller_sku2, item.seller_sku3, item.seller_sku4]
+                const accounts = [item.seller_account1, item.seller_account2, item.seller_account3, item.seller_account4]
+                const rows = [0, 1, 2, 3].filter(i => !!skus[i]).map(i => {
+                    const ld = item.live_prices?.[`${skus[i]}_slot_${i}`] || item.live_prices?.[skus[i] as string]
+                    const own = item.sku_prices?.[i + 1]?.market_price ?? null
+                    const price = own ?? item.market_price ?? null
+                    return {
+                        slot: i + 1,
+                        sku: skus[i] as string,
+                        account: accounts[i] || ld?.store_name || 'Unknown account',
+                        storeId: ld?.store_id || null,
+                        livePrice: ld ? (ld.special_price || ld.price) : null,
+                        price,
+                        isOwn: own != null
+                    }
+                })
+                const pushable = rows.filter(r => r.price != null && r.price > 0)
+                const toEntry = (r: typeof rows[number]) => ({ seller_sku: r.sku, store_id: r.storeId, account: r.account, price: r.price as number })
+                const close = () => setPushSelectProduct(null)
+                return (
+                    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+                        <Card className="w-full max-w-2xl bg-white shadow-2xl border-none rounded-2xl overflow-hidden max-h-[92vh] flex flex-col">
+                            <div className="px-6 pt-5 pb-4 flex items-start justify-between border-b border-gray-100">
+                                <div className="min-w-0">
+                                    <h2 className="text-lg font-bold text-gray-900 flex items-center gap-2">
+                                        <UploadCloud className="text-green-500" size={22} />
+                                        Push Price to Daraz
+                                    </h2>
+                                    <p className="text-sm text-gray-500 mt-0.5 truncate" title={item.product_name}>{item.product_name}</p>
+                                </div>
+                                <button onClick={close} className="p-2 hover:bg-gray-100 rounded-full cursor-pointer"><X size={20} className="text-gray-500" /></button>
                             </div>
 
-                            <div className="mb-4 bg-gray-50 dark:bg-zinc-800/50 p-3 rounded-xl border border-gray-100 dark:border-zinc-800">
-                                <div className="text-sm font-semibold text-gray-700 dark:text-gray-300 truncate mb-1">
-                                    {pushSelectProduct.product_name}
-                                </div>
-                                <div className="text-xs text-gray-500 dark:text-gray-400">
-                                    Price to push: <span className="font-bold text-blue-600 dark:text-blue-400">Rs. {pushSelectProduct.market_price?.toLocaleString() || '-'}</span>
-                                </div>
-                            </div>
-
-                            <div className="space-y-2 mt-4">
-                                <div className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">
-                                    Select Store Account:
-                                </div>
-
-                                {/* All Accounts Option */}
+                            <div className="px-6 py-4 overflow-y-auto space-y-3">
                                 <button
-                                    onClick={() => {
-                                        setPushSelectProduct(null)
-                                        handlePushPrice(pushSelectProduct.product_id, pushSelectProduct.product_name)
-                                    }}
-                                    className="w-full text-left px-4 py-3 bg-indigo-50 dark:bg-indigo-950/30 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 rounded-xl font-semibold text-sm transition-colors border border-indigo-100 dark:border-indigo-900 flex items-center justify-between shadow-sm"
+                                    disabled={pushable.length === 0}
+                                    onClick={() => { close(); handlePushSkuPrices(item, pushable.map(toEntry), `all ${pushable.length} SKU(s) on all accounts`) }}
+                                    className="w-full px-4 py-3 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 disabled:cursor-not-allowed text-indigo-700 rounded-xl font-semibold text-sm border border-indigo-100 flex items-center justify-between cursor-pointer"
                                 >
-                                    <span>All Accounts</span>
-                                    <span className="text-xs bg-indigo-200 dark:bg-indigo-900 px-2 py-0.5 rounded-full">Default</span>
+                                    <span>All Accounts: push every SKU with its own price</span>
+                                    <span className="text-xs bg-indigo-200 px-2 py-0.5 rounded-full">{pushable.length} SKU{pushable.length === 1 ? '' : 's'}</span>
                                 </button>
 
-                                {/* Stores with Live Price */}
-                                {(() => {
-                                    const stores = getStoresWithLivePrice(pushSelectProduct);
-                                    if (stores.length === 0) {
-                                        return (
-                                            <div className="text-xs text-gray-400 dark:text-gray-500 italic p-3 text-center bg-gray-50 dark:bg-zinc-800/20 rounded-xl border border-dashed border-gray-200 dark:border-zinc-800">
-                                                No accounts with live prices found. You can still push to All Accounts.
+                                <div className="text-xs font-semibold text-gray-400 uppercase tracking-wider pt-1">Or push a single seller SKU</div>
+
+                                {rows.length === 0 && (
+                                    <div className="text-sm text-gray-400 italic p-3 text-center bg-gray-50 rounded-xl border border-dashed border-gray-200">This product has no seller SKUs configured.</div>
+                                )}
+
+                                {rows.map(r => (
+                                    <div key={r.slot} className="border border-gray-200 rounded-xl p-3.5 flex items-center gap-4">
+                                        <div className="min-w-0 flex-1 space-y-1">
+                                            <div className="flex items-center gap-2">
+                                                <span className="text-sm font-bold text-[#6C4CF1]">LIVE {r.slot}</span>
+                                                <span className="text-sm font-semibold text-gray-800 truncate">{r.account}</span>
                                             </div>
-                                        )
-                                    }
-                                    return stores.map(store => (
-                                        <button
-                                            key={store.store_id}
-                                            onClick={() => {
-                                                setPushSelectProduct(null)
-                                                handlePushPrice(pushSelectProduct.product_id, pushSelectProduct.product_name, [store.store_id])
-                                            }}
-                                            className="w-full text-left px-4 py-3 bg-white dark:bg-zinc-800 hover:bg-gray-50 dark:hover:bg-zinc-700 text-gray-700 dark:text-gray-200 rounded-xl text-sm transition-colors border border-gray-200 dark:border-zinc-700 flex items-center justify-between group shadow-sm"
+                                            <div className="text-xs text-gray-500 font-mono break-all">{r.sku}</div>
+                                            <div className="text-xs text-gray-500">Current live price: {r.livePrice != null ? <b className="text-gray-800">Rs. {r.livePrice.toLocaleString()}</b> : <span className="text-gray-400">not available</span>}</div>
+                                        </div>
+                                        <div className="text-right shrink-0">
+                                            <div className="text-xs text-gray-500">Daraz price to push</div>
+                                            {r.price != null && r.price > 0 ? (
+                                                <>
+                                                    <div className="text-lg font-bold text-blue-600">Rs. {r.price.toLocaleString()}</div>
+                                                    {!r.isOwn && <div className="text-[11px] text-gray-400">default price (not set for this SKU)</div>}
+                                                </>
+                                            ) : (
+                                                <div className="text-sm font-semibold text-rose-500">Not set</div>
+                                            )}
+                                        </div>
+                                        <Button
+                                            disabled={!(r.price != null && r.price > 0)}
+                                            onClick={() => { close(); handlePushSkuPrices(item, [toEntry(r)], `${r.account} (${r.sku})`) }}
+                                            className="bg-[#16A34A] hover:bg-[#15803D] text-white text-sm h-10 px-4 shrink-0 cursor-pointer disabled:opacity-50"
                                         >
-                                            <span className="font-semibold group-hover:text-blue-600 dark:group-hover:text-blue-400">{store.store_name}</span>
-                                            <span className="text-xs text-gray-500 dark:text-gray-400">
-                                                Live: Rs. {(store.special_price || store.price).toLocaleString()}
-                                            </span>
-                                        </button>
-                                    ))
-                                })()}
+                                            Push
+                                        </Button>
+                                    </div>
+                                ))}
                             </div>
 
-                            <div className="mt-6 flex justify-end">
-                                <Button
-                                    variant="outline"
-                                    onClick={() => setPushSelectProduct(null)}
-                                    className="border-gray-200 dark:border-zinc-700 text-gray-500 hover:bg-gray-50 dark:hover:bg-zinc-800"
-                                >
-                                    Cancel
-                                </Button>
+                            <div className="px-6 py-4 bg-gray-50 border-t border-gray-100 flex justify-end">
+                                <Button variant="outline" onClick={close} className="border-gray-300 text-gray-600 text-sm h-10 px-5">Cancel</Button>
                             </div>
-                        </div>
-                    </Card>
-                </div>
-            )}
+                        </Card>
+                    </div>
+                )
+            })()}
 
             {/* Bulk push selection modal */}
             {bulkPushModalOpen && (
