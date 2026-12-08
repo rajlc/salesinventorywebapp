@@ -15,6 +15,7 @@ import {
     generateStudioImagesAction,
     searchSuppliersAction
 } from '@/lib/claude/connector-service'
+import { listDarazListingsAction, saveDarazListingDraftAction, pushDarazListingAction } from '@/lib/claude/connector-listings'
 import { authenticateConnectorRequest } from '@/lib/claude/connector-auth'
 import { runWithConnectorScope } from '@/lib/claude/connector-scope'
 import { getProductListInstruction } from '@/lib/claude/product-list-instruction'
@@ -49,6 +50,52 @@ const CLAUDE_TOOLS = [
         inputSchema: {
             type: 'object',
             properties: {}
+        }
+    },
+    {
+        name: 'list_daraz_listings',
+        description: 'List EXISTING Daraz listings (one per Seller SKU + Seller Account) with their live title, highlights, description, saved draft, last updated time (last_pushed_at / days_since_update) and outdated flag (not updated in 90+ days). Use it to check specific SKUs (skus: ["Sku1","Sku2"]) or to find stale listings (stale_days: 90 or only_outdated: true). WORKFLOW to refresh outdated listings: 1) call get_product_list_instruction, 2) call list_daraz_listings, 3) for every listing not updated within the threshold write a NEW title, description and highlights following the instruction (UNIQUE wording per SKU/account, never copy another listing), 4) call save_daraz_listing_draft for each. Only call push_daraz_listing if the user explicitly asks to push. If shared_item is true, warn the user: the text applies to all SKUs of that Daraz item. Images, category, price and stock cannot be changed with these tools.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                skus: { type: 'array', items: { type: 'string' }, description: 'Seller SKUs to look up (exact match, case-insensitive)' },
+                search: { type: 'string', description: 'Product name / SKU search text (used when skus is not given)' },
+                store: { type: 'string', description: 'Seller account name to restrict to' },
+                stale_days: { type: 'number', description: 'Only listings NOT updated within this many days (e.g. 90)' },
+                only_outdated: { type: 'boolean', description: 'Shortcut for stale_days = 90' },
+                has_draft: { type: 'boolean', description: 'Only listings with a saved draft' },
+                limit: { type: 'number', description: 'Max results (default 50, max 100)' }
+            }
+        }
+    },
+    {
+        name: 'save_daraz_listing_draft',
+        description: 'Save a rewritten title, description (HTML) and highlights (array or "• " bullet lines) as a DRAFT for one existing Daraz listing, identified by listing_id (preferred) or seller_sku (+ seller_account when the SKU is in several accounts). The card shows "Draft Saved" in the webapp for review. Does NOT push to Daraz. Follow get_product_list_instruction for the writing rules.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                listing_id: { type: 'string' },
+                seller_sku: { type: 'string' },
+                seller_account: { type: 'string' },
+                title: { type: 'string' },
+                description: { type: 'string', description: 'HTML description' },
+                highlights: { type: 'array', items: { type: 'string' } }
+            }
+        }
+    },
+    {
+        name: 'push_daraz_listing',
+        description: 'Push ONE Daraz listing\'s saved draft (or the title/description/highlights given here) to Daraz and record the update time. Requires Daraz Listing EDIT permission and access to that seller account. ONLY call when the user explicitly asks to push/publish. Only title, description and highlights are changed.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                listing_id: { type: 'string' },
+                seller_sku: { type: 'string' },
+                seller_account: { type: 'string' },
+                title: { type: 'string' },
+                description: { type: 'string' },
+                highlights: { type: 'array', items: { type: 'string' } }
+            }
         }
     },
     {
@@ -1043,6 +1090,37 @@ async function executeTool(name: string, args: any) {
 
         case 'list_daraz_stores':
             return await withAutoInstruction(await listDarazStores())
+
+        case 'list_daraz_listings':
+            return await withAutoInstruction(await listDarazListingsAction({
+                skus: args.skus || args.seller_skus || args.seller_sku,
+                search: args.search || args.query,
+                store: args.store || args.seller_account || args.store_account_name,
+                stale_days: args.stale_days,
+                only_outdated: args.only_outdated,
+                has_draft: args.has_draft,
+                limit: args.limit
+            }))
+
+        case 'save_daraz_listing_draft':
+            return await saveDarazListingDraftAction({
+                listing_id: args.listing_id || args.id,
+                seller_sku: args.seller_sku || args.sku,
+                seller_account: args.seller_account || args.store,
+                title: args.title,
+                description: args.description,
+                highlights: args.highlights
+            })
+
+        case 'push_daraz_listing':
+            return await pushDarazListingAction({
+                listing_id: args.listing_id || args.id,
+                seller_sku: args.seller_sku || args.sku,
+                seller_account: args.seller_account || args.store,
+                title: args.title,
+                description: args.description,
+                highlights: args.highlights
+            })
 
         case 'save_product_draft':
             return await saveProductDraft({

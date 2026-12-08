@@ -274,7 +274,7 @@ export async function POST(request: NextRequest) {
             images: darazImages.length > 0 ? [darazImages[0]] : undefined
         }] : []
 
-        // Generate XML payload for /product/update
+        // Generate XML payload for /product/update (updates both default/Nepali and English fields)
         const xmlPayload = buildProductUpdateXml({
             itemId: darazItemId,
             name: name.trim(),
@@ -282,15 +282,26 @@ export async function POST(request: NextRequest) {
             description: formattedDescription,
             brand: brand || 'Remark',
             images: darazImages,
+            attributes: {
+                name_en: name.trim(),
+                short_description_en: formattedShortDesc,
+                description_en: formattedDescription
+            },
             skus: skusPayload as any
         })
 
-        // Call Daraz /product/update API
+        // Call Daraz /product/update API (send as form-urlencoded body to avoid HTTP 414 URI Too Long)
         const apiPath = '/product/update'
         const params = buildSignedParams(apiPath, accessToken, { payload: xmlPayload })
+        const formBody = new URLSearchParams()
+        for (const [k, v] of Object.entries(params)) {
+            if (v !== undefined && v !== null) formBody.append(k, String(v))
+        }
 
         console.log(`[DarazProductUpdate] Posting update to Daraz for item ${darazItemId}...`)
-        const response = await axios.post(`${API_URL}${apiPath}`, null, { params })
+        const response = await axios.post(`${API_URL}${apiPath}`, formBody.toString(), {
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+        })
         const resData = response.data
 
         if (resData.code !== '0' && resData.code !== 0) {

@@ -20,6 +20,8 @@ export interface GenerateDarazListingInput {
     categoryPath?: string | null
     attributesSchema?: CategoryAttributeSchema[]
     model?: string | null
+    /** Skip Daraz category suggestion + mandatory attribute filling (used when only rewriting text). */
+    skipCategoryResolution?: boolean
 }
 
 export interface GenerateDarazListingResult {
@@ -619,7 +621,7 @@ Keep "description" and "highlights" populated with the first store's content as 
             .eq('is_active', true)
             .limit(1)
 
-        if (activeStores && activeStores.length > 0) {
+        if (!input.skipCategoryResolution && activeStores && activeStores.length > 0) {
             const accessToken = await getValidAccessToken(activeStores[0].id, 'order')
             const categorySuggestion = await getDarazCategorySuggestion(primaryTitle, accessToken)
             if (categorySuggestion) {
@@ -647,7 +649,7 @@ Keep "description" and "highlights" populated with the first store's content as 
     }
 
     // Fallback category matching if Daraz token is not available or didn't match
-    if (!categoryId) {
+    if (!categoryId && !input.skipCategoryResolution) {
         try {
             const localMatch = await resolveBestCategory(primaryTitle, parsed.category_suggestion)
             if (localMatch) {

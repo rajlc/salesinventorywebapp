@@ -286,6 +286,7 @@ export async function POST(request: NextRequest) {
 
                 // Fetch category schema and filter out non-required (optional) attributes
                 let filteredAttributes: Record<string, string> = {}
+                let supportedAttrNames: Set<string> | null = null
                 try {
                     const attrParams = buildSignedParams('/category/attributes/get', accessToken, {
                         primary_category_id: String(primaryCategory),
@@ -294,6 +295,7 @@ export async function POST(request: NextRequest) {
                     const attrRes = await axios.get(`${API_URL}/category/attributes/get`, { params: attrParams })
                     if (attrRes.data?.code === '0' || attrRes.data?.code === 0) {
                         const allAttrs = attrRes.data?.data || []
+                        supportedAttrNames = new Set(allAttrs.map((a: any) => a.name).filter(Boolean))
                         const mandatoryKeys = new Set(
                             allAttrs
                                 .filter((a: any) => a.is_mandatory === 1 || a.is_mandatory === '1')
@@ -331,8 +333,20 @@ export async function POST(request: NextRequest) {
                     filteredAttributes = attributes || {}
                 }
 
+                // Populate English multi-language attributes alongside the default (Nepali) fields
+                const englishAttributes: Record<string, string> = {}
+                if (!supportedAttrNames || supportedAttrNames.has('name_en')) {
+                    englishAttributes.name_en = storeSpecificTitle
+                }
+                if (formattedShortDesc && (!supportedAttrNames || supportedAttrNames.has('short_description_en'))) {
+                    englishAttributes.short_description_en = formattedShortDesc
+                }
+                if (formattedDescription && (!supportedAttrNames || supportedAttrNames.has('description_en'))) {
+                    englishAttributes.description_en = formattedDescription
+                }
+
                 // 4. Build product payload
-                const productPayload: DarazProductPayload = {
+                const buildPayload = (includeEnglish: boolean): DarazProductPayload => ({
                     primaryCategory,
                     images: darazMainImages,
                     name: storeSpecificTitle,
@@ -341,24 +355,37 @@ export async function POST(request: NextRequest) {
                     brand: brand || 'Remark', // Default Brand if empty
                     attributes: {
                         warranty_type: 'No Warranty', // Default fallback
-                        ...filteredAttributes
+                        ...filteredAttributes,
+                        ...(includeEnglish ? englishAttributes : {})
                     },
                     skus: enrichedSkus
-                }
-
-                // 5. Generate XML
-                const xmlPayload = buildProductCreateXml(productPayload)
-
-                // 6. Push to Daraz
-                const apiPath = '/product/create'
-                const params = buildSignedParams(apiPath, accessToken, { payload: xmlPayload })
-
-                console.log(`[DarazCreate] Posting XML payload to ${sellerAccount}...`)
-                const response = await axios.post(`${API_URL}${apiPath}`, null, {
-                    params
                 })
 
-                const data = response.data
+                // 5-6. Generate XML & Push to Daraz (form-urlencoded POST body to avoid HTTP 414 URI Too Long)
+                const apiPath = '/product/create'
+                const postCreate = async (includeEnglish: boolean) => {
+                    const xmlPayload = buildProductCreateXml(buildPayload(includeEnglish))
+                    const params = buildSignedParams(apiPath, accessToken, { payload: xmlPayload })
+                    const formBody = new URLSearchParams()
+                    for (const [k, v] of Object.entries(params)) {
+                        if (v !== undefined && v !== null) formBody.append(k, String(v))
+                    }
+                    const response = await axios.post(`${API_URL}${apiPath}`, formBody.toString(), {
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+                    })
+                    return response.data
+                }
+
+                console.log(`[DarazCreate] Posting XML payload to ${sellerAccount}...`)
+                let data = await postCreate(true)
+
+                if (data.code !== '0' && data.code !== 0) {
+                    const rawErr = `${data.message || data.msg || ''} ${(data.detail || []).map((d: any) => d.message).join(' ')}`
+                    if (Object.keys(englishAttributes).length > 0 && /_en|attribute/i.test(rawErr)) {
+                        console.warn(`[DarazCreate] Retrying without *_en attributes for ${sellerAccount}:`, rawErr)
+                        data = await postCreate(false)
+                    }
+                }
 
                 if (data.code !== '0' && data.code !== 0) {
                     console.error('[DarazCreate] Full Error Response:', JSON.stringify(data, null, 2))

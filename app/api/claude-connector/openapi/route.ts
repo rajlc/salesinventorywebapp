@@ -56,7 +56,10 @@ export async function GET(req: NextRequest) {
                                                 'get_draft_details',
                                                 'get_draft_listings',
                                                 'bulk_add_products',
-                                                'push_product_to_daraz'
+                                                'push_product_to_daraz',
+                                                'list_daraz_listings',
+                                                'save_daraz_listing_draft',
+                                                'push_daraz_listing'
                                             ],
                                             description: 'The tool or action to execute. MANDATORY FIRST STEP: Always call get_product_list_instruction first before generating any product title, description, or highlights. Use view_draft_images to inspect actual product images for image_only drafts (returns AI visual_analysis + image URLs). Use calculate_daraz_profit for fee/profit/minimum safe price calculations. Use generate_studio_images to generate studio product photos and delete old draft images.'
                                         },
@@ -273,6 +276,35 @@ export async function GET(req: NextRequest) {
                                         status: {
                                             type: 'string',
                                             description: 'Filter status for drafts'
+                                        },
+                                        skus: {
+                                            type: 'array',
+                                            items: { type: 'string' },
+                                            description: 'list_daraz_listings: Seller SKUs to look up, e.g. ["Sku1","Sku2"]'
+                                        },
+                                        listing_id: {
+                                            type: 'string',
+                                            description: 'Daraz listing id (from list_daraz_listings) for save_daraz_listing_draft / push_daraz_listing'
+                                        },
+                                        seller_sku: {
+                                            type: 'string',
+                                            description: 'Seller SKU of the listing (alternative to listing_id)'
+                                        },
+                                        seller_account: {
+                                            type: 'string',
+                                            description: 'Seller account name; needed when the SKU exists in several accounts'
+                                        },
+                                        stale_days: {
+                                            type: 'number',
+                                            description: 'list_daraz_listings: only listings NOT updated in this many days (use 90 for outdated)'
+                                        },
+                                        only_outdated: {
+                                            type: 'boolean',
+                                            description: 'list_daraz_listings: shortcut for stale_days = 90'
+                                        },
+                                        has_draft: {
+                                            type: 'boolean',
+                                            description: 'list_daraz_listings: only listings with a saved draft'
                                         }
                                     },
                                     required: ['action']

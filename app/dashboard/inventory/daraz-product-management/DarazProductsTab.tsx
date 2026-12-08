@@ -1,597 +1,543 @@
 'use client'
 
-import { useState, useEffect, useMemo } from 'react'
-import { Search, RefreshCw, Layers, ExternalLink, ChevronDown, CheckCircle, AlertTriangle, MoreVertical, Settings, Edit3, FileText, CheckCircle2, Info } from 'lucide-react'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import {
+    Search, RefreshCw, Edit3, FileText, Info, Sparkles, UploadCloud, AlertTriangle, Link2, Copy, X, CheckCircle2, XCircle
+} from 'lucide-react'
 import { Card } from '@/components/ui-shim'
-import ProductDetailDrawer from './ProductDetailDrawer'
-import EditProductDrawer from './EditProductDrawer'
-import { syncAllDarazProductsAction } from '@/features/inventory/actions/daraz-sync-products'
+import ListingEditDrawer from './ListingEditDrawer'
+import { timeAgo } from './timeAgo'
 import { usePermissions } from '@/lib/permissions/PermissionContext'
 
-// ── Content Score Calculation (User Specification) ───────────────────────────
-// Excellent: 3+ images, highlights with bullet points, and description with at least one image
-// Incomplete: less than 3 images OR no description
-// To be Improved: missing bullet points OR short description OR no image in description
-export function calculateDarazContentScore(product: any) {
-    const imagesCount = (product.images || []).length
-    const shortDesc = (product.attributes?.short_description || product.highlights || '').trim()
-    const desc = (product.attributes?.description || product.description || '').trim()
-
-    const hasBulletPoints = shortDesc.includes('<li') ||
-        shortDesc.includes('•') ||
-        shortDesc.includes('* ') ||
-        shortDesc.includes('- ') ||
-        shortDesc.split('\n').filter((l: string) => l.trim().length > 3).length >= 2
-
-    const hasImageInDesc = desc.includes('<img') ||
-        desc.includes('data:image') ||
-        /https?:\/\/[^\s"']+\.(jpeg|jpg|png|webp|gif)/i.test(desc) ||
-        desc.includes('slatic.net')
-
-    const isShortDesc = desc.replace(/<[^>]*>/g, '').trim().length < 60
-
-    // 1. Incomplete: missing images completely OR missing description OR both <3 images and missing highlights
-    if (imagesCount === 0 || !desc || (imagesCount < 3 && (!desc || !shortDesc))) {
-        const missingReasons: string[] = []
-        if (imagesCount === 0) missingReasons.push('No product images')
-        else if (imagesCount < 3) missingReasons.push(`Only ${imagesCount} image(s) and missing highlights`)
-        if (!desc) missingReasons.push('Missing description')
-        return {
-            status: 'incomplete',
-            label: 'Incomplete',
-            colorClass: 'bg-red-50 text-red-600 border border-red-200 dark:bg-red-950/40 dark:text-red-400 dark:border-red-800',
-            dotClass: 'bg-red-500',
-            missing: missingReasons
-        }
-    }
-
-    // 2. Excellent: 3+ images AND highlights with bullet points AND description with at least one image
-    if (imagesCount >= 3 && hasBulletPoints && hasImageInDesc) {
-        return {
-            status: 'excellent',
-            label: 'Excellent',
-            colorClass: 'bg-green-50 text-green-700 border border-green-200 dark:bg-green-950/40 dark:text-green-400 dark:border-green-800',
-            dotClass: 'bg-green-500',
-            missing: []
-        }
-    }
-
-    // 3. To be Improved: everything else (e.g. only 1-2 images, missing bullets, short description, or no image in description)
-    const missingReasons: string[] = []
-    if (imagesCount < 3) missingReasons.push(`Only ${imagesCount} image(s) (needs 3+ for Excellent)`)
-    if (!hasBulletPoints) missingReasons.push('Missing bullet points in highlights')
-    if (isShortDesc) missingReasons.push('Short description (under 60 chars)')
-    if (!hasImageInDesc) missingReasons.push('No image in description')
-
-    return {
-        status: 'to_be_improved',
-        label: 'To be Improved',
-        colorClass: 'bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-800',
-        dotClass: 'bg-amber-500',
-        missing: missingReasons
-    }
+const SCORE_STYLE: Record<string, { label: string; cls: string; dot: string }> = {
+    excellent: { label: 'Excellent', cls: 'bg-green-50 text-green-700 border border-green-200', dot: 'bg-green-500' },
+    to_be_improved: { label: 'To be Improved', cls: 'bg-amber-50 text-amber-700 border border-amber-200', dot: 'bg-amber-500' },
+    incomplete: { label: 'Incomplete', cls: 'bg-red-50 text-red-600 border border-red-200', dot: 'bg-red-500' }
 }
 
-interface DarazProductsTabProps {
+const PAGE_SIZE = 50
+
+interface Props {
     onPushToAnotherAccount: (product: any) => void
 }
 
-export default function DarazProductsTab({ onPushToAnotherAccount }: DarazProductsTabProps) {
+type BulkResult = { id: string; label: string; ok: boolean; message: string }
+
+export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
     const { userRole, hasPermission } = usePermissions()
     const isSingleStoreLocked = userRole !== 'admin' && hasPermission('Daraz Listing') && !hasPermission('Daraz Listing', 'All')
 
-    const [products, setProducts] = useState<any[]>([])
+    const [tab, setTab] = useState('all')
+    const [listings, setListings] = useState<any[]>([])
+    const [unmatched, setUnmatched] = useState<any[]>([])
+    const [counts, setCounts] = useState<Record<string, number>>({})
+    const [total, setTotal] = useState(0)
+    const [page, setPage] = useState(1)
     const [loading, setLoading] = useState(true)
     const [syncing, setSyncing] = useState(false)
-    const [statusFilter, setStatusFilter] = useState<string>('all')
-    const [contentScoreFilter, setContentScoreFilter] = useState<string>('all')
-    const [searchTerm, setSearchTerm] = useState('')
+    const [syncMessage, setSyncMessage] = useState<string | null>(null)
+
+    const [searchInput, setSearchInput] = useState('')
+    const [search, setSearch] = useState('')
     const [storeFilter, setStoreFilter] = useState('')
+    const [scoreFilter, setScoreFilter] = useState('all')
+    const [sort, setSort] = useState('default')
     const [stores, setStores] = useState<any[]>([])
-    
-    // Pagination state
-    const [page, setPage] = useState(1)
-    const [total, setTotal] = useState(0)
-    
-    // Status counts map to store total count per status tab returned dynamically
-    const [statusCounts, setStatusCounts] = useState<Record<string, number>>({
-        all: 0,
-        active: 0,
-        inactive: 0,
-        draft: 0,
-        pending_qc: 0,
-        deleted: 0
-    })
 
-    // Selection state
-    const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
-    
-    // Detail Drawer state
-    const [detailProduct, setDetailProduct] = useState<any>(null)
+    const [selected, setSelected] = useState<Set<string>>(new Set())
+    const [editId, setEditId] = useState<string | null>(null)
 
-    // Edit Product Drawer state
-    const [editProduct, setEditProduct] = useState<any>(null)
+    // bulk
+    const [bulkBusy, setBulkBusy] = useState<null | 'generate' | 'push'>(null)
+    const [bulkProgress, setBulkProgress] = useState({ done: 0, total: 0 })
+    const [bulkResults, setBulkResults] = useState<BulkResult[] | null>(null)
+    const cancelRef = useRef(false)
 
-    // Manual full sync from Daraz to local database
-    const handleManualSync = async () => {
-        setSyncing(true)
-        try {
-            const res = await syncAllDarazProductsAction()
-            if (res.success) {
-                alert(res.message || 'Products synced successfully!')
-                fetchProducts()
+    // stores
+    useEffect(() => {
+        fetch('/api/daraz/stores').then(r => r.json()).then(json => {
+            if (json.success && json.data) {
+                setStores(json.data)
+                if (isSingleStoreLocked && json.data.length === 1) setStoreFilter(json.data[0].id)
             }
+        }).catch(() => { })
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [])
+
+    const fetchData = useCallback(async () => {
+        setLoading(true)
+        try {
+            const offset = (page - 1) * PAGE_SIZE
+            const common = new URLSearchParams({ store_id: storeFilter, search, offset: String(offset), limit: String(PAGE_SIZE) })
+            if (tab === 'unmatched') {
+                const [res, resCounts] = await Promise.all([
+                    fetch(`/api/daraz/listings/unmatched?${common}`).then(r => r.json()),
+                    fetch(`/api/daraz/listings?${new URLSearchParams({ store_id: storeFilter, search, score: scoreFilter, limit: '1', counts: '1' })}`).then(r => r.json())
+                ])
+                if (res.success) { setUnmatched(res.unmatched); setTotal(res.total) }
+                if (resCounts.success && resCounts.counts) setCounts(resCounts.counts)
+            } else {
+                const params = new URLSearchParams({ tab, store_id: storeFilter, search, score: scoreFilter, sort, offset: String(offset), limit: String(PAGE_SIZE), counts: '1' })
+                const res = await fetch(`/api/daraz/listings?${params}`).then(r => r.json())
+                if (res.success) {
+                    setListings(res.listings)
+                    setTotal(res.total)
+                    if (res.counts) setCounts(res.counts)
+                }
+            }
+        } catch (err) {
+            console.error('Failed to load Daraz listings:', err)
+        } finally {
+            setLoading(false)
+        }
+    }, [tab, storeFilter, search, scoreFilter, sort, page])
+
+    useEffect(() => { fetchData() }, [fetchData])
+    useEffect(() => { setPage(1); setSelected(new Set()) }, [tab, storeFilter, search, scoreFilter, sort])
+
+    // ── sync ──
+    const handleSync = async () => {
+        setSyncing(true)
+        setSyncMessage(null)
+        try {
+            const res = await fetch('/api/daraz/products/sync', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ storeId: storeFilter || undefined })
+            }).then(r => r.json())
+            setSyncMessage(res.message || res.error || 'Sync finished')
+            fetchData()
         } catch (err: any) {
-            alert('Failed to sync products: ' + err.message)
+            setSyncMessage('Failed to sync products: ' + err.message)
         } finally {
             setSyncing(false)
         }
     }
 
-    // Fetch stores list
-    useEffect(() => {
-        const fetchStores = async () => {
+    // ── selection ──
+    const toggleOne = (id: string, checked: boolean) => {
+        setSelected(prev => { const n = new Set(prev); checked ? n.add(id) : n.delete(id); return n })
+    }
+    const toggleAll = (checked: boolean) => setSelected(checked ? new Set(listings.map(l => l.id)) : new Set())
+    const selectedListings = listings.filter(l => selected.has(l.id))
+    const labelOf = (l: any) => `${l.seller_account || ''} | ${l.seller_sku}`
+
+    // ── bulk generate ──
+    const bulkGenerate = async () => {
+        if (selectedListings.length === 0) return
+        cancelRef.current = false
+        setBulkBusy('generate')
+        setBulkResults(null)
+        const groups = new Map<string, any[]>()
+        selectedListings.forEach(l => groups.set(l.product_id, [...(groups.get(l.product_id) || []), l]))
+        setBulkProgress({ done: 0, total: selectedListings.length })
+        const results: BulkResult[] = []
+        let done = 0
+        for (const [, group] of groups) {
+            if (cancelRef.current) break
             try {
-                const res = await fetch('/api/daraz/stores')
-                const json = await res.json()
-                if (json.success && json.data) {
-                    setStores(json.data)
-                    if (isSingleStoreLocked && json.data.length === 1) {
-                        setStoreFilter(json.data[0].id)
-                    }
-                }
-            } catch (err) {
-                console.error('Failed to fetch stores:', err)
+                const res = await fetch('/api/daraz/listings/generate', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids: group.map(g => g.id), save: true })
+                }).then(r => r.json())
+                if (!res.success) throw new Error(res.error || 'AI generation failed')
+                group.forEach(g => results.push({ id: g.id, label: labelOf(g), ok: true, message: 'Draft saved' }))
+            } catch (e: any) {
+                group.forEach(g => results.push({ id: g.id, label: labelOf(g), ok: false, message: e.message }))
             }
+            done += group.length
+            setBulkProgress({ done, total: selectedListings.length })
         }
-        fetchStores()
-    }, [])
+        setBulkResults(results)
+        setBulkBusy(null)
+        fetchData()
+    }
 
-    // Fetch Daraz products
-    const fetchProducts = async () => {
-        setLoading(true)
+    // ── bulk push ──
+    const bulkPush = async () => {
+        const withDraft = selectedListings.filter(l => l.has_draft)
+        const skipped = selectedListings.length - withDraft.length
+        if (withDraft.length === 0) {
+            alert('None of the selected listings has a saved draft. Use Generate AI or Edit first.')
+            return
+        }
+        const shared = withDraft.filter(l => l.shared_item).length
+        const msg = `Push ${withDraft.length} draft(s) to Daraz?` +
+            (skipped ? `\n${skipped} selected listing(s) without a draft will be skipped.` : '') +
+            (shared ? `\n⚠ ${shared} listing(s) share a Daraz item with other SKUs; the change applies to the whole item.` : '')
+        if (!confirm(msg)) return
+
+        cancelRef.current = false
+        setBulkBusy('push')
+        setBulkResults(null)
+        setBulkProgress({ done: 0, total: withDraft.length })
+        const results: BulkResult[] = []
+        let done = 0
+        for (const l of withDraft) {
+            if (cancelRef.current) break
+            try {
+                const res = await fetch('/api/daraz/listings/push', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: l.id })
+                }).then(r => r.json())
+                if (!res.success) throw new Error(res.error || 'Push failed')
+                results.push({ id: l.id, label: labelOf(l), ok: true, message: 'Pushed' })
+            } catch (e: any) {
+                results.push({ id: l.id, label: labelOf(l), ok: false, message: e.message })
+            }
+            done++
+            setBulkProgress({ done, total: withDraft.length })
+            await new Promise(r => setTimeout(r, 500))
+        }
+        setBulkResults(results)
+        setBulkBusy(null)
+        setSelected(new Set())
+        fetchData()
+    }
+
+    // single-card quick actions
+    const [cardBusy, setCardBusy] = useState<Record<string, string>>({})
+    const quickGenerate = async (l: any) => {
+        setCardBusy(p => ({ ...p, [l.id]: 'generate' }))
         try {
-            const limit = 50
-            const offset = (page - 1) * limit
-            const params = new URLSearchParams({
-                status: statusFilter,
-                store_id: storeFilter,
-                search: searchTerm,
-                offset: offset.toString(),
-                limit: limit.toString()
-            })
-            const res = await fetch(`/api/daraz/products/list?${params}`)
-            const data = await res.json()
-            if (data.success) {
-                setProducts(data.products)
-                setTotal(data.total || 0)
-                
-                // Dynamically update the count of the selected filter in our tab counts
-                setStatusCounts(prev => ({
-                    ...prev,
-                    [statusFilter]: data.total || 0
-                }))
-            }
-        } catch (err) {
-            console.error('Failed to load Daraz products:', err)
+            const res = await fetch('/api/daraz/listings/generate', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids: [l.id], save: false })
+            }).then(r => r.json())
+            if (!res.success) throw new Error(res.error)
+            setEditId(l.id)
+            // open drawer; it will request its own generation preview via sessionStorage handoff
+            sessionStorage.setItem(`daraz-ai-preview:${l.id}`, JSON.stringify(res.results?.[0] || null))
+        } catch (e: any) {
+            alert('AI generation failed: ' + e.message)
         } finally {
-            setLoading(false)
+            setCardBusy(p => { const n = { ...p }; delete n[l.id]; return n })
+        }
+    }
+    const quickPush = async (l: any) => {
+        if (!l.has_draft) { setEditId(l.id); return }
+        if (!confirm(`Push saved draft for ${l.seller_sku} (${l.seller_account}) to Daraz?` + (l.shared_item ? `\n⚠ Shared Daraz item with: ${(l.shared_with || []).join(', ')}` : ''))) return
+        setCardBusy(p => ({ ...p, [l.id]: 'push' }))
+        try {
+            const res = await fetch('/api/daraz/listings/push', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: l.id })
+            }).then(r => r.json())
+            if (!res.success) throw new Error(res.error)
+            fetchData()
+        } catch (e: any) {
+            alert('Push failed: ' + e.message)
+        } finally {
+            setCardBusy(p => { const n = { ...p }; delete n[l.id]; return n })
         }
     }
 
-    // Fetch on filter or page change
-    useEffect(() => {
-        fetchProducts()
-    }, [statusFilter, storeFilter, page])
-
-    // Reset to page 1 when filters or search change
-    const handleFilterReset = () => {
-        setPage(1)
-    }
-
-    // Trigger filter reset when tab, store, or search changes
-    useEffect(() => {
-        handleFilterReset()
-    }, [statusFilter, storeFilter])
-
-    const handleSelectAll = (e: React.ChangeEvent<HTMLInputElement>) => {
-        if (e.target.checked) {
-            setSelectedIds(new Set(products.map(p => p.item_id)))
-        } else {
-            setSelectedIds(new Set())
-        }
-    }
-
-    const handleSelectOne = (itemId: string, checked: boolean) => {
-        const next = new Set(selectedIds)
-        if (checked) {
-            next.add(itemId)
-        } else {
-            next.delete(itemId)
-        }
-        setSelectedIds(next)
-    }
-
-    // Normalize and retrieve count
-    const getTabCount = (tabValue: string) => {
-        // If we have fetched a count for this tab, return it. Otherwise, use active length as estimate.
-        if (statusCounts[tabValue] > 0) {
-            return statusCounts[tabValue]
-        }
-        if (tabValue === 'all') return total || products.length
-        
-        // Lowercase normalization
-        return products.filter(p => {
-            const status = (p.status || '').toLowerCase()
-            if (tabValue === 'active') return status === 'active' || status === 'live'
-            if (tabValue === 'inactive') return status === 'inactive' || status === 'offline'
-            if (tabValue === 'draft') return status === 'draft'
-            if (tabValue === 'pending_qc') return status === 'pending'
-            return status === tabValue
-        }).length
+    const copyToAccount = (l: any) => {
+        onPushToAnotherAccount({
+            item_id: l.daraz_item_id || l.product_id,
+            productId: l.product_id,
+            name: l.draft_title || l.title,
+            images: l.images || [],
+            attributes: { name: l.title, description: l.draft_description || l.description, short_description: l.draft_highlights || l.highlights },
+            skus: [{ SellerSku: l.seller_sku, price: l.price || 0, special_price: l.special_price || undefined, quantity: 0, inventoryProductId: l.product_id }],
+            sellerAccount: l.seller_account,
+            storeId: l.store_id
+        })
     }
 
     const tabs = [
-        { label: 'All', value: 'all', count: getTabCount('all') },
-        { label: 'Active', value: 'active', count: getTabCount('active') },
-        { label: 'Inactive', value: 'inactive', count: getTabCount('inactive') },
-        { label: 'Draft', value: 'draft', count: getTabCount('draft') },
-        { label: 'Pending QC', value: 'pending_qc', count: getTabCount('pending_qc') },
-        { label: 'Deleted', value: 'deleted', count: getTabCount('deleted') }
+        { label: 'All', value: 'all' },
+        { label: 'Active', value: 'active' },
+        { label: 'Inactive', value: 'inactive' },
+        { label: 'Daraz Draft', value: 'daraz_draft' },
+        { label: 'Pending QC', value: 'pending_qc' },
+        { label: 'Deleted', value: 'deleted' },
+        { label: 'Draft Saved', value: 'draft_saved' },
+        { label: 'Outdated 90d+', value: 'outdated' },
+        { label: 'Shared Item', value: 'shared' },
+        { label: 'Unmatched', value: 'unmatched' }
     ]
+
+    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+    const editListing = listings.find(l => l.id === editId) || null
 
     return (
         <div className="space-y-4">
-            {/* Status Tabs Bar */}
+            {/* Tabs */}
             <div className="flex border-b dark:border-zinc-800 overflow-x-auto gap-4 scrollbar-none bg-white dark:bg-zinc-900 p-2 rounded-t-lg shadow-sm">
-                {tabs.map(tab => (
+                {tabs.map(t => (
                     <button
-                        key={tab.value}
-                        onClick={() => setStatusFilter(tab.value)}
-                        className={`pb-2 px-3 text-sm font-semibold transition-all relative border-b-2 whitespace-nowrap ${
-                            statusFilter === tab.value
-                                ? 'border-orange-500 text-orange-600'
-                                : 'border-transparent text-gray-500 hover:text-gray-900 dark:hover:text-zinc-100'
-                        }`}
+                        key={t.value}
+                        onClick={() => setTab(t.value)}
+                        className={`pb-2 px-3 text-sm font-semibold transition-all border-b-2 whitespace-nowrap ${tab === t.value ? 'border-orange-500 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-900 dark:hover:text-zinc-100'}`}
                     >
-                        {tab.label}
+                        {t.label}
                         <span className="ml-1.5 px-1.5 py-0.5 rounded-full text-xs bg-gray-100 dark:bg-zinc-800 text-gray-600 dark:text-gray-400">
-                            {tab.count}
+                            {counts[t.value] ?? 0}
                         </span>
                     </button>
                 ))}
             </div>
 
-            {/* Filter Bar */}
-            <Card className="p-4 bg-white dark:bg-zinc-900 border dark:border-zinc-800 flex flex-col md:flex-row md:items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-3 flex-1">
-                    {/* Search Field */}
-                    <div className="relative min-w-[240px] flex-1 max-w-sm">
-                        <span className="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-400">
-                            <Search size={16} />
-                        </span>
+            {/* Filter bar */}
+            <Card className="p-4 bg-white dark:bg-zinc-900 border dark:border-zinc-800 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                    <div className="relative min-w-[260px] flex-1 max-w-xl">
+                        <span className="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-400"><Search size={16} /></span>
                         <input
                             type="text"
-                            placeholder="Search by Product Name..."
-                            value={searchTerm}
-                            onChange={(e) => setSearchTerm(e.target.value)}
-                            onKeyDown={(e) => e.key === 'Enter' && fetchProducts()}
+                            placeholder="Search product name or Seller SKU (comma / new line for many: Sku1, Sku2, Sku3)"
+                            value={searchInput}
+                            onChange={e => setSearchInput(e.target.value)}
+                            onKeyDown={e => e.key === 'Enter' && setSearch(searchInput)}
+                            onBlur={() => setSearch(searchInput)}
                             className="w-full pl-9 pr-4 py-2 border rounded-md text-sm bg-gray-50 dark:bg-zinc-800 dark:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-orange-500"
                         />
                     </div>
 
-                    {/* Store Account Switcher */}
                     <select
                         value={storeFilter}
-                        onChange={(e) => setStoreFilter(e.target.value)}
+                        onChange={e => setStoreFilter(e.target.value)}
                         disabled={isSingleStoreLocked && stores.length === 1}
-                        className="py-2 px-3 border rounded-md text-sm bg-gray-50 dark:bg-zinc-800 dark:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-orange-500 disabled:opacity-75 disabled:cursor-not-allowed"
+                        className="py-2 px-3 border rounded-md text-sm bg-gray-50 dark:bg-zinc-800 dark:border-zinc-700 disabled:opacity-75"
                     >
                         {!(isSingleStoreLocked && stores.length === 1) && (
-                            <option value="">
-                                {isSingleStoreLocked ? 'All Permitted Accounts' : 'All Seller Accounts'}
-                            </option>
+                            <option value="">{isSingleStoreLocked ? 'All Permitted Accounts' : 'All Seller Accounts'}</option>
                         )}
-                        {stores.map(s => (
-                            <option key={s.id} value={s.id}>{s.seller_account}</option>
-                        ))}
+                        {stores.map(s => <option key={s.id} value={s.id}>{s.seller_account}</option>)}
                     </select>
 
-                    {/* Content Score Filter Dropdown */}
-                    <select
-                        value={contentScoreFilter}
-                        onChange={(e) => setContentScoreFilter(e.target.value)}
-                        className="py-2 px-3 border rounded-md text-sm bg-gray-50 dark:bg-zinc-800 dark:border-zinc-700 focus:outline-none focus:ring-1 focus:ring-orange-500 font-medium"
-                    >
+                    <select value={scoreFilter} onChange={e => setScoreFilter(e.target.value)} className="py-2 px-3 border rounded-md text-sm bg-gray-50 dark:bg-zinc-800 dark:border-zinc-700 font-medium">
                         <option value="all">All Content Scores</option>
                         <option value="excellent">● Excellent</option>
                         <option value="to_be_improved">● To be Improved</option>
                         <option value="incomplete">● Incomplete</option>
                     </select>
 
-                    <button
-                        onClick={fetchProducts}
-                        disabled={loading}
-                        className="p-2 hover:bg-gray-100 dark:hover:bg-zinc-800 rounded-md border dark:border-zinc-700 text-gray-600 dark:text-gray-400"
-                        title="Refresh List"
-                    >
+                    <select value={sort} onChange={e => setSort(e.target.value)} className="py-2 px-3 border rounded-md text-sm bg-gray-50 dark:bg-zinc-800 dark:border-zinc-700">
+                        <option value="default">Sort: Default</option>
+                        <option value="oldest_update">Oldest update first</option>
+                        <option value="newest_update">Newest update first</option>
+                    </select>
+
+                    <button onClick={fetchData} disabled={loading} className="p-2 hover:bg-gray-100 dark:hover:bg-zinc-800 rounded-md border dark:border-zinc-700 text-gray-600" title="Refresh List">
                         <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
                     </button>
 
-                    {/* Manual Sync from Daraz Button */}
                     <button
                         type="button"
-                        onClick={handleManualSync}
+                        onClick={handleSync}
                         disabled={syncing}
-                        className="py-2 px-3 bg-orange-500 hover:bg-orange-600 text-white rounded-md text-xs font-semibold flex items-center gap-1.5 transition-all shadow disabled:opacity-50"
+                        className="py-2 px-3 bg-orange-500 hover:bg-orange-600 text-white rounded-md text-xs font-semibold flex items-center gap-1.5 shadow disabled:opacity-50"
                     >
-                        {syncing ? (
-                            <>
-                                <RefreshCw className="animate-spin" size={12} />
-                                Syncing Daraz...
-                            </>
-                        ) : (
-                            <>
-                                <RefreshCw size={12} />
-                                Sync Products from Daraz
-                            </>
-                        )}
+                        <RefreshCw size={12} className={syncing ? 'animate-spin' : ''} />
+                        {syncing ? 'Syncing Daraz...' : storeFilter ? 'Sync This Account from Daraz' : 'Sync Products from Daraz'}
                     </button>
                 </div>
 
-                {/* Bulk Actions */}
-                {selectedIds.size > 0 && (
-                    <div className="flex items-center gap-2 bg-orange-50 dark:bg-orange-950/20 px-3 py-1.5 rounded-lg border border-orange-200">
-                        <span className="text-xs font-semibold text-orange-700 dark:text-orange-400">
-                            {selectedIds.size} Selected
-                        </span>
-                        <button className="px-2.5 py-1 rounded bg-orange-500 hover:bg-orange-600 text-white text-xs font-medium transition-all">
-                            Deactivate
+                {syncMessage && (
+                    <div className="flex items-start justify-between gap-2 text-xs bg-blue-50 border border-blue-200 text-blue-800 rounded-md px-3 py-2">
+                        <span>{syncMessage}</span>
+                        <button onClick={() => setSyncMessage(null)}><X size={14} /></button>
+                    </div>
+                )}
+
+                {/* Bulk bar */}
+                {selected.size > 0 && tab !== 'unmatched' && (
+                    <div className="flex flex-wrap items-center gap-2 bg-orange-50 dark:bg-orange-950/20 px-3 py-2 rounded-lg border border-orange-200">
+                        <span className="text-xs font-semibold text-orange-700">{selected.size} Selected</span>
+                        <button
+                            disabled={!!bulkBusy}
+                            onClick={bulkGenerate}
+                            className="px-2.5 py-1 rounded bg-purple-600 hover:bg-purple-700 text-white text-xs font-medium flex items-center gap-1 disabled:opacity-50"
+                        >
+                            <Sparkles size={12} /> Bulk Generate AI
                         </button>
-                        <button className="px-2.5 py-1 rounded bg-red-500 hover:bg-red-600 text-white text-xs font-medium transition-all">
-                            Delete
+                        <button
+                            disabled={!!bulkBusy}
+                            onClick={bulkPush}
+                            className="px-2.5 py-1 rounded bg-orange-500 hover:bg-orange-600 text-white text-xs font-medium flex items-center gap-1 disabled:opacity-50"
+                        >
+                            <UploadCloud size={12} /> Bulk Push
                         </button>
+                        <button disabled={!!bulkBusy} onClick={() => setSelected(new Set())} className="px-2 py-1 text-xs text-gray-600 hover:underline">Clear</button>
+                        {bulkBusy && (
+                            <div className="flex items-center gap-2 text-xs text-gray-700 ml-2">
+                                <RefreshCw size={12} className="animate-spin" />
+                                {bulkBusy === 'generate' ? 'Generating' : 'Pushing'} {bulkProgress.done}/{bulkProgress.total}
+                                <button onClick={() => { cancelRef.current = true }} className="text-red-600 hover:underline">Stop</button>
+                            </div>
+                        )}
+                    </div>
+                )}
+
+                {bulkResults && (
+                    <div className="border rounded-md p-3 text-xs space-y-1 bg-gray-50 dark:bg-zinc-800/50 max-h-48 overflow-y-auto">
+                        <div className="flex justify-between font-semibold">
+                            <span>
+                                Done: {bulkResults.filter(r => r.ok).length} succeeded, {bulkResults.filter(r => !r.ok).length} failed
+                            </span>
+                            <button onClick={() => setBulkResults(null)}><X size={14} /></button>
+                        </div>
+                        {bulkResults.map(r => (
+                            <div key={r.id} className={`flex items-start gap-1.5 ${r.ok ? 'text-green-700' : 'text-red-600'}`}>
+                                {r.ok ? <CheckCircle2 size={12} className="mt-0.5" /> : <XCircle size={12} className="mt-0.5" />}
+                                <span className="font-mono">{r.label}</span> <span>- {r.message}</span>
+                            </div>
+                        ))}
                     </div>
                 )}
             </Card>
 
-            {/* Products Table */}
-            <div className="bg-white dark:bg-zinc-900 border dark:border-zinc-800 rounded-lg overflow-x-auto shadow-sm">
-                <table className="w-full text-left text-sm">
-                    <thead className="bg-gray-50 dark:bg-zinc-800/50 text-gray-500 dark:text-gray-400 uppercase text-xs border-b dark:border-zinc-800">
-                        <tr>
-                            <th className="p-3 w-10">
-                                <input
-                                    type="checkbox"
-                                    onChange={handleSelectAll}
-                                    checked={products.length > 0 && selectedIds.size === products.length}
-                                />
-                            </th>
-                            <th className="p-3">Product Info</th>
-                            <th className="p-3 w-32 text-right">Price</th>
-                            <th className="p-3 w-28 text-center">Stock</th>
-                            <th className="p-3 w-28 text-center">Status</th>
-                            <th className="p-3 w-40 text-center">Content Score</th>
-                            <th className="p-3 w-28 text-right">Action</th>
-                        </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100 dark:divide-zinc-800">
-                        {loading ? (
-                            <tr>
-                                <td colSpan={7} className="p-8 text-center text-gray-500">
-                                    <div className="flex justify-center items-center gap-2">
-                                        <RefreshCw className="animate-spin text-orange-500" size={18} />
-                                        Loading listings from Daraz...
+            {/* List */}
+            <div className="bg-white dark:bg-zinc-900 border dark:border-zinc-800 rounded-lg shadow-sm">
+                {tab !== 'unmatched' && (
+                    <div className="flex items-center gap-2 px-4 py-2 border-b dark:border-zinc-800 text-xs text-gray-500">
+                        <input type="checkbox" checked={listings.length > 0 && selected.size === listings.length} onChange={e => toggleAll(e.target.checked)} />
+                        Select all on this page
+                    </div>
+                )}
+
+                {loading ? (
+                    <div className="p-8 text-center text-gray-500 flex justify-center items-center gap-2">
+                        <RefreshCw className="animate-spin text-orange-500" size={18} /> Loading listings...
+                    </div>
+                ) : tab === 'unmatched' ? (
+                    unmatched.length === 0 ? (
+                        <div className="p-12 text-center text-gray-400 text-sm">No unmatched Daraz SKUs. Everything on Daraz exists in your Inventory List (run a sync to refresh).</div>
+                    ) : (
+                        <div className="divide-y divide-gray-100 dark:divide-zinc-800">
+                            <div className="px-4 py-2 text-xs text-amber-700 bg-amber-50">These Daraz SKUs are not in your Inventory List, so they are not listed here. Add the SKU + seller account to an inventory product and sync again.</div>
+                            {unmatched.map(u => (
+                                <div key={`${u.store_id}-${u.seller_sku}`} className="p-3 flex gap-3">
+                                    <img src={u.image_url || '/placeholder.png'} alt="" className="w-12 h-12 rounded object-cover border" />
+                                    <div className="min-w-0 text-sm">
+                                        <div className="font-semibold line-clamp-2">{u.title || '(no title)'}</div>
+                                        <div className="text-xs text-gray-500 flex flex-wrap gap-x-3">
+                                            <span>Seller SKU: <span className="font-mono">{u.seller_sku}</span></span>
+                                            <span>Seller Account: <span className="font-semibold">{u.seller_account}</span></span>
+                                            <span>Item Id: <span className="font-mono">{u.daraz_item_id}</span></span>
+                                            <span>{u.status}</span>
+                                        </div>
                                     </div>
-                                </td>
-                            </tr>
-                        ) : (() => {
-                            const filteredProducts = products.filter(product => {
-                                if (contentScoreFilter === 'all') return true
-                                const score = calculateDarazContentScore(product)
-                                return score.status === contentScoreFilter
-                            })
+                                </div>
+                            ))}
+                        </div>
+                    )
+                ) : listings.length === 0 ? (
+                    <div className="p-12 text-center text-gray-400 text-sm">
+                        No listings found. {counts.all === 0 && 'Click "Sync Products from Daraz" to load your listings.'}
+                    </div>
+                ) : (
+                    <div className="divide-y divide-gray-100 dark:divide-zinc-800">
+                        {listings.map(l => {
+                            const score = SCORE_STYLE[l.content_score] || SCORE_STYLE.incomplete
+                            const busy = cardBusy[l.id]
+                            const displayTitle = l.has_draft && l.draft_title ? l.draft_title : l.title
+                            return (
+                                <div key={l.id} className="p-3 flex gap-3 hover:bg-gray-50/55 dark:hover:bg-zinc-800/40">
+                                    <div className="pt-1">
+                                        <input type="checkbox" checked={selected.has(l.id)} onChange={e => toggleOne(l.id, e.target.checked)} />
+                                    </div>
+                                    <img src={l.images?.[0] || '/placeholder.png'} alt="" className="w-14 h-14 rounded object-cover border dark:border-zinc-700 shrink-0" />
 
-                            if (filteredProducts.length === 0) {
-                                return (
-                                    <tr>
-                                        <td colSpan={7} className="p-12 text-center text-gray-400">
-                                            No products match the selected Content Score filter ({contentScoreFilter.replace(/_/g, ' ')}).
-                                        </td>
-                                    </tr>
-                                )
-                            }
+                                    <div className="min-w-0 flex-1 space-y-1">
+                                        <button onClick={() => setEditId(l.id)} className="font-semibold text-sm text-gray-800 dark:text-gray-100 hover:text-orange-500 text-left line-clamp-2">
+                                            {displayTitle || l.product_name}
+                                        </button>
+                                        {l.has_draft && l.draft_title && l.draft_title !== l.title && (
+                                            <div className="text-[11px] text-gray-400 line-clamp-1">Live: {l.title}</div>
+                                        )}
+                                        {/* Seller SKU + Seller Account under the product name */}
+                                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-600 dark:text-gray-400">
+                                            <span>Seller SKU: <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">{l.seller_sku}</span></span>
+                                            <span>Seller Account: <span className="font-semibold text-gray-800 dark:text-gray-200">{l.seller_account}</span></span>
+                                            <span className="text-gray-400">Item Id: <span className="font-mono">{l.daraz_item_id || '-'}</span></span>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                            <span className={`px-2 py-0.5 rounded-full font-semibold ${/active|live/i.test(l.status || '') ? 'bg-green-100 text-green-700' : 'bg-yellow-100 text-yellow-700'}`}>{l.removed_from_daraz ? 'Removed from Daraz' : (l.status || 'Unknown')}</span>
 
-                            return filteredProducts.map(product => {
-                                const mainSku = product.skus?.[0] || {}
-                                const matchedInvId = mainSku.inventoryProductId
-                                const score = calculateDarazContentScore(product)
-                                const isDraftSaved = product.daraz_push_status === 'draft_saved' || !!product.daraz_edit_draft
-                                const isPushed = product.daraz_push_status === 'pushed'
-
-                                return (
-                                    <tr key={product.item_id} className="hover:bg-gray-50/55 dark:hover:bg-zinc-800/40">
-                                        <td className="p-3 align-middle">
-                                            <input
-                                                type="checkbox"
-                                                checked={selectedIds.has(product.item_id)}
-                                                onChange={(e) => handleSelectOne(product.item_id, e.target.checked)}
-                                            />
-                                        </td>
-                                        <td className="p-3 flex gap-3 align-top">
-                                            <img
-                                                src={product.images?.[0] || '/placeholder.png'}
-                                                alt={product.name}
-                                                className="w-14 h-14 rounded object-cover border dark:border-zinc-700 flex-shrink-0"
-                                            />
-                                            <div className="space-y-1 min-w-0">
-                                                <button
-                                                    onClick={() => setDetailProduct(product)}
-                                                    className="font-semibold text-gray-800 dark:text-gray-100 hover:text-orange-500 text-left line-clamp-2"
-                                                >
-                                                    {product.name}
-                                                </button>
-                                                <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
-                                                    <span>Product Id: <span className="font-mono">{product.item_id}</span></span>
-                                                    <span>Sku: <span className="font-mono">{mainSku.SellerSku}</span></span>
-                                                    {matchedInvId ? (
-                                                        <span className="inline-flex items-center gap-1 text-blue-600 font-semibold">
-                                                            🔗 Linked Inv: {matchedInvId}
-                                                        </span>
-                                                    ) : (
-                                                        <span className="text-gray-400">
-                                                            No Linked Inventory
-                                                        </span>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        </td>
-                                        <td className="p-3 text-center align-middle">
-                                            {mainSku.special_price ? (
-                                                <div className="flex flex-col">
-                                                    <span className="text-orange-600 font-bold">
-                                                        Rs. {mainSku.special_price}
+                                            <span className={`relative group px-2 py-0.5 rounded-full font-semibold flex items-center gap-1 ${score.cls}`}>
+                                                <span className={`w-1.5 h-1.5 rounded-full ${score.dot}`} />{score.label}
+                                                {l.content_missing?.length > 0 && <Info size={11} className="opacity-70" />}
+                                                {l.content_missing?.length > 0 && (
+                                                    <span className="absolute bottom-full left-0 mb-1 hidden group-hover:block z-30 w-52 p-2 bg-gray-900 text-white rounded-lg shadow-xl pointer-events-none font-normal">
+                                                        <span className="font-bold text-amber-400 block mb-1">To improve score:</span>
+                                                        {l.content_missing.map((m: string, i: number) => <span key={i} className="block">• {m}</span>)}
                                                     </span>
-                                                    <span className="text-xs text-gray-400 line-through">
-                                                        Rs. {mainSku.price}
-                                                    </span>
-                                                </div>
-                                            ) : (
-                                                <span className="text-gray-900 dark:text-white font-semibold">
-                                                    Rs. {mainSku.price}
+                                                )}
+                                            </span>
+
+                                            {l.has_draft && (
+                                                <span className="px-2 py-0.5 rounded-full font-bold flex items-center gap-1 text-amber-700 bg-amber-50 border border-amber-200">
+                                                    <FileText size={11} /> Draft Saved{l.draft_source === 'ai' ? ' (AI)' : l.draft_source === 'connector' ? ' (Connector)' : ''}
                                                 </span>
                                             )}
-                                        </td>
-                                        <td className="p-3 text-center align-middle font-semibold text-gray-800 dark:text-gray-200">
-                                            {mainSku.quantity || 0}
-                                        </td>
-                                        <td className="p-3 text-center align-middle">
-                                            <span className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
-                                                product.status === 'active' || product.status === 'live'
-                                                    ? 'bg-green-100 text-green-700 dark:bg-green-950/30 dark:text-green-400'
-                                                    : 'bg-yellow-100 text-yellow-700 dark:bg-yellow-950/30 dark:text-yellow-400'
-                                            }`}>
-                                                {product.status}
-                                            </span>
-                                        </td>
-                                        <td className="p-3 text-center align-middle">
-                                            {/* Dynamic Content Score Badge with Tooltip */}
-                                            <div className="relative group inline-block">
-                                                <span className={`px-2.5 py-1 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-default transition-all ${score.colorClass}`}>
-                                                    <span className={`w-2 h-2 rounded-full ${score.dotClass}`}></span>
-                                                    {score.label}
-                                                    {score.missing.length > 0 && (
-                                                        <Info size={12} className="opacity-70 group-hover:opacity-100" />
-                                                    )}
+                                            {l.last_pushed_at ? (
+                                                <span className="px-2 py-0.5 rounded-full font-semibold text-green-700 bg-green-50 border border-green-200" title={new Date(l.last_pushed_at).toLocaleString()}>
+                                                    Updated: {timeAgo(l.last_pushed_at)}
                                                 </span>
-                                                {score.missing.length > 0 && (
-                                                    <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 hidden group-hover:block z-30 w-52 p-2.5 bg-gray-900 text-white text-[11px] rounded-lg shadow-xl text-left pointer-events-none">
-                                                        <p className="font-bold text-amber-400 mb-1">To improve score:</p>
-                                                        <ul className="list-disc pl-3.5 space-y-0.5 text-gray-200">
-                                                            {score.missing.map((m, i) => (
-                                                                <li key={i}>{m}</li>
-                                                            ))}
-                                                        </ul>
-                                                    </div>
-                                                )}
+                                            ) : l.last_updated_at ? (
+                                                <span className="px-2 py-0.5 rounded-full text-gray-600 bg-gray-100" title="Last modified on Daraz">Daraz edit: {timeAgo(l.last_updated_at)}</span>
+                                            ) : (
+                                                <span className="px-2 py-0.5 rounded-full text-gray-500 bg-gray-100">Never updated</span>
+                                            )}
+                                            {l.outdated && <span className="px-2 py-0.5 rounded-full font-semibold text-orange-700 bg-orange-50 border border-orange-200">Outdated (90d+)</span>}
+                                            {l.conflict && <span className="px-2 py-0.5 rounded-full font-semibold text-red-700 bg-red-50 border border-red-200" title="Daraz text changed after this draft was saved">Changed on Daraz</span>}
+                                            {l.inventory_changed && <span className="px-2 py-0.5 rounded-full text-blue-700 bg-blue-50 border border-blue-200" title="Inventory SKU/account changed. Sync to refresh.">Inventory changed - sync</span>}
+                                            {l.last_push_error && <span className="px-2 py-0.5 rounded-full text-red-700 bg-red-50 border border-red-200 max-w-[260px] truncate" title={l.last_push_error}>Push error: {l.last_push_error}</span>}
+                                        </div>
+                                        {l.shared_item && (
+                                            <div className="flex items-start gap-1 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                                                <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+                                                Shared Daraz item with {(l.shared_with || []).join(', ') || 'other SKUs'}: title/description/highlights apply to ALL SKUs of this item.
                                             </div>
-                                        </td>
-                                        <td className="p-3 text-right align-middle">
-                                            <div className="flex flex-col items-end gap-1.5">
-                                                {/* Top Status Indicators */}
-                                                {isPushed && (
-                                                    <span className="flex items-center gap-1 text-[10px] font-bold text-green-700 bg-green-50 dark:bg-green-950/40 dark:text-green-400 px-2 py-0.5 rounded-full border border-green-200 dark:border-green-800">
-                                                        <CheckCircle2 size={11} className="text-green-600" />
-                                                        Pushed
-                                                    </span>
-                                                )}
-                                                {isDraftSaved && (
-                                                    <span className="flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 dark:bg-amber-950/40 dark:text-amber-400 px-2 py-0.5 rounded-full border border-amber-200 dark:border-amber-800">
-                                                        <FileText size={11} className="text-amber-600" />
-                                                        Draft Saved
-                                                    </span>
-                                                )}
+                                        )}
+                                    </div>
 
-                                                {/* Action Buttons Row */}
-                                                <div className="flex items-center justify-end gap-1.5">
-                                                    <button
-                                                        onClick={() => setEditProduct(product)}
-                                                        className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition-all ${
-                                                            isDraftSaved
-                                                                ? 'bg-amber-100 hover:bg-amber-200 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-300 dark:border-amber-700 shadow-xs'
-                                                                : 'bg-white dark:bg-zinc-800 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-zinc-700 border dark:border-zinc-700'
-                                                        }`}
-                                                        title="Edit product details, images, description, or pricing"
-                                                    >
-                                                        <Edit3 size={11} />
-                                                        {isDraftSaved ? 'Edit Draft' : 'Edit'}
-                                                    </button>
-                                                    <button
-                                                        onClick={() => onPushToAnotherAccount(product)}
-                                                        className="px-2 py-1 bg-gray-100 dark:bg-zinc-800 text-gray-700 dark:text-gray-300 rounded text-xs font-medium hover:bg-orange-500 hover:text-white transition-all border dark:border-zinc-700"
-                                                        title="Copy / Push this listing to another account"
-                                                    >
-                                                        Push Account
-                                                    </button>
-                                                </div>
-                                            </div>
-                                        </td>
-                                    </tr>
-                                )
-                            })
-                        })()}
-                    </tbody>
-                </table>
+                                    <div className="flex flex-col items-end gap-1.5 shrink-0">
+                                        <div className="flex items-center gap-1.5">
+                                            <button onClick={() => setEditId(l.id)} className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 border ${l.has_draft ? 'bg-amber-100 text-amber-900 border-amber-300' : 'bg-white dark:bg-zinc-800 text-gray-700 dark:text-gray-300 border-gray-200 dark:border-zinc-700 hover:bg-gray-100'}`}>
+                                                <Edit3 size={11} /> {l.has_draft ? 'Edit Draft' : 'Edit'}
+                                            </button>
+                                            <button disabled={!!busy} onClick={() => quickGenerate(l)} className="px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100 disabled:opacity-50">
+                                                {busy === 'generate' ? <RefreshCw size={11} className="animate-spin" /> : <Sparkles size={11} />} Generate AI
+                                            </button>
+                                        </div>
+                                        <div className="flex items-center gap-1.5">
+                                            <button disabled={!!busy} onClick={() => quickPush(l)} className="px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 bg-orange-500 hover:bg-orange-600 text-white disabled:opacity-50" title={l.has_draft ? 'Push saved draft to Daraz' : 'Open editor'}>
+                                                {busy === 'push' ? <RefreshCw size={11} className="animate-spin" /> : <UploadCloud size={11} />} Push
+                                            </button>
+                                            <button onClick={() => copyToAccount(l)} className="px-2 py-1 rounded text-xs font-medium bg-gray-100 dark:bg-zinc-800 text-gray-700 hover:bg-gray-200 border dark:border-zinc-700 flex items-center gap-1" title="Copy this listing to another seller account (New Listing)">
+                                                <Copy size={11} /> Copy
+                                            </button>
+                                            {l.daraz_url && (
+                                                <a href={l.daraz_url} target="_blank" rel="noreferrer" className="p-1 rounded border text-gray-500 hover:text-orange-500" title="Open on Daraz"><Link2 size={12} /></a>
+                                            )}
+                                        </div>
+                                    </div>
+                                </div>
+                            )
+                        })}
+                    </div>
+                )}
 
-                {/* Pagination Controls */}
-                {total > 50 && (
-                    <div className="p-3 bg-gray-50 dark:bg-zinc-800/40 border-t dark:border-zinc-800 flex items-center justify-between text-xs font-semibold text-gray-600 dark:text-gray-400">
-                        <div>
-                            Showing {Math.min(total, (page - 1) * 50 + 1)}-{Math.min(total, page * 50)} of {total} listings
-                        </div>
+                {total > PAGE_SIZE && (
+                    <div className="p-3 bg-gray-50 dark:bg-zinc-800/40 border-t dark:border-zinc-800 flex items-center justify-between text-xs font-semibold text-gray-600">
+                        <div>Showing {(page - 1) * PAGE_SIZE + 1}-{Math.min(total, page * PAGE_SIZE)} of {total}</div>
                         <div className="flex items-center gap-2">
-                            <button
-                                type="button"
-                                disabled={page === 1}
-                                onClick={() => setPage(prev => Math.max(1, prev - 1))}
-                                className="px-2.5 py-1 rounded border dark:border-zinc-700 bg-white dark:bg-zinc-850 hover:bg-gray-100 disabled:opacity-50 disabled:cursor-not-allowed"
-                            >
-                                Previous
-                            </button>
-                            <span className="px-2 font-bold">
-                                Page {page} of {Math.ceil(total / 50)}
-                            </span>
-                            <button
-                                type="button"
-                                disabled={page >= Math.ceil(total / 50)}
-                                onClick={() => setPage(prev => prev + 1)}
-                                className="px-2.5 py-1 rounded border dark:border-zinc-700 bg-white dark:bg-zinc-850 hover:bg-gray-100 disabled:opacity-50 disabled:cursor-not-allowed"
-                            >
-                                Next
-                            </button>
+                            <button disabled={page === 1} onClick={() => setPage(p => Math.max(1, p - 1))} className="px-2.5 py-1 rounded border bg-white hover:bg-gray-100 disabled:opacity-50">Previous</button>
+                            <span className="px-2 font-bold">Page {page} of {totalPages}</span>
+                            <button disabled={page >= totalPages} onClick={() => setPage(p => p + 1)} className="px-2.5 py-1 rounded border bg-white hover:bg-gray-100 disabled:opacity-50">Next</button>
                         </div>
                     </div>
                 )}
             </div>
 
-            {/* Slide-over Detail Drawer */}
-            {detailProduct && (
-                <ProductDetailDrawer
-                    product={detailProduct}
-                    onClose={() => setDetailProduct(null)}
-                    onPushToAnotherAccount={onPushToAnotherAccount}
-                />
-            )}
-
-            {/* Slide-over Edit Product Drawer */}
-            {editProduct && (
-                <EditProductDrawer
-                    product={editProduct}
-                    onClose={() => setEditProduct(null)}
-                    onSuccess={() => {
-                        fetchProducts()
-                        setEditProduct(null)
-                    }}
+            {editListing && (
+                <ListingEditDrawer
+                    listing={editListing}
+                    onClose={() => setEditId(null)}
+                    onChanged={() => fetchData()}
                 />
             )}
         </div>
