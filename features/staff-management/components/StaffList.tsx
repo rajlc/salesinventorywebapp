@@ -1,17 +1,27 @@
 "use client"
 
-import { useQuery } from "@tanstack/react-query"
-import { getUsers } from "../actions/staff-actions"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { getUsers, type UserProfile } from "../actions/staff-actions"
 import { getPageRoles } from "@/features/settings/actions/role-actions"
 import { getOnlineStores } from "@/features/settings/actions/settingsActions"
 import { StaffListItem } from "./StaffListItem"
 import { Loader2 } from "lucide-react"
 
 export default function StaffList() {
+    const queryClient = useQueryClient()
     const { data: users, isLoading: usersLoading, refetch } = useQuery({
         queryKey: ['staff-users'],
-        queryFn: async () => await getUsers()
+        queryFn: async () => await getUsers(),
+        staleTime: 0
     })
+
+    const handleUserDeleted = async (deletedId: string) => {
+        queryClient.setQueryData<UserProfile[]>(['staff-users'], prev =>
+            (prev || []).filter(u => u.id !== deletedId)
+        )
+        await queryClient.invalidateQueries({ queryKey: ['staff-users'] })
+        await refetch()
+    }
 
     const { data: roles } = useQuery({
         queryKey: ['page-roles'],
@@ -63,7 +73,8 @@ export default function StaffList() {
                             serialNumber={index + 1}
                             pageRoles={roles || []}
                             onlineStores={onlineStores}
-                            onUpdate={refetch}
+                            onUpdate={() => { refetch() }}
+                            onDeleted={handleUserDeleted}
                         />
                     ))}
                 </tbody>

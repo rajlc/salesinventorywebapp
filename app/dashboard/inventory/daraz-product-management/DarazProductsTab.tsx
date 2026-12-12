@@ -2,10 +2,12 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react'
 import {
-    Search, RefreshCw, Edit3, FileText, Info, Sparkles, UploadCloud, AlertTriangle, Link2, Copy, X, CheckCircle2, XCircle
+    Search, RefreshCw, Edit3, FileText, Info, Sparkles, UploadCloud, AlertTriangle, Link2, Store, Clock, X, CheckCircle2, XCircle
 } from 'lucide-react'
 import { Card } from '@/components/ui-shim'
 import ListingEditDrawer from './ListingEditDrawer'
+import AddToStoreModal from './AddToStoreModal'
+import CrossListDraftsPanel from './CrossListDraftsPanel'
 import { timeAgo } from './timeAgo'
 import { usePermissions } from '@/lib/permissions/PermissionContext'
 
@@ -46,6 +48,7 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
 
     const [selected, setSelected] = useState<Set<string>>(new Set())
     const [editId, setEditId] = useState<string | null>(null)
+    const [addToStoreTargets, setAddToStoreTargets] = useState<any[] | null>(null)
 
     // bulk
     const [bulkBusy, setBulkBusy] = useState<null | 'generate' | 'push'>(null)
@@ -64,12 +67,15 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [])
 
-    const fetchData = useCallback(async () => {
-        setLoading(true)
+    const fetchData = useCallback(async (silent = false) => {
+        if (!silent) setLoading(true)
         try {
             const offset = (page - 1) * PAGE_SIZE
             const common = new URLSearchParams({ store_id: storeFilter, search, offset: String(offset), limit: String(PAGE_SIZE) })
-            if (tab === 'unmatched') {
+            if (tab === 'cross_list') {
+                const resCounts = await fetch(`/api/daraz/listings?${new URLSearchParams({ store_id: storeFilter, search, score: scoreFilter, limit: '1', counts: '1' })}`).then(r => r.json())
+                if (resCounts.success && resCounts.counts) setCounts(resCounts.counts)
+            } else if (tab === 'unmatched') {
                 const [res, resCounts] = await Promise.all([
                     fetch(`/api/daraz/listings/unmatched?${common}`).then(r => r.json()),
                     fetch(`/api/daraz/listings?${new URLSearchParams({ store_id: storeFilter, search, score: scoreFilter, limit: '1', counts: '1' })}`).then(r => r.json())
@@ -88,12 +94,20 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
         } catch (err) {
             console.error('Failed to load Daraz listings:', err)
         } finally {
-            setLoading(false)
+            if (!silent) setLoading(false)
         }
     }, [tab, storeFilter, search, scoreFilter, sort, page])
 
     useEffect(() => { fetchData() }, [fetchData])
     useEffect(() => { setPage(1); setSelected(new Set()) }, [tab, storeFilter, search, scoreFilter, sort])
+
+    // Auto-refresh quietly while any background AI job (listing rewrite or Add to Store) is running
+    const hasBgJobs = (counts.ai_queued || 0) + (counts.cross_list_running || 0) > 0
+    useEffect(() => {
+        if (!hasBgJobs || tab === 'cross_list') return
+        const timer = setInterval(() => fetchData(true), 6000)
+        return () => clearInterval(timer)
+    }, [hasBgJobs, tab, fetchData])
 
     // ── sync ──
     const handleSync = async () => {
@@ -122,35 +136,26 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
     const selectedListings = listings.filter(l => selected.has(l.id))
     const labelOf = (l: any) => `${l.seller_account || ''} | ${l.seller_sku}`
 
-    // ── bulk generate ──
+    // ── bulk generate (server-side background queue, PC-off safe) ──
     const bulkGenerate = async () => {
         if (selectedListings.length === 0) return
-        cancelRef.current = false
         setBulkBusy('generate')
         setBulkResults(null)
-        const groups = new Map<string, any[]>()
-        selectedListings.forEach(l => groups.set(l.product_id, [...(groups.get(l.product_id) || []), l]))
-        setBulkProgress({ done: 0, total: selectedListings.length })
-        const results: BulkResult[] = []
-        let done = 0
-        for (const [, group] of groups) {
-            if (cancelRef.current) break
-            try {
-                const res = await fetch('/api/daraz/listings/generate', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ ids: group.map(g => g.id), save: true })
-                }).then(r => r.json())
-                if (!res.success) throw new Error(res.error || 'AI generation failed')
-                group.forEach(g => results.push({ id: g.id, label: labelOf(g), ok: true, message: 'Draft saved' }))
-            } catch (e: any) {
-                group.forEach(g => results.push({ id: g.id, label: labelOf(g), ok: false, message: e.message }))
-            }
-            done += group.length
-            setBulkProgress({ done, total: selectedListings.length })
+        try {
+            const res = await fetch('/api/daraz/listings/generate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids: selectedListings.map(l => l.id), background: true })
+            }).then(r => r.json())
+            if (!res.success) throw new Error(res.error || 'Failed to queue AI generation')
+            setSyncMessage(`Queued AI rewrite for ${res.queuedCount || selectedListings.length} listing(s) in the background. You can close this tab or power off your PC — finished drafts will appear under "Draft Saved".`)
+            setSelected(new Set())
+            fetchData(true)
+        } catch (e: any) {
+            alert('Failed to queue Bulk Generate AI: ' + e.message)
+        } finally {
+            setBulkBusy(null)
         }
-        setBulkResults(results)
-        setBulkBusy(null)
-        fetchData()
     }
 
     // ── bulk push ──
@@ -202,12 +207,11 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
         try {
             const res = await fetch('/api/daraz/listings/generate', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ids: [l.id], save: false })
+                body: JSON.stringify({ ids: [l.id], background: true })
             }).then(r => r.json())
             if (!res.success) throw new Error(res.error)
-            setEditId(l.id)
-            // open drawer; it will request its own generation preview via sessionStorage handoff
-            sessionStorage.setItem(`daraz-ai-preview:${l.id}`, JSON.stringify(res.results?.[0] || null))
+            setSyncMessage(`Queued AI rewrite for "${l.seller_sku}" (${l.seller_account}) in the background. Safe to close tab/PC — finished draft will appear in "Draft Saved".`)
+            fetchData(true)
         } catch (e: any) {
             alert('AI generation failed: ' + e.message)
         } finally {
@@ -231,19 +235,6 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
         }
     }
 
-    const copyToAccount = (l: any) => {
-        onPushToAnotherAccount({
-            item_id: l.daraz_item_id || l.product_id,
-            productId: l.product_id,
-            name: l.draft_title || l.title,
-            images: l.images || [],
-            attributes: { name: l.title, description: l.draft_description || l.description, short_description: l.draft_highlights || l.highlights },
-            skus: [{ SellerSku: l.seller_sku, price: l.price || 0, special_price: l.special_price || undefined, quantity: 0, inventoryProductId: l.product_id }],
-            sellerAccount: l.seller_account,
-            storeId: l.store_id
-        })
-    }
-
     const tabs = [
         { label: 'All', value: 'all' },
         { label: 'Active', value: 'active' },
@@ -252,6 +243,7 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
         { label: 'Pending QC', value: 'pending_qc' },
         { label: 'Deleted', value: 'deleted' },
         { label: 'Draft Saved', value: 'draft_saved' },
+        { label: 'Add to Store Drafts', value: 'cross_list', countKey: 'cross_list_pending', highlight: true },
         { label: 'Outdated 90d+', value: 'outdated' },
         { label: 'Shared Item', value: 'shared' },
         { label: 'Unmatched', value: 'unmatched' }
@@ -264,21 +256,37 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
         <div className="space-y-4">
             {/* Tabs */}
             <div className="flex border-b dark:border-zinc-800 overflow-x-auto gap-4 scrollbar-none bg-white dark:bg-zinc-900 p-2 rounded-t-lg shadow-sm">
-                {tabs.map(t => (
-                    <button
-                        key={t.value}
-                        onClick={() => setTab(t.value)}
-                        className={`pb-2 px-3 text-sm font-semibold transition-all border-b-2 whitespace-nowrap ${tab === t.value ? 'border-orange-500 text-orange-600' : 'border-transparent text-gray-500 hover:text-gray-900 dark:hover:text-zinc-100'}`}
-                    >
-                        {t.label}
-                        <span className="ml-1.5 px-1.5 py-0.5 rounded-full text-xs bg-gray-100 dark:bg-zinc-800 text-gray-600 dark:text-gray-400">
-                            {counts[t.value] ?? 0}
-                        </span>
-                    </button>
-                ))}
+                {tabs.map(t => {
+                    const countVal = counts[(t as any).countKey || t.value] ?? 0
+                    const isRunning = t.value === 'cross_list' && (counts.cross_list_running || 0) > 0
+                    return (
+                        <button
+                            key={t.value}
+                            onClick={() => setTab(t.value)}
+                            className={`pb-2 px-3 text-sm font-semibold transition-all border-b-2 whitespace-nowrap flex items-center gap-1.5 ${
+                                tab === t.value
+                                    ? 'border-orange-500 text-orange-600'
+                                    : (t as any).highlight && countVal > 0
+                                        ? 'border-transparent text-indigo-600 hover:text-indigo-800'
+                                        : 'border-transparent text-gray-500 hover:text-gray-900 dark:hover:text-zinc-100'
+                            }`}
+                        >
+                            {isRunning && <RefreshCw size={12} className="animate-spin text-purple-600" />}
+                            {t.label}
+                            <span className={`px-1.5 py-0.5 rounded-full text-xs ${
+                                (t as any).highlight && countVal > 0
+                                    ? 'bg-indigo-100 text-indigo-700'
+                                    : 'bg-gray-100 dark:bg-zinc-800 text-gray-600 dark:text-gray-400'
+                            }`}>
+                                {countVal}
+                            </span>
+                        </button>
+                    )
+                })}
             </div>
 
-            {/* Filter bar */}
+            {/* Filter bar (shown on product listing tabs) */}
+            {tab !== 'cross_list' && (
             <Card className="p-4 bg-white dark:bg-zinc-900 border dark:border-zinc-800 flex flex-col gap-3">
                 <div className="flex flex-wrap items-center gap-3">
                     <div className="relative min-w-[260px] flex-1 max-w-xl">
@@ -319,7 +327,7 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                         <option value="newest_update">Newest update first</option>
                     </select>
 
-                    <button onClick={fetchData} disabled={loading} className="p-2 hover:bg-gray-100 dark:hover:bg-zinc-800 rounded-md border dark:border-zinc-700 text-gray-600" title="Refresh List">
+                    <button onClick={() => fetchData()} disabled={loading} className="p-2 hover:bg-gray-100 dark:hover:bg-zinc-800 rounded-md border dark:border-zinc-700 text-gray-600" title="Refresh List">
                         <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />
                     </button>
 
@@ -341,10 +349,37 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                     </div>
                 )}
 
+                {((counts.ai_queued || 0) > 0 || (counts.cross_list_running || 0) > 0) && tab !== 'cross_list' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-purple-50 border border-purple-200 text-purple-800 rounded-md px-3 py-2">
+                        <div className="flex items-center gap-2">
+                            <RefreshCw size={13} className="animate-spin shrink-0" />
+                            <span>
+                                Background AI running on server:{' '}
+                                {(counts.ai_queued || 0) > 0 && <b>{counts.ai_queued} listing rewrite(s)</b>}
+                                {(counts.ai_queued || 0) > 0 && (counts.cross_list_running || 0) > 0 && ' · '}
+                                {(counts.cross_list_running || 0) > 0 && <b>{counts.cross_list_running} Add to Store draft(s)</b>}
+                                {' '}— safe to close this tab or power off your PC.
+                            </span>
+                        </div>
+                        {(counts.cross_list_pending || 0) > 0 && (
+                            <button onClick={() => setTab('cross_list')} className="font-semibold underline text-purple-900">
+                                View Add to Store Drafts
+                            </button>
+                        )}
+                    </div>
+                )}
+
                 {/* Bulk bar */}
-                {selected.size > 0 && tab !== 'unmatched' && (
+                {selected.size > 0 && tab !== 'unmatched' && tab !== 'cross_list' && (
                     <div className="flex flex-wrap items-center gap-2 bg-orange-50 dark:bg-orange-950/20 px-3 py-2 rounded-lg border border-orange-200">
                         <span className="text-xs font-semibold text-orange-700">{selected.size} Selected</span>
+                        <button
+                            disabled={!!bulkBusy}
+                            onClick={() => setAddToStoreTargets(selectedListings)}
+                            className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium flex items-center gap-1 disabled:opacity-50"
+                        >
+                            <Store size={12} /> Bulk Add to Store
+                        </button>
                         <button
                             disabled={!!bulkBusy}
                             onClick={bulkGenerate}
@@ -387,9 +422,14 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                     </div>
                 )}
             </Card>
+            )}
 
             {/* List */}
             <div className="bg-white dark:bg-zinc-900 border dark:border-zinc-800 rounded-lg shadow-sm">
+                {tab === 'cross_list' ? (
+                    <CrossListDraftsPanel stores={stores} onCountsChanged={() => fetchData(true)} />
+                ) : (
+                <>
                 {tab !== 'unmatched' && (
                     <div className="flex items-center gap-2 px-4 py-2 border-b dark:border-zinc-800 text-xs text-gray-500">
                         <input type="checkbox" checked={listings.length > 0 && selected.size === listings.length} onChange={e => toggleAll(e.target.checked)} />
@@ -472,6 +512,21 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                                                     <FileText size={11} /> Draft Saved{l.draft_source === 'ai' ? ' (AI)' : l.draft_source === 'connector' ? ' (Connector)' : ''}
                                                 </span>
                                             )}
+                                            {l.ai_job_status === 'queued' && (
+                                                <span className="px-2 py-0.5 rounded-full font-semibold flex items-center gap-1 text-blue-700 bg-blue-50 border border-blue-200">
+                                                    <Clock size={11} /> AI Queued
+                                                </span>
+                                            )}
+                                            {l.ai_job_status === 'generating' && (
+                                                <span className="px-2 py-0.5 rounded-full font-semibold flex items-center gap-1 text-purple-700 bg-purple-50 border border-purple-200">
+                                                    <RefreshCw size={11} className="animate-spin" /> Generating AI...
+                                                </span>
+                                            )}
+                                            {l.ai_job_status === 'failed' && (
+                                                <span className="px-2 py-0.5 rounded-full text-red-700 bg-red-50 border border-red-200 max-w-[240px] truncate" title={l.ai_job_error || 'AI failed'}>
+                                                    AI Error: {l.ai_job_error || 'Failed'}
+                                                </span>
+                                            )}
                                             {l.last_pushed_at ? (
                                                 <span className="px-2 py-0.5 rounded-full font-semibold text-green-700 bg-green-50 border border-green-200" title={new Date(l.last_pushed_at).toLocaleString()}>
                                                     Updated: {timeAgo(l.last_pushed_at)}
@@ -507,8 +562,8 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                                             <button disabled={!!busy} onClick={() => quickPush(l)} className="px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 bg-orange-500 hover:bg-orange-600 text-white disabled:opacity-50" title={l.has_draft ? 'Push saved draft to Daraz' : 'Open editor'}>
                                                 {busy === 'push' ? <RefreshCw size={11} className="animate-spin" /> : <UploadCloud size={11} />} Push
                                             </button>
-                                            <button onClick={() => copyToAccount(l)} className="px-2 py-1 rounded text-xs font-medium bg-gray-100 dark:bg-zinc-800 text-gray-700 hover:bg-gray-200 border dark:border-zinc-700 flex items-center gap-1" title="Copy this listing to another seller account (New Listing)">
-                                                <Copy size={11} /> Copy
+                                            <button onClick={() => setAddToStoreTargets([l])} className="px-2 py-1 rounded text-xs font-semibold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 flex items-center gap-1" title="Add this product to another seller account with AI-rewritten SEO text">
+                                                <Store size={11} /> Add to Store
                                             </button>
                                             {l.daraz_url && (
                                                 <a href={l.daraz_url} target="_blank" rel="noreferrer" className="p-1 rounded border text-gray-500 hover:text-orange-500" title="Open on Daraz"><Link2 size={12} /></a>
@@ -531,6 +586,8 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                         </div>
                     </div>
                 )}
+                </>
+                )}
             </div>
 
             {editListing && (
@@ -538,6 +595,21 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                     listing={editListing}
                     onClose={() => setEditId(null)}
                     onChanged={() => fetchData()}
+                />
+            )}
+
+            {addToStoreTargets && (
+                <AddToStoreModal
+                    listings={addToStoreTargets}
+                    stores={stores}
+                    onClose={() => setAddToStoreTargets(null)}
+                    onQueued={count => {
+                        setAddToStoreTargets(null)
+                        setSelected(new Set())
+                        setSyncMessage(`Queued ${count} product(s) for AI generation in Add to Store Drafts. Running in background — safe to close tab/PC!`)
+                        setTab('cross_list')
+                        fetchData(true)
+                    }}
                 />
             )}
         </div>

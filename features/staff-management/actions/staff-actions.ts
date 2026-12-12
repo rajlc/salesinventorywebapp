@@ -3,6 +3,7 @@
 import { createClient, createAdminClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
 import { invalidateMemoryCachePrefix } from '@/lib/cache/memory-cache'
+import { purgeConnectorTokensForUser } from '@/lib/claude/connector-auth'
 
 export interface UserProfile {
     id: string
@@ -73,8 +74,8 @@ export async function getUsers() {
     const { data: users, error: usersError } = await adminClient.auth.admin.listUsers()
     if (usersError) throw new Error(usersError.message)
 
-    // Get all user profiles
-    const { data: profiles, error: profilesError } = await supabase
+    // Get all user profiles (via adminClient so RLS never hides new/pending profiles)
+    const { data: profiles, error: profilesError } = await adminClient
         .from('user_profiles')
         .select('*')
 
@@ -116,15 +117,45 @@ export async function updateUserStatus(userId: string, status: 'pending' | 'acti
     }
 
     const adminClient = await createAdminClient()
-    const { data: updated, error } = await adminClient
+    const now = new Date().toISOString()
+    let { data: updated, error } = await adminClient
         .from('user_profiles')
-        .update({ status, updated_at: new Date().toISOString() })
+        .update({ status, updated_at: now })
         .eq('id', userId)
         .select('id, status')
         .maybeSingle()
 
     if (error) throw new Error(error.message)
-    if (!updated) throw new Error('User profile not found for status update')
+
+    // Newly registered auth users may not have a user_profiles row yet — create it automatically
+    if (!updated) {
+        const { data: { user: authUser }, error: authErr } = await adminClient.auth.admin.getUserById(userId)
+        if (authErr || !authUser) throw new Error('User not found in authentication records')
+
+        const { data: created, error: createErr } = await adminClient
+            .from('user_profiles')
+            .upsert({
+                id: userId,
+                full_name: authUser.user_metadata?.full_name || null,
+                role: 'user',
+                status,
+                updated_at: now
+            }, { onConflict: 'id' })
+            .select('id, status')
+            .single()
+
+        if (createErr) throw new Error(`Failed to create user profile: ${createErr.message}`)
+        updated = created
+
+        // Ensure default location row exists (best-effort)
+        try {
+            await adminClient
+                .from('user_locations')
+                .upsert({ user_id: userId, location_type: 'all' }, { onConflict: 'user_id', ignoreDuplicates: true })
+        } catch {
+            // non-critical
+        }
+    }
 
     invalidateMemoryCachePrefix(`user_role_perms:${userId}`)
     invalidateMemoryCachePrefix(`listing_scope:${userId}`)
@@ -150,15 +181,36 @@ export async function updateUserRole(userId: string, role: 'admin' | 'editor' | 
     }
 
     const adminClient = await createAdminClient()
-    const { data: updated, error } = await adminClient
+    const now = new Date().toISOString()
+    let { data: updated, error } = await adminClient
         .from('user_profiles')
-        .update({ role, updated_at: new Date().toISOString() })
+        .update({ role, updated_at: now })
         .eq('id', userId)
         .select('id, role')
         .maybeSingle()
 
     if (error) throw new Error(error.message)
-    if (!updated) throw new Error('User profile not found for role update')
+
+    // Newly registered auth users may not have a user_profiles row yet — create it automatically
+    if (!updated) {
+        const { data: { user: authUser }, error: authErr } = await adminClient.auth.admin.getUserById(userId)
+        if (authErr || !authUser) throw new Error('User not found in authentication records')
+
+        const { data: created, error: createErr } = await adminClient
+            .from('user_profiles')
+            .upsert({
+                id: userId,
+                full_name: authUser.user_metadata?.full_name || null,
+                role,
+                status: 'pending',
+                updated_at: now
+            }, { onConflict: 'id' })
+            .select('id, role')
+            .single()
+
+        if (createErr) throw new Error(`Failed to create user profile: ${createErr.message}`)
+        updated = created
+    }
 
     invalidateMemoryCachePrefix(`user_role_perms:${userId}`)
     invalidateMemoryCachePrefix(`listing_scope:${userId}`)
@@ -190,8 +242,8 @@ export async function getUserProfile(userId: string) {
     if (!authUser) throw new Error('User not found')
 
 
-    // Get profile
-    const { data: profile, error: profileError } = await supabase
+    // Get profile (via adminClient so admin can always read/create missing profiles)
+    const { data: profile, error: profileError } = await adminClient
         .from('user_profiles')
         .select('*')
         .eq('id', userId)
@@ -199,7 +251,7 @@ export async function getUserProfile(userId: string) {
 
     // If profile doesn't exist, create it
     if (profileError && profileError.code === 'PGRST116') {
-        const { data: newProfile, error: createError } = await supabase
+        const { data: newProfile, error: createError } = await adminClient
             .from('user_profiles')
             .insert({
                 id: userId,
@@ -213,7 +265,7 @@ export async function getUserProfile(userId: string) {
         if (createError) throw new Error(`Failed to create profile: ${createError.message}`)
 
         // Also create default location
-        await supabase
+        await adminClient
             .from('user_locations')
             .insert({
                 user_id: userId,
@@ -585,6 +637,7 @@ export async function deleteUser(userId: string) {
     }
 
     // 1. Delete user-owned operational rows (using service role to bypass RLS)
+    await purgeConnectorTokensForUser(userId)
     const deleteTasks = [
         adminClient.from('user_permissions').delete().eq('user_id', userId),
         adminClient.from('user_locations').delete().eq('user_id', userId),
@@ -636,6 +689,10 @@ export async function deleteUser(userId: string) {
         ['ledger_comments', 'user_id'],
         ['final_stock_audit_logs', 'changed_by'],
         ['daraz_draft_listings', 'created_by'],
+        ['daraz_cross_list_drafts', 'created_by'],
+        ['daraz_listings', 'last_pushed_by'],
+        ['daraz_listings', 'ai_job_requested_by'],
+        ['daraz_listing_history', 'user_id'],
         ['damage_resolutions', 'created_by'],
         ['stock_adjustments', 'created_by'],
     ]
@@ -646,18 +703,37 @@ export async function deleteUser(userId: string) {
         )
     )
 
+    // Snapshot profile row so we can restore it if auth deletion fails (prevents flipping user to 'pending')
+    const { data: prevProfile } = await adminClient
+        .from('user_profiles')
+        .select('*')
+        .eq('id', userId)
+        .maybeSingle()
+
     // 3. Delete profile row
     await adminClient.from('user_profiles').delete().eq('id', userId)
 
     // 4. Finally delete from Supabase Auth (permanent, user can re-signup)
     const { error: deleteError } = await adminClient.auth.admin.deleteUser(userId)
     if (deleteError) {
-        throw new Error(
-            `Failed to delete auth user: ${deleteError.message}. If a custom table still references auth.users, run migration 20261125_safe_delete_auth_user_fks.sql in Supabase SQL Editor.`
-        )
+        const isAlreadyGone =
+            (deleteError as any).status === 404 ||
+            (deleteError as any).code === 'user_not_found' ||
+            /user not found/i.test(deleteError.message || '')
+
+        if (!isAlreadyGone) {
+            // Restore profile row so the user keeps their 'disable' status instead of reverting to 'pending'
+            if (prevProfile) {
+                await adminClient.from('user_profiles').upsert(prevProfile, { onConflict: 'id' })
+            }
+            throw new Error(
+                `Failed to delete auth user: ${deleteError.message}. If a custom table still references auth.users, run migration 20261125_safe_delete_auth_user_fks.sql in Supabase SQL Editor.`
+            )
+        }
     }
 
     invalidateMemoryCachePrefix(`user_role_perms:${userId}`)
     invalidateMemoryCachePrefix(`listing_scope:${userId}`)
     revalidatePath('/dashboard/staff-management')
+    return { success: true, deletedUserId: userId }
 }

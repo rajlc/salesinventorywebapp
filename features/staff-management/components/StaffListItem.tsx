@@ -29,9 +29,10 @@ interface StaffListItemProps {
     pageRoles: PageRole[]
     onlineStores?: OnlineStoreOption[]
     onUpdate: () => void
+    onDeleted?: (userId: string) => void | Promise<void>
 }
 
-export function StaffListItem({ user, serialNumber, pageRoles, onlineStores = [], onUpdate }: StaffListItemProps) {
+export function StaffListItem({ user, serialNumber, pageRoles, onlineStores = [], onUpdate, onDeleted }: StaffListItemProps) {
     const router = useRouter()
     const [isEditing, setIsEditing] = useState(false)
     const [isSaving, setIsSaving] = useState(false)
@@ -41,6 +42,13 @@ export function StaffListItem({ user, serialNumber, pageRoles, onlineStores = []
     const [stagedRole, setStagedRole] = useState(user.role)
     const [stagedStatus, setStagedStatus] = useState(user.status)
     const [stagedPermissions, setStagedPermissions] = useState<{ main_page_role: string, sub_page_role: string | null, permission_type: 'view' | 'edit' | 'all' }[]>([])
+
+    useEffect(() => {
+        if (!isEditing) {
+            setStagedRole(user.role)
+            setStagedStatus(user.status)
+        }
+    }, [user.role, user.status, isEditing])
 
     // Permission selector state
     const [selectedMainRole, setSelectedMainRole] = useState<string>("")
@@ -230,7 +238,11 @@ export function StaffListItem({ user, serialNumber, pageRoles, onlineStores = []
         setIsDeleting(true)
         try {
             await deleteUser(user.id)
-            onUpdate()
+            if (onDeleted) {
+                await onDeleted(user.id)
+            } else {
+                onUpdate()
+            }
         } catch (error: unknown) {
             console.error('Failed to delete user:', error)
             alert(`❌ Failed to delete user: ${error instanceof Error ? error.message : 'Unknown error'}`)
@@ -286,9 +298,17 @@ export function StaffListItem({ user, serialNumber, pageRoles, onlineStores = []
             onUpdate()
             setIsEditing(false)
             alert('✅ User updated successfully!')
-        } catch (error) {
+        } catch (error: unknown) {
             console.error('Failed to save user updates:', error)
-            alert('❌ Failed to save user updates')
+            const msg = error instanceof Error ? error.message : 'Failed to save user updates'
+            if (/not found in authentication records/i.test(msg)) {
+                setIsEditing(false)
+                if (onDeleted) await onDeleted(user.id)
+                else onUpdate()
+                alert('ℹ️ This user was already deleted from the database. List has been refreshed.')
+            } else {
+                alert(`❌ Failed to save user updates: ${msg}`)
+            }
         } finally {
             setIsSaving(false)
         }
@@ -731,13 +751,13 @@ export function StaffListItem({ user, serialNumber, pageRoles, onlineStores = []
                             <Edit size={16} />
                         </button>
 
-                        {/* Delete Button — only shown when status is 'disable' */}
-                        {user.status === 'disable' && (
+                        {/* Delete Button — shown when status is 'disable' or 'pending' */}
+                        {(user.status === 'disable' || user.status === 'pending') && (
                             <button
                                 onClick={handleDelete}
                                 disabled={isDeleting}
                                 className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-900/30 dark:hover:text-red-400 rounded-md transition-colors disabled:opacity-40"
-                                title="Permanently Delete User (only for disabled users)"
+                                title="Permanently Delete User (removes from database & Auth)"
                             >
                                 {isDeleting ? (
                                     <span className="inline-block h-4 w-4 border-2 border-red-400 border-t-transparent rounded-full animate-spin" />

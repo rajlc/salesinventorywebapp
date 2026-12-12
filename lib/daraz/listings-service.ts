@@ -177,7 +177,7 @@ export async function queryListings(scope: ListingScope, params: ListingQueryPar
     if (productIds.length > 0) {
         const { data: prods } = await supabase
             .from('products')
-            .select('id, product_name, seller_sku1, seller_sku2, seller_sku3, seller_sku4, seller_account1, seller_account2, seller_account3, seller_account4')
+            .select('id, product_id, product_type, product_name, seller_sku1, seller_sku2, seller_sku3, seller_sku4, seller_account1, seller_account2, seller_account3, seller_account4')
             .in('id', productIds)
         for (const p of prods || []) productMap.set(String(p.id), p)
     }
@@ -198,12 +198,26 @@ export async function queryListings(scope: ListingScope, params: ListingQueryPar
             highlights: r.highlights,
             description: r.description
         })
+        let slotsUsed = 0
+        const existingAccounts: string[] = []
+        if (prod) {
+            for (let i = 1; i <= 4; i++) {
+                if (prod[`seller_sku${i}`] && String(prod[`seller_sku${i}`]).trim()) slotsUsed++
+                if (prod[`seller_account${i}`] && String(prod[`seller_account${i}`]).trim()) {
+                    existingAccounts.push(String(prod[`seller_account${i}`]).trim())
+                }
+            }
+        }
         return {
             ...r,
             product_name: prod?.product_name || r.title || '',
             seller_sku: invSku || r.seller_sku,
             seller_account: invAccount || r.seller_account,
             inventory_changed: inventoryChanged,
+            inventory_slots: { used: slotsUsed, free: Math.max(0, 4 - slotsUsed), full: slotsUsed >= 4 },
+            inventory_product_code: prod?.product_id ?? null,
+            inventory_product_type: prod?.product_type ?? 'single',
+            existing_accounts: Array.from(new Set(existingAccounts)),
             conflict: !!(r.has_draft && r.draft_base_hash && r.draft_base_hash !== liveHash),
             last_updated_at: updatedMs ? new Date(updatedMs).toISOString() : null,
             outdated: isOutdated(r),
@@ -228,6 +242,37 @@ export async function queryListings(scope: ListingScope, params: ListingQueryPar
         if (params.storeId) uq = uq.eq('store_id', params.storeId)
         const { count: uc } = await uq
         counts.unmatched = uc || 0
+
+        // Background AI queue & Add-to-Store draft counts (best-effort in case migration isn't run yet)
+        try {
+            let aq = supabase.from('daraz_listings').select('id', { count: 'exact', head: true }).in('ai_job_status', ['queued', 'generating'])
+            if (scope.restricted) aq = aq.in('store_id', scope.allowedStoreIds.length > 0 ? scope.allowedStoreIds : ['00000000-0000-0000-0000-000000000000'])
+            const { count: ac } = await aq
+            counts.ai_queued = ac || 0
+        } catch {
+            counts.ai_queued = 0
+        }
+
+        try {
+            const { data: clRows } = await supabase
+                .from('daraz_cross_list_drafts')
+                .select('status, target_stores, created_by')
+                .in('status', ['queued', 'generating', 'ready', 'failed'])
+            const allowedSet = new Set(scope.allowedStoreIds)
+            const visibleCl = (clRows || []).filter((r: any) => {
+                if (!scope.restricted) return true
+                if (r.created_by && r.created_by === scope.userId) return true
+                const t: string[] = Array.isArray(r.target_stores) ? r.target_stores : []
+                return t.some(id => allowedSet.has(id))
+            })
+            counts.cross_list_pending = visibleCl.length
+            counts.cross_list_ready = visibleCl.filter((r: any) => r.status === 'ready').length
+            counts.cross_list_running = visibleCl.filter((r: any) => r.status === 'queued' || r.status === 'generating').length
+        } catch {
+            counts.cross_list_pending = 0
+            counts.cross_list_ready = 0
+            counts.cross_list_running = 0
+        }
     }
 
     return { listings, total: count || 0, counts }

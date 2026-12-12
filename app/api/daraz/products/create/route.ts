@@ -5,6 +5,7 @@ import { migrateImagesToDaraz } from '@/lib/daraz/image-migrate'
 import { buildProductCreateXml, DarazProductPayload, DarazSkuVariant } from '@/lib/daraz/xml-builder'
 import { createAdminClient } from '@/lib/supabase/server'
 import { getRequestListingScope, storesAllowed } from '@/lib/daraz/listing-access'
+import { linkPushedSkusToExistingInventory } from '@/lib/daraz/inventory-linker'
 
 // POST /api/daraz/products/create
 // Body: {
@@ -429,8 +430,37 @@ export async function POST(request: NextRequest) {
             try {
                 const supabase = await createAdminClient()
                 const rawProductName = (rawName || name || '').trim()
+                const linkedSourceProductId = body.existingProductId || body.sourceProductId || attributes?.source_product_id || null
 
-                if (rawProductName) {
+                // If pushed from a cross-listed New Listing draft (has source_product_id), use smart slot / linked Combo linking
+                if (linkedSourceProductId) {
+                    const effectiveSalesPrice = sales_price ?? salesPrice ?? skus[0]?.specialPrice ?? skus[0]?.special_price
+                    await linkPushedSkusToExistingInventory(
+                        supabase,
+                        String(linkedSourceProductId),
+                        successfulPushes.map((push: any) => {
+                            const skuObj = push.skus?.[0]
+                            const skuStr = skuObj?.seller_sku || skuObj?.sellerSku || push.pushedSellerSkus?.[0] || skus[0]?.sellerSku || ''
+                            return {
+                                storeId: push.storeId,
+                                sellerAccount: push.sellerAccount,
+                                sellerSku: skuStr,
+                                itemId: push.itemId,
+                                skuId: skuObj?.sku_id || null,
+                                title: resolvePerStoreValue(titlesPerStore, push.storeId, push.sellerAccount) || name,
+                                description: resolvePerStoreValue(descriptionsPerStore, push.storeId, push.sellerAccount) || description || '',
+                                highlights: Array.isArray(resolvePerStoreValue(highlightsPerStore, push.storeId, push.sellerAccount))
+                                    ? (resolvePerStoreValue(highlightsPerStore, push.storeId, push.sellerAccount) as string[]).join('\n')
+                                    : (shortDescription || ''),
+                                images: Array.isArray(images) ? images : [],
+                                price: skus[0]?.price ? Number(skus[0].price) : null,
+                                specialPrice: effectiveSalesPrice !== undefined && effectiveSalesPrice !== null ? Number(effectiveSalesPrice) : null,
+                                primaryCategoryId: primaryCategory,
+                                pushedBy: scope.userId
+                            }
+                        })
+                    )
+                } else if (rawProductName) {
                     // Check if product already exists in products table by raw name
                     const { data: existing } = await supabase
                         .from('products')

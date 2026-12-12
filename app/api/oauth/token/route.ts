@@ -1,11 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server'
 import {
     CONNECTOR_TOKEN_PREFIX,
+    authenticateRawToken,
     verifyOAuthCode
 } from '@/lib/claude/connector-auth'
 
 export async function OPTIONS() {
     const res = new NextResponse(null, { status: 204 })
+    res.headers.set('Access-Control-Allow-Origin', '*')
+    res.headers.set('Access-Control-Allow-Methods', 'POST, OPTIONS')
+    res.headers.set('Access-Control-Allow-Headers', '*')
+    return res
+}
+
+function corsJson(body: any, status = 200) {
+    const res = NextResponse.json(body, { status })
+    res.headers.set('Content-Type', 'application/json')
     res.headers.set('Access-Control-Allow-Origin', '*')
     res.headers.set('Access-Control-Allow-Methods', 'POST, OPTIONS')
     res.headers.set('Access-Control-Allow-Headers', '*')
@@ -50,7 +60,7 @@ export async function POST(req: NextRequest) {
 
         let resolvedStaffToken: string | null = null
 
-        // 1. Check if authorization code wraps a staff token
+        // Resolve a valid personal staff token (dzc_...) from the signed OAuth code or credentials
         const fromCode = verifyOAuthCode(code)
         if (fromCode && fromCode.startsWith(CONNECTOR_TOKEN_PREFIX)) {
             resolvedStaffToken = fromCode
@@ -64,24 +74,37 @@ export async function POST(req: NextRequest) {
             resolvedStaffToken = refreshToken
         }
 
-        const accessToken = resolvedStaffToken || ('claude_daraz_bearer_token_' + Date.now())
-        const nextRefreshToken = resolvedStaffToken || ('claude_daraz_refresh_token_' + Date.now())
-
-        const tokenPayload = {
-            access_token: accessToken,
-            token_type: 'Bearer',
-            expires_in: 315360000, // 10 years
-            refresh_token: nextRefreshToken,
-            scope: 'tools'
+        // NEVER mint an unscoped/master fallback token!
+        if (!resolvedStaffToken) {
+            return corsJson(
+                {
+                    error: 'invalid_grant',
+                    error_description: 'A valid Staff Connector Token (dzc_...) is required. Please reconnect and enter your Staff Token.'
+                },
+                400
+            )
         }
 
-        const res = NextResponse.json(tokenPayload)
-        res.headers.set('Content-Type', 'application/json')
-        res.headers.set('Access-Control-Allow-Origin', '*')
-        res.headers.set('Access-Control-Allow-Methods', 'POST, OPTIONS')
-        res.headers.set('Access-Control-Allow-Headers', '*')
-        return res
+        // Verify the staff token is still active and its user still has valid permissions
+        const auth = await authenticateRawToken(resolvedStaffToken)
+        if (!auth.ok || !auth.scope) {
+            return corsJson(
+                {
+                    error: 'invalid_grant',
+                    error_description: auth.error || 'Staff Connector Token is invalid, revoked, or lacks permission.'
+                },
+                400
+            )
+        }
+
+        return corsJson({
+            access_token: resolvedStaffToken,
+            token_type: 'Bearer',
+            expires_in: 3600,
+            refresh_token: resolvedStaffToken,
+            scope: 'tools'
+        })
     } catch (err: any) {
-        return NextResponse.json({ error: err.message }, { status: 500 })
+        return corsJson({ error: 'server_error', error_description: err.message }, 500)
     }
 }

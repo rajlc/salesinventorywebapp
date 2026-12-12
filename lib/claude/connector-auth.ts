@@ -84,15 +84,22 @@ export interface ConnectorAuthResult {
 }
 
 export function extractToken(req: NextRequest): string | null {
+    // 1. Explicit ?key= or ?token= in the connector URL takes highest priority so a
+    //    staff MCP URL (?key=dzc_...) is NEVER overridden by an unrelated OAuth Bearer header.
+    const queryKey = req.nextUrl.searchParams.get('key') || req.nextUrl.searchParams.get('token')
+    if (queryKey && queryKey.trim()) return queryKey.trim()
+
+    // 2. Authorization: Bearer <token>
     const authHeader = req.headers.get('authorization')
     if (authHeader) {
         const t = authHeader.replace(/^Bearer\s+/i, '').trim()
         if (t) return t
     }
+
+    // 3. x-api-key header
     const customHeader = req.headers.get('x-api-key')
     if (customHeader && customHeader.trim()) return customHeader.trim()
-    const queryKey = req.nextUrl.searchParams.get('key') || req.nextUrl.searchParams.get('token')
-    if (queryKey && queryKey.trim()) return queryKey.trim()
+
     return null
 }
 
@@ -220,35 +227,56 @@ export async function revokeConnectorToken(tokenId: string, requesterUserId: str
     return found
 }
 
-/** Validates a raw personal token (or master token) and returns the owning staff member's scope. */
+/** Permanently revokes and removes all connector tokens belonging to a user (called on user delete). */
+export async function purgeConnectorTokensForUser(userId: string): Promise<void> {
+    const admin = await createAdminClient()
+    try {
+        const all = await readAllTokenRecords(admin)
+        const remaining = all.filter(t => t.user_id !== userId)
+        if (remaining.length !== all.length) {
+            await writeAllTokenRecords(remaining, admin)
+        }
+    } catch {
+        // Ignore
+    }
+    try {
+        await admin.from('connector_tokens').delete().eq('user_id', userId)
+    } catch {
+        // Ignore if table does not exist
+    }
+}
+
+/** Validates a raw personal token (or configured master API key) and returns the owning staff member's live scope. */
 export async function authenticateRawToken(rawInput: string): Promise<ConnectorAuthResult> {
     let raw = rawInput.trim()
 
-    // Unwrap OAuth bearer prefix if wrapping a dzc_ token
+    // Unwrap OAuth bearer prefix ONLY if it wraps a real personal dzc_ token
     if (raw.startsWith('claude_daraz_bearer_token_dzc_')) {
         raw = raw.replace(/^claude_daraz_bearer_token_/, '')
     }
 
+    // Optional server-wide owner master key (ONLY when explicitly configured via env var)
     const masterKey = (process.env.CLAUDE_CONNECTOR_API_KEY || '').trim()
     if (masterKey && raw === masterKey) {
         return { ok: true, scope: masterScope() }
     }
 
-    // Legacy static bearer token (when no personal token was used)
-    if (raw.startsWith('claude_daraz_bearer_token_')) {
-        return { ok: true, scope: masterScope() }
-    }
-
+    // Reject legacy static/unscoped bearer tokens (claude_daraz_bearer_token_<timestamp>) and anything not starting with dzc_
     if (!raw.startsWith(CONNECTOR_TOKEN_PREFIX)) {
-        return { ok: false, status: 401, error: 'Invalid connector token.' }
+        return {
+            ok: false,
+            status: 401,
+            error: 'Invalid or expired connector token. Please reconnect using a valid Staff Connector Token (dzc_...).'
+        }
     }
 
     const tokenHash = hashSecret(raw)
     const all = await readAllTokenRecords()
     let matched = all.find(t => (t.token_hash === tokenHash || t.raw_token === raw) && !t.revoked_at)
 
-    // Fallback check against connector_tokens table if present
-    if (!matched) {
+    // Fallback check against connector_tokens table if present (only if NOT already revoked in app_settings)
+    const explicitlyRevoked = all.some(t => (t.token_hash === tokenHash || t.raw_token === raw) && !!t.revoked_at)
+    if (!matched && !explicitlyRevoked) {
         try {
             const admin = await createAdminClient()
             const { data: row } = await admin
@@ -282,7 +310,15 @@ export async function authenticateRawToken(rawInput: string): Promise<ConnectorA
         return {
             ok: false,
             status: 403,
-            error: 'This staff account does not have the "Daraz Listing" permission, so the AI connector is disabled.'
+            error: 'This staff account is inactive, deleted, or does not have "Daraz Listing" permission.'
+        }
+    }
+
+    if (scope.restricted && scope.allowedStoreIds.length === 0) {
+        return {
+            ok: false,
+            status: 403,
+            error: 'No active Daraz seller accounts are assigned to this staff account.'
         }
     }
 
@@ -297,11 +333,11 @@ export async function authenticateRawToken(rawInput: string): Promise<ConnectorA
 export async function authenticateConnectorRequest(req: NextRequest): Promise<ConnectorAuthResult> {
     const raw = extractToken(req)
     if (!raw) {
-        const masterKey = (process.env.CLAUDE_CONNECTOR_API_KEY || '').trim()
-        if (!masterKey) {
-            return { ok: true, scope: masterScope() }
+        return {
+            ok: false,
+            status: 401,
+            error: 'Unauthorized. A valid Staff Connector Token (dzc_...) is required.'
         }
-        return { ok: false, status: 401, error: 'Unauthorized. Missing connector token.' }
     }
     return authenticateRawToken(raw)
 }

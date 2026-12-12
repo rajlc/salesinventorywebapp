@@ -806,10 +806,21 @@ const CLAUDE_TOOLS = [
 
 // ── GET: Supports MCP SSE Streaming and JSON Tool Discovery ─────────────────
 
+function unauthorizedResponse(req: NextRequest, error?: string, status = 401) {
+    const host = req.headers.get('x-forwarded-host') || req.headers.get('host') || ''
+    const proto = req.headers.get('x-forwarded-proto') || (host.includes('localhost') ? 'http' : 'https')
+    const baseUrl = host ? `${proto}://${host}` : (process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000')
+    const res = withCors(NextResponse.json({ error: error || 'Unauthorized. Invalid or missing Staff Connector Token.' }, { status }))
+    if (status === 401) {
+        res.headers.set('WWW-Authenticate', `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`)
+    }
+    return res
+}
+
 export async function GET(req: NextRequest) {
     const auth = await authenticateConnectorRequest(req)
     if (!auth.ok || !auth.scope) {
-        return withCors(NextResponse.json({ error: auth.error || 'Unauthorized. Invalid or missing API key.' }, { status: auth.status || 401 }))
+        return unauthorizedResponse(req, auth.error, auth.status || 401)
     }
 
     // 1. MCP SSE Stream (Server-Sent Events)
@@ -862,7 +873,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
     const auth = await authenticateConnectorRequest(req)
     if (!auth.ok || !auth.scope) {
-        return withCors(NextResponse.json({ error: auth.error || 'Unauthorized. Invalid or missing API key.' }, { status: auth.status || 401 }))
+        return unauthorizedResponse(req, auth.error, auth.status || 401)
     }
 
     try {

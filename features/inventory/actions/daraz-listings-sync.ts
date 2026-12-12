@@ -97,6 +97,7 @@ export async function syncDarazListingsAction(opts?: { storeId?: string }): Prom
 
     const results: DarazListingsSyncStoreResult[] = []
     const nowIso = new Date().toISOString()
+    const categoryPathMap = new Map<string, string>()
 
     for (const store of stores) {
         const storeResult: DarazListingsSyncStoreResult = {
@@ -114,6 +115,32 @@ export async function syncDarazListingsAction(opts?: { storeId?: string }): Prom
         if (!tokenData?.access_token) {
             storeResult.error = 'No Daraz token (reconnect this store)'
             continue
+        }
+
+        // Fetch Daraz category tree once per sync so we can store category_path alongside primary_category_id
+        if (categoryPathMap.size === 0) {
+            try {
+                const catParams: Record<string, any> = {
+                    app_key: appKey,
+                    access_token: tokenData.access_token,
+                    timestamp: Date.now().toString(),
+                    sign_method: 'sha256'
+                }
+                catParams.sign = signRequest('/category/tree/get', catParams, appSecret)
+                const catRes = await axios.get(`${apiUrl}/category/tree/get`, { params: catParams })
+                if (catRes.data?.code === '0' || catRes.data?.code === 0) {
+                    const walk = (list: any[], parentPath = '') => {
+                        for (const c of list || []) {
+                            const fullPath = parentPath ? `${parentPath} > ${c.name}` : (c.name || '')
+                            if (c.category_id && fullPath) categoryPathMap.set(String(c.category_id), fullPath)
+                            if (c.children?.length) walk(c.children, fullPath)
+                        }
+                    }
+                    walk(catRes.data?.data || [])
+                }
+            } catch (catErr: any) {
+                console.warn('[DarazListingsSync] Category tree fetch warning:', catErr.message)
+            }
         }
 
         const matchedRows = new Map<string, any>()       // key product_id|slot
@@ -150,6 +177,8 @@ export async function syncDarazListingsAction(opts?: { storeId?: string }): Prom
                     const itemTitle = item.attributes?.name_en || item.attributes?.name || null
                     const description = item.attributes?.description_en || item.attributes?.description || null
                     const highlights = item.attributes?.short_description_en || item.attributes?.short_description || null
+                    const primaryCategoryId = item.primary_category ? String(item.primary_category) : null
+                    const categoryPath = primaryCategoryId ? (categoryPathMap.get(primaryCategoryId) || null) : null
                     const updatedMs = item.updated_time ? parseInt(item.updated_time) : NaN
 
                     for (const sku of skus) {
@@ -188,6 +217,8 @@ export async function syncDarazListingsAction(opts?: { storeId?: string }): Prom
                             images,
                             price: sku.price ? parseFloat(sku.price) : null,
                             special_price: sku.special_price ? parseFloat(sku.special_price) : null,
+                            primary_category_id: primaryCategoryId,
+                            category_path: categoryPath,
                             daraz_url: sku.Url || null,
                             daraz_updated_time: Number.isFinite(updatedMs) ? new Date(updatedMs).toISOString() : null,
                             last_synced_at: nowIso,

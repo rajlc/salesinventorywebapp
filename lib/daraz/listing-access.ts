@@ -61,8 +61,11 @@ export async function resolveListingScope(userId: string): Promise<ListingScope>
         const stores = (storesRes.data || []) as { id: string; seller_account: string }[]
         const perms = (permsRes.data || []) as { main_page_role: string | null; sub_page_role: string | null; permission_type: string }[]
 
-        // Disabled / pending staff get nothing (admins are never gated by status here)
-        if (role !== 'admin' && status && status !== 'active') {
+        // Deleted / missing profile or non-active staff get nothing (admins are never gated by status here)
+        if (!profileRes.data) {
+            return { ...EMPTY_SCOPE, userId }
+        }
+        if (role !== 'admin' && status !== 'active') {
             return { ...EMPTY_SCOPE, userId }
         }
 

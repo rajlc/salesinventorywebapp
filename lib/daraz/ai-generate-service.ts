@@ -22,6 +22,8 @@ export interface GenerateDarazListingInput {
     model?: string | null
     /** Skip Daraz category suggestion + mandatory attribute filling (used when only rewriting text). */
     skipCategoryResolution?: boolean
+    /** Optional extra instructions/reference context (e.g. source listing details when cross-listing). */
+    extraContext?: string | null
 }
 
 export interface GenerateDarazListingResult {
@@ -376,6 +378,10 @@ Include these additional keys in your JSON response (using the exact store accou
 - "descriptions": { "${storeNames[0]}": "<p>...</p>", ... }
 - "highlights_per_store": { "${storeNames[0]}": ["Highlight 1.", ...], ... }
 Keep "description" and "highlights" populated with the first store's content as well.`
+    }
+
+    if (input.extraContext && input.extraContext.trim()) {
+        filledPrompt += `\n\n${input.extraContext.trim()}`
     }
 
     // ── Optimize image if provided for multimodal vision ─────────────────
