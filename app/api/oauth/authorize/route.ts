@@ -101,7 +101,8 @@ async function handleAuthorize(req: NextRequest, submitted?: { token?: string; r
         targetUrl.searchParams.set('state', state)
     }
 
-    return NextResponse.redirect(targetUrl.toString())
+    // Use 303 See Other so POST form submissions redirect to the OAuth callback as GET (not 307 POST!)
+    return NextResponse.redirect(targetUrl.toString(), 303)
 }
 
 export async function GET(req: NextRequest) {
