@@ -78,6 +78,8 @@ export interface ListingQueryParams {
     skus?: string[]           // exact seller sku match (connector)
     staleDays?: number        // only listings not updated within N days
     withCounts?: boolean
+    matchMode?: 'match' | 'unmatch'   // cross-account comparison (needs >= 2 matchStoreIds)
+    matchStoreIds?: string[]
 }
 
 const TAB_KEYS = ['all', 'active', 'inactive', 'daraz_draft', 'pending_qc', 'deleted', 'draft_saved', 'outdated', 'shared'] as const
@@ -155,9 +157,18 @@ export async function queryListings(scope: ListingScope, params: ListingQueryPar
     const terms = parseSearchTerms(params.search || '')
     const searchProductIds = await resolveSearchProductIds(supabase, terms)
 
+    const matchStoreIds = Array.from(new Set(params.matchStoreIds || []))
+        .filter(id => !scope.restricted || scope.allowedStoreIds.includes(id))
+    const useMatch = !!params.matchMode && matchStoreIds.length >= 2
+
     let query = supabase.from('daraz_listings').select('*', { count: 'exact' })
-    query = applyBase(query, scope, params, terms, searchProductIds)
+    query = applyBase(query, scope, useMatch ? { ...params, storeId: undefined } : params, terms, searchProductIds)
     query = applyTab(query, tab)
+    if (useMatch) {
+        // Only ACTIVE listings of the selected accounts take part in the comparison
+        // Unmatch is directional: only the FIRST selected account is the source
+        query = query.in('store_id', params.matchMode === 'unmatch' ? [matchStoreIds[0]] : matchStoreIds).or('status.ilike.active,status.ilike.live').eq('removed_from_daraz', false)
+    }
 
     if (params.sort === 'oldest_update') {
         query = query.order('last_pushed_at', { ascending: true, nullsFirst: true })
@@ -166,10 +177,52 @@ export async function queryListings(scope: ListingScope, params: ListingQueryPar
     } else {
         query = query.order('created_at', { ascending: false })
     }
-    query = query.order('id', { ascending: true }).range(offset, offset + limit - 1)
+    query = query.order('id', { ascending: true })
 
-    const { data: rows, count, error } = await query
-    if (error) throw new ListingError(error.message, 500)
+    let rows: any[] | null
+    let count: number | null
+    if (useMatch) {
+        // Load every active listing of the selected accounts (paged), compare per inventory product in memory
+        const all: any[] = []
+        for (let from = 0; ; from += 1000) {
+            const { data, error: e } = await query.range(from, from + 999)
+            if (e) throw new ListingError(e.message, 500)
+            all.push(...(data || []))
+            if (!data || data.length < 1000) break
+        }
+        // Active coverage across ALL listings of those accounts (search/score/tab filters must not hide counterparts)
+        const coverage = new Map<string, Set<string>>()
+        for (let from = 0; ; from += 1000) {
+            const { data, error: e } = await supabase.from('daraz_listings')
+                .select('product_id, store_id')
+                .in('store_id', matchStoreIds)
+                .eq('removed_from_daraz', false)
+                .or('status.ilike.active,status.ilike.live')
+                .range(from, from + 999)
+            if (e) throw new ListingError(e.message, 500)
+            for (const r of data || []) {
+                if (!r.product_id) continue
+                const set = coverage.get(String(r.product_id)) || new Set<string>()
+                set.add(String(r.store_id))
+                coverage.set(String(r.product_id), set)
+            }
+            if (!data || data.length < 1000) break
+        }
+        const filtered = all.filter(r => {
+            if (!r.product_id) return false
+            const stores = coverage.get(String(r.product_id)) || new Set<string>()
+            if (params.matchMode === 'match') return stores.size === matchStoreIds.length
+            // unmatch: active in the source (first) account but in none of the other selected accounts
+            return matchStoreIds.slice(1).every(id => !stores.has(id))
+        })
+        count = filtered.length
+        rows = filtered.slice(offset, offset + limit)
+    } else {
+        const res = await query.range(offset, offset + limit - 1)
+        if (res.error) throw new ListingError(res.error.message, 500)
+        rows = res.data
+        count = res.count
+    }
 
     // Product names + current inventory slot values (inventory is the source of truth for SKU/account)
     const productIds = Array.from(new Set((rows || []).map((r: any) => r.product_id)))

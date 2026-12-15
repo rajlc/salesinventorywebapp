@@ -1,4 +1,4 @@
-﻿import { NextRequest } from 'next/server'
+import { NextRequest } from 'next/server'
 import { withScope } from '@/lib/daraz/listings-route'
 import { queryListings } from '@/lib/daraz/listings-service'
 
@@ -14,7 +14,9 @@ export async function GET(request: NextRequest) {
             sort: sp.get('sort') || undefined,
             offset: parseInt(sp.get('offset') || '0'),
             limit: parseInt(sp.get('limit') || '50'),
-            withCounts: sp.get('counts') === '1'
+            withCounts: sp.get('counts') === '1',
+            matchMode: (sp.get('match_mode') === 'match' || sp.get('match_mode') === 'unmatch') ? (sp.get('match_mode') as 'match' | 'unmatch') : undefined,
+            matchStoreIds: (sp.get('match_stores') || '').split(',').map(s => s.trim()).filter(Boolean)
         })
         return res
     })

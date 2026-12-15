@@ -45,6 +45,10 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
     const [scoreFilter, setScoreFilter] = useState('all')
     const [sort, setSort] = useState('default')
     const [stores, setStores] = useState<any[]>([])
+    const [matchMode, setMatchMode] = useState<'' | 'match' | 'unmatch'>('')
+    const [matchStores, setMatchStores] = useState<string[]>([])
+    const [showMatch, setShowMatch] = useState(false)
+    const matchActive = !!matchMode && matchStores.length >= 2
 
     const [selected, setSelected] = useState<Set<string>>(new Set())
     const [editId, setEditId] = useState<string | null>(null)
@@ -84,6 +88,7 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                 if (resCounts.success && resCounts.counts) setCounts(resCounts.counts)
             } else {
                 const params = new URLSearchParams({ tab, store_id: storeFilter, search, score: scoreFilter, sort, offset: String(offset), limit: String(PAGE_SIZE), counts: '1' })
+                if (matchActive) { params.set('match_mode', matchMode); params.set('match_stores', matchStores.join(',')); params.set('store_id', '') }
                 const res = await fetch(`/api/daraz/listings?${params}`).then(r => r.json())
                 if (res.success) {
                     setListings(res.listings)
@@ -96,10 +101,10 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
         } finally {
             if (!silent) setLoading(false)
         }
-    }, [tab, storeFilter, search, scoreFilter, sort, page])
+    }, [tab, storeFilter, search, scoreFilter, sort, page, matchActive, matchMode, matchStores])
 
     useEffect(() => { fetchData() }, [fetchData])
-    useEffect(() => { setPage(1); setSelected(new Set()) }, [tab, storeFilter, search, scoreFilter, sort])
+    useEffect(() => { setPage(1); setSelected(new Set()) }, [tab, storeFilter, search, scoreFilter, sort, matchMode, matchStores])
 
     // Auto-refresh quietly while any background AI job (listing rewrite or Add to Store) is running
     const hasBgJobs = (counts.ai_queued || 0) + (counts.cross_list_running || 0) > 0
@@ -340,6 +345,34 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                         <RefreshCw size={12} className={syncing ? 'animate-spin' : ''} />
                         {syncing ? 'Syncing Daraz...' : storeFilter ? 'Sync This Account from Daraz' : 'Sync Products from Daraz'}
                     </button>
+                </div>
+
+                <div className="mt-3">
+                    <button type="button" onClick={() => setShowMatch(v => !v)} className={`text-xs font-semibold px-3 py-1.5 border rounded-md ${matchActive ? 'bg-orange-50 border-orange-400 text-orange-700' : 'bg-gray-50 dark:bg-zinc-800 dark:border-zinc-700 text-gray-600'}`}>
+                        Advanced Filter: Account Match{matchActive ? ` (${matchMode === 'match' ? 'Match' : 'Unmatch'} · ${matchStores.length} accounts)` : ''}
+                    </button>
+                    {showMatch && (
+                        <div className="mt-2 p-3 border rounded-md bg-gray-50 dark:bg-zinc-800 dark:border-zinc-700 flex flex-wrap items-center gap-4 text-sm">
+                            <select value={matchMode} onChange={e => setMatchMode(e.target.value as any)} className="py-1.5 px-2 border rounded-md text-sm dark:bg-zinc-900 dark:border-zinc-700">
+                                <option value="">No match filter</option>
+                                <option value="match">Match (active in ALL selected)</option>
+                                <option value="unmatch">Unmatch (active in 1st account only)</option>
+                            </select>
+                            <div className="flex flex-wrap items-center gap-3">
+                                {stores.map(s => (
+                                    <label key={s.id} className="flex items-center gap-1.5 cursor-pointer">
+                                        <input type="checkbox" checked={matchStores.includes(s.id)} onChange={e => setMatchStores(prev => e.target.checked ? [...prev, s.id] : prev.filter(x => x !== s.id))} />
+                                        {s.seller_account}
+                                        {matchStores[0] === s.id && matchMode === 'unmatch' && <span className="text-[10px] font-semibold text-orange-600">(source)</span>}
+                                    </label>
+                                ))}
+                            </div>
+                            {(matchMode || matchStores.length > 0) && (
+                                <button type="button" onClick={() => { setMatchMode(''); setMatchStores([]) }} className="text-xs text-red-600 underline">Clear</button>
+                            )}
+                            <p className="w-full text-xs text-gray-500">Compares only ACTIVE listings that share the same Inventory List product. Select at least 2 seller accounts. For Unmatch, the account you tick FIRST is the source: it shows products active there but not active in the other ticked accounts (tick Balaju Shop first for the reverse). Inactive SKUs are not counted.</p>
+                        </div>
+                    )}
                 </div>
 
                 {syncMessage && (

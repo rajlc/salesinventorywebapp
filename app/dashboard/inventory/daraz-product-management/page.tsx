@@ -5,11 +5,12 @@ import { Package, Sparkles, ShoppingBag, BookOpen } from 'lucide-react'
 import { useDashboard } from '../../context'
 import DarazProductsTab from './DarazProductsTab'
 import NewListingTab from './NewListingTab'
+import MarketplaceTab from './MarketplaceTab'
 import AiInstructionModal from './AiInstructionModal'
 
 export default function DarazProductManagementPage() {
     const { setIsMobileMenuOpen } = useDashboard()
-    const [activeTab, setActiveTab] = useState<'new-listing' | 'products'>('new-listing')
+    const [activeTab, setActiveTab] = useState<'new-listing' | 'products' | 'marketplace'>('new-listing')
     const [isInstructionOpen, setIsInstructionOpen] = useState(false)
     
     // Shared state for pre-filling "New Listing" when pushing an existing product
@@ -79,13 +80,27 @@ export default function DarazProductManagementPage() {
                             <ShoppingBag size={13} className={activeTab === 'products' ? 'text-orange-500' : 'text-slate-400'} />
                             Daraz Products
                         </button>
+                        <button
+                            type="button"
+                            onClick={() => { setActiveTab('marketplace'); setPrefilledData(null) }}
+                            className={`h-7 px-3 rounded-md text-xs font-medium transition-all flex items-center gap-1.5 cursor-pointer ${
+                                activeTab === 'marketplace'
+                                    ? 'bg-white dark:bg-zinc-900 text-slate-900 dark:text-zinc-100 shadow-2xs border border-slate-200/80 dark:border-zinc-700'
+                                    : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                            }`}
+                        >
+                            <Package size={13} className={activeTab === 'marketplace' ? 'text-orange-500' : 'text-slate-400'} />
+                            Marketplace Products
+                        </button>
                     </div>
                 </div>
             </div>
 
             {/* Content Area */}
             <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4">
-                {activeTab === 'products' ? (
+                {activeTab === 'marketplace' ? (
+                    <MarketplaceTab />
+                ) : activeTab === 'products' ? (
                     <DarazProductsTab onPushToAnotherAccount={handlePushToAnotherAccount} />
                 ) : (
                     <NewListingTab prefilledData={prefilledData} onClearPrefilled={() => setPrefilledData(null)} />
