@@ -246,6 +246,7 @@ export async function POST(req: NextRequest) {
             created_by: auth.ctx.userId,
             draft_type: 'image_only',
             brand: 'No Brand',
+            stock: 100,
             _images_meta: imageMeta,
         }
 
@@ -275,10 +276,10 @@ export async function POST(req: NextRequest) {
             target_stores: resolvedStoreIds,
             price: null,
             special_price: null,
-            weight: null,
-            pkg_length: null,
-            pkg_width: null,
-            pkg_height: null,
+            weight: 0.2,
+            pkg_length: 10,
+            pkg_width: 10,
+            pkg_height: 10,
             supplier_id: resolvedSupplierId,
             wholesale_price: wholesalePrice,
             status: 'draft',

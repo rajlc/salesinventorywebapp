@@ -1751,11 +1751,15 @@ export async function saveProductDraft(input: SaveDraftInput) {
             highlights,
             category_id: categoryId,
             category_path: categoryPath,
-            attributes: attributesPayload,
+            attributes: { stock: 100, ...attributesPayload },
             images: cleanedImages,
             target_stores: targetStoreIds,
             price: finalPrice || null,
             special_price: finalSpecialPrice || null,
+            weight: 0.2,
+            pkg_length: 10,
+            pkg_width: 10,
+            pkg_height: 10,
             supplier_id: resolvedSupplierId || null,
             wholesale_price: input.wholesale_price || null,
             status: computedDraftType === 'ready' ? 'generated' : 'draft'
@@ -2574,6 +2578,7 @@ export async function bulkAddProducts(input: BulkAddInput) {
 
             const variantInfo = buildVariantSkuRows(raw, p.variants, pricing.price, pricing.specialPrice)
             const attributesPayload: Record<string, any> = {
+                stock: 100,
                 ...(scope?.userId ? { created_by: scope.userId } : {})
             }
             if (variantInfo.hasVariants) {
@@ -2592,6 +2597,10 @@ export async function bulkAddProducts(input: BulkAddInput) {
                 price: variantInfo.hasVariants && variantInfo.skuRows[0]?.price ? variantInfo.skuRows[0].price : pricing.price,
                 special_price: variantInfo.hasVariants && variantInfo.skuRows[0]?.specialPrice ? variantInfo.skuRows[0].specialPrice : pricing.specialPrice,
                 wholesale_price: p.wholesale_price || null,
+                weight: 0.2,
+                pkg_length: 10,
+                pkg_width: 10,
+                pkg_height: 10,
                 attributes: attributesPayload,
                 images: p.images || [],
                 target_stores: targetStoreIds,
@@ -2921,21 +2930,21 @@ export async function pushProductToDaraz(input: PushProductInput) {
             price: row.price,
             specialPrice: row.specialPrice,
             quantity: row.quantity || 100,
-            packageWeight: 0.1,
-            packageLength: 1,
-            packageWidth: 1,
-            packageHeight: 1,
+            packageWeight: existingDraft?.weight || 0.2,
+            packageLength: existingDraft?.pkg_length || 10,
+            packageWidth: existingDraft?.pkg_width || 10,
+            packageHeight: existingDraft?.pkg_height || 10,
             images: row.images?.length > 0 ? row.images.map(cleanImageUrl) : resolvedImages,
             colorFamily: row.variant1
         }))
         : [{
             price: pricing.price,
             specialPrice: pricing.specialPrice,
-            quantity: 100,
-            packageWeight: 0.1,
-            packageLength: 1,
-            packageWidth: 1,
-            packageHeight: 1,
+            quantity: Number(existingDraft?.attributes?.stock ?? 100),
+            packageWeight: existingDraft?.weight || 0.2,
+            packageLength: existingDraft?.pkg_length || 10,
+            packageWidth: existingDraft?.pkg_width || 10,
+            packageHeight: existingDraft?.pkg_height || 10,
             images: resolvedImages
         }]
 

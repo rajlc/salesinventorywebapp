@@ -293,3 +293,131 @@ export async function resolveBestCategory(
 
     return null
 }
+
+function normalizeCategoryPathStrict(path: string): string {
+    return path
+        .trim()
+        .toLowerCase()
+        .replace(/[›»]/g, '>')
+        .replace(/\s*>\s*/g, ' > ')
+        .replace(/\s+/g, ' ')
+}
+
+function normalizeCategoryPathLoose(path: string): string {
+    return normalizeCategoryPathStrict(path)
+        .replace(/\s*&\s*/g, ' and ')
+        .replace(/[,\-_/]+/g, ' ')
+        .replace(/\s*>\s*/g, ' > ')
+        .replace(/\s+/g, ' ')
+        .trim()
+}
+
+/**
+ * Resolves a Daraz category_path string (e.g. copied from Daraz Seller Center)
+ * to its exact official Daraz leaf category_id and canonical path.
+ */
+export async function resolveDarazCategoryByPath(categoryPath: string): Promise<{
+    matched: DarazCategoryLeaf | null
+    treeLoaded: boolean
+    suggestions: Array<DarazCategoryLeaf & { score: number }>
+}> {
+    const trimmed = (categoryPath || '').trim()
+    if (!trimmed) {
+        return { matched: null, treeLoaded: false, suggestions: [] }
+    }
+
+    const leaves = await getDarazLeafCategories()
+    if (leaves.length === 0) {
+        return { matched: null, treeLoaded: false, suggestions: [] }
+    }
+
+    const strictTarget = normalizeCategoryPathStrict(trimmed)
+    const looseTarget = normalizeCategoryPathLoose(trimmed)
+
+    // 1. Exact strict full path match
+    const exactStrict = leaves.find((l) => normalizeCategoryPathStrict(l.path) === strictTarget)
+    if (exactStrict) {
+        return { matched: exactStrict, treeLoaded: true, suggestions: [{ ...exactStrict, score: 10000 }] }
+    }
+
+    // 2. Exact loose full path match (& <-> and, punctuation normalized)
+    const exactLoose = leaves.find((l) => normalizeCategoryPathLoose(l.path) === looseTarget)
+    if (exactLoose) {
+        return { matched: exactLoose, treeLoaded: true, suggestions: [{ ...exactLoose, score: 9500 }] }
+    }
+
+    const inputSegments = strictTarget.split(' > ').map((s) => s.trim()).filter(Boolean)
+    const inputLeaf = inputSegments[inputSegments.length - 1] || ''
+    const inputLeafLoose = normalizeCategoryPathLoose(inputLeaf)
+
+    // 3. Exact trailing segments match (handles Seller Center omitting a root segment or slight root rename)
+    if (inputSegments.length >= 2) {
+        const trailingSuffix = ` > ${inputSegments.slice(-2).join(' > ')}`
+        const trailingMatches = leaves.filter((l) => {
+            const norm = normalizeCategoryPathStrict(l.path)
+            return norm.endsWith(trailingSuffix) || normalizeCategoryPathLoose(l.path).endsWith(
+                ` > ${normalizeCategoryPathLoose(inputSegments.slice(-2).join(' > '))}`
+            )
+        })
+        if (trailingMatches.length === 1) {
+            return {
+                matched: trailingMatches[0],
+                treeLoaded: true,
+                suggestions: [{ ...trailingMatches[0], score: 9000 }],
+            }
+        }
+        if (trailingMatches.length > 1) {
+            // Disambiguate using ancestor segments
+            const parentSegs = inputSegments.slice(0, -2).map(normalizeCategoryPathLoose)
+            const ranked = trailingMatches
+                .map((m) => {
+                    const mLoose = normalizeCategoryPathLoose(m.path)
+                    const hits = parentSegs.filter((ps) => ps && mLoose.includes(ps)).length
+                    return { ...m, score: 8000 + hits * 300 }
+                })
+                .sort((a, b) => b.score - a.score)
+            if (ranked[0].score > ranked[1].score) {
+                return { matched: ranked[0], treeLoaded: true, suggestions: ranked.slice(0, 5) }
+            }
+        }
+    }
+
+    // 4. Exact leaf name match (unique across tree, or clearly best ancestor overlap)
+    if (inputLeaf) {
+        const leafMatches = leaves.filter(
+            (l) =>
+                normalizeCategoryPathStrict(l.name) === inputLeaf ||
+                normalizeCategoryPathLoose(l.name) === inputLeafLoose
+        )
+        if (leafMatches.length === 1) {
+            return {
+                matched: leafMatches[0],
+                treeLoaded: true,
+                suggestions: [{ ...leafMatches[0], score: 8500 }],
+            }
+        }
+        if (leafMatches.length > 1 && inputSegments.length > 1) {
+            const parentTokens = inputSegments
+                .slice(0, -1)
+                .join(' ')
+                .replace(/[>&,\-_/()]/g, ' ')
+                .split(/\s+/)
+                .filter((t) => t.length >= 3)
+            const ranked = leafMatches
+                .map((m) => {
+                    const mLoose = normalizeCategoryPathLoose(m.path)
+                    const hits = parentTokens.filter((tok) => mLoose.includes(tok)).length
+                    return { ...m, score: 7000 + hits * 200 }
+                })
+                .sort((a, b) => b.score - a.score)
+            if (ranked[0].score > ranked[1].score && ranked[0].score > 7000) {
+                return { matched: ranked[0], treeLoaded: true, suggestions: ranked.slice(0, 5) }
+            }
+            return { matched: null, treeLoaded: true, suggestions: ranked.slice(0, 5) }
+        }
+    }
+
+    // Fallback: return top search suggestions so caller can pick an exact category_id
+    const suggestions = await searchDarazCategories(trimmed, 5)
+    return { matched: null, treeLoaded: true, suggestions }
+}

@@ -20,7 +20,7 @@ import {
     serializeProductDetail,
     toNumberOrNull,
 } from '@/lib/connector-v1/serializer'
-import { getDarazLeafCategories } from '@/lib/daraz/category-service'
+import { getDarazLeafCategories, resolveDarazCategoryByPath } from '@/lib/daraz/category-service'
 import { mergeTargetStoresForScope } from '@/lib/daraz/listing-access'
 
 export async function OPTIONS() {
@@ -146,11 +146,14 @@ export async function PATCH(
             changedFields.push('highlights')
         }
 
-        // 3. Category ID & Category Path (validate against Daraz tree if loaded)
+        // 3. Category ID & Category Path (always keep category_id and category_path strictly in sync!)
         if (body.category_id !== undefined) {
             if (body.category_id === null || body.category_id === '') {
                 updateCols.category_id = null
-                if (body.category_path === undefined) updateCols.category_path = null
+                updateCols.category_path =
+                    body.category_path !== undefined && body.category_path !== null
+                        ? String(body.category_path).trim() || null
+                        : null
                 changedFields.push('category_id')
             } else {
                 const catId = Number(body.category_id)
@@ -168,22 +171,58 @@ export async function PATCH(
                             { reason: 'invalid_category_id' }
                         )
                     }
-                    if (body.category_path === undefined) {
-                        updateCols.category_path = matchedCat.path
+                    updateCols.category_id = matchedCat.id
+                    updateCols.category_path = matchedCat.path
+                    changedFields.push('category_id', 'category_path')
+                } else {
+                    updateCols.category_id = catId
+                    if (body.category_path !== undefined) {
+                        updateCols.category_path = body.category_path ? String(body.category_path).trim() : null
                         changedFields.push('category_path')
                     }
+                    changedFields.push('category_id')
                 }
-                updateCols.category_id = catId
-                changedFields.push('category_id')
             }
-        }
-
-        if (body.category_path !== undefined) {
+        } else if (body.category_path !== undefined) {
             if (body.category_path !== null && typeof body.category_path !== 'string') {
                 return connectorError('VALIDATION', 'category_path must be a string or null.', 422)
             }
-            updateCols.category_path = body.category_path ? body.category_path.trim() : null
-            changedFields.push('category_path')
+            const trimmedPath = body.category_path ? body.category_path.trim() : ''
+            if (!trimmedPath) {
+                updateCols.category_id = null
+                updateCols.category_path = null
+                changedFields.push('category_id', 'category_path')
+            } else {
+                // Auto-resolve the matching Daraz leaf category_id from category_path so stale category_id never persists
+                const resolved = await resolveDarazCategoryByPath(trimmedPath)
+                if (resolved.matched) {
+                    updateCols.category_id = resolved.matched.id
+                    updateCols.category_path = resolved.matched.path
+                    changedFields.push('category_id', 'category_path')
+                } else if (resolved.treeLoaded) {
+                    return connectorError(
+                        'VALIDATION',
+                        `Could not match category_path "${trimmedPath}" to an exact Daraz leaf category_id. Pass category_id directly or query GET /categories?search=...`,
+                        422,
+                        {
+                            reason: 'category_not_found',
+                            suggestions: resolved.suggestions.slice(0, 5).map((s) => ({
+                                id: s.id,
+                                name: s.name,
+                                path: s.path,
+                            })),
+                        }
+                    )
+                } else {
+                    // Daraz category tree temporarily unreachable — save path and clear stale old category_id if path changed
+                    updateCols.category_path = trimmedPath
+                    if ((existing.category_path || '').trim().toLowerCase() !== trimmedPath.toLowerCase()) {
+                        updateCols.category_id = null
+                        changedFields.push('category_id')
+                    }
+                    changedFields.push('category_path')
+                }
+            }
         }
 
         // 4. Attributes & attribute deletion

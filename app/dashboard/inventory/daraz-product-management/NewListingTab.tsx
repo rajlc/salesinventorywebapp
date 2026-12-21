@@ -1029,10 +1029,10 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     const variant1InputRef = useRef<HTMLInputElement>(null)
     const variant2InputRef = useRef<HTMLInputElement>(null)
 
-    const [weight, setWeight] = useState(0.1)
-    const [length, setLength] = useState(1)
-    const [width, setWidth] = useState(1)
-    const [height, setHeight] = useState(1)
+    const [weight, setWeight] = useState(0.2)
+    const [length, setLength] = useState(10)
+    const [width, setWidth] = useState(10)
+    const [height, setHeight] = useState(10)
     const [dangerousGoods, setDangerousGoods] = useState('None')
 
     const [aiModel, setAiModel] = useState('gemini-3.6-flash')
@@ -1343,10 +1343,10 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
             const prefilledSpecialPrice = mainSku.special_price || (mainSku.price && mainSku.price > 200 ? mainSku.price - 200 : undefined)
             setSellingPrice(mainSku.price || 0)
             setSpecialPrice(prefilledSpecialPrice)
-            setWeight(mainSku.package_weight || 0.1)
-            setLength(mainSku.package_length || 1)
-            setWidth(mainSku.package_width || 1)
-            setHeight(mainSku.package_height || 1)
+            setWeight(mainSku.package_weight || 0.2)
+            setLength(mainSku.package_length || 10)
+            setWidth(mainSku.package_width || 10)
+            setHeight(mainSku.package_height || 10)
             setViewMode('add-single')
         }
     }, [prefilledData])
@@ -2255,7 +2255,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 } : {
                     has_variants: false,
                     color_family: singleColorFamily,
-                    size: singleSize
+                    size: singleSize,
+                    stock: stock
                 })
             }
             if (deletedAttrKeys.length > 0) {
@@ -2279,10 +2280,10 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 special_price: (hasVariants && skuRows.length > 0) ? (Number(skuRows[0]?.specialPrice) || specialPrice || null) : (specialPrice || null),
                 special_price_from: specialPriceFrom || null,
                 special_price_to: specialPriceTo || null,
-                weight: weight || 0.1,
-                pkg_length: length || 1,
-                pkg_width: width || 1,
-                pkg_height: height || 1,
+                weight: weight || 0.2,
+                pkg_length: length || 10,
+                pkg_width: width || 10,
+                pkg_height: height || 10,
                 supplier_id: selectedSupplierId || null,
                 wholesale_price: wholesalePrice || null,
                 campaign_price: campaignPrice || null,
@@ -3020,10 +3021,15 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         setSpecialPrice(draftSpecialPrice)
         setSpecialPriceFrom(draft.special_price_from || today())
         setSpecialPriceTo(draft.special_price_to || fiveYearsFromNow())
-        setWeight(draft.weight || 0.1)
-        setLength(draft.pkg_length || 1)
-        setWidth(draft.pkg_width || 1)
-        setHeight(draft.pkg_height || 1)
+        setStock(
+            draft.attributes?.stock !== undefined && draft.attributes?.stock !== null
+                ? Number(draft.attributes.stock)
+                : 100
+        )
+        setWeight(draft.weight || 0.2)
+        setLength(draft.pkg_length || 10)
+        setWidth(draft.pkg_width || 10)
+        setHeight(draft.pkg_height || 10)
         setSingleColorFamily(draft.attributes?.color_family || 'Not Specified')
         setSingleSize(draft.attributes?.size || '')
 
@@ -3061,6 +3067,11 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         setCampaignPrice(undefined)
         setMegaCampaignPrice(undefined)
         setMrpPrice(undefined)
+        setStock(100)
+        setWeight(0.2)
+        setLength(10)
+        setWidth(10)
+        setHeight(10)
         setDeletedAttrKeys([])
         if (onClearPrefilled) onClearPrefilled()
         fetchDrafts()
@@ -3223,10 +3234,10 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                             specialPriceFrom: row.specialPriceFrom || draft.special_price_from,
                             specialPriceTo: row.specialPriceTo || draft.special_price_to,
                             quantity: Number(row.quantity ?? 100),
-                            packageWeight: draft.weight || 0.1,
-                            packageLength: draft.pkg_length || 1,
-                            packageWidth: draft.pkg_width || 1,
-                            packageHeight: draft.pkg_height || 1,
+                            packageWeight: draft.weight || 0.2,
+                            packageLength: draft.pkg_length || 10,
+                            packageWidth: draft.pkg_width || 10,
+                            packageHeight: draft.pkg_height || 10,
                             images: (Array.isArray(row.images) && row.images.length > 0) ? row.images : draft.images.slice(0, 1),
                             color_family: row.colorFamily || row.variant1 || 'Not Specified',
                             size: row.size || undefined
@@ -3236,11 +3247,11 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                             specialPrice: draft.special_price || undefined,
                             specialPriceFrom: draft.special_price_from,
                             specialPriceTo: draft.special_price_to,
-                            quantity: 100,
-                            packageWeight: draft.weight || 0.1,
-                            packageLength: draft.pkg_length || 1,
-                            packageWidth: draft.pkg_width || 1,
-                            packageHeight: draft.pkg_height || 1,
+                            quantity: Number(draft.attributes?.stock ?? 100),
+                            packageWeight: draft.weight || 0.2,
+                            packageLength: draft.pkg_length || 10,
+                            packageWidth: draft.pkg_width || 10,
+                            packageHeight: draft.pkg_height || 10,
                             images: draft.images.slice(0, 1),
                             color_family: draft.attributes?.color_family || 'Not Specified',
                             size: draft.attributes?.size || undefined
@@ -4119,6 +4130,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                             setCategoryPath(''); setSellingPrice(0); setSpecialPrice(undefined)
                                             setSelectedSupplierId(''); setWholesalePrice(undefined); setCampaignPrice(undefined); setMegaCampaignPrice(undefined); setMrpPrice(undefined)
                                             setSpecialPriceFrom(today()); setSpecialPriceTo(fiveYearsFromNow())
+                                            setStock(100); setWeight(0.2); setLength(10); setWidth(10); setHeight(10)
                                             setDynamicAttributes({}); setDeletedAttrKeys([]); setAiCategorySuggestion(null)
                                             setSelectedStores(isStoreRestricted && stores.length === 1 ? [stores[0].id] : [])
                                             setViewMode('add-single'); setIsAddMenuOpen(false)
@@ -6315,7 +6327,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                         Supplier: {supplierObj ? supplierObj.supplier_name : 'Not linked'}
                                                     </p>
                                                     <p className="text-[11px] text-gray-500 dark:text-zinc-400">
-                                                        Weight: {viewModalDraft.weight ?? 0.1} kg • Dim: {viewModalDraft.pkg_length ?? 1}×{viewModalDraft.pkg_width ?? 1}×{viewModalDraft.pkg_height ?? 1} cm
+                                                        Weight: {viewModalDraft.weight ?? 0.2} kg • Dim: {viewModalDraft.pkg_length ?? 10}×{viewModalDraft.pkg_width ?? 10}×{viewModalDraft.pkg_height ?? 10} cm • Stock: {viewModalDraft.attributes?.stock ?? 100}
                                                     </p>
                                                 </div>
                                             </div>

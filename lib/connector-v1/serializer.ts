@@ -544,9 +544,9 @@ export function serializeProductDetail(
         ? draft.highlights.map((h: any) => String(h || '').trim()).filter(Boolean)
         : []
 
-    const length = toNumberOrNull(draft.pkg_length)
-    const width = toNumberOrNull(draft.pkg_width)
-    const height = toNumberOrNull(draft.pkg_height)
+    const length = toNumberOrNull(draft.pkg_length) ?? 10
+    const width = toNumberOrNull(draft.pkg_width) ?? 10
+    const height = toNumberOrNull(draft.pkg_height) ?? 10
 
     return {
         ...base,
@@ -554,12 +554,9 @@ export function serializeProductDetail(
         highlights,
         attributes,
         attribute_items,
-        stock: toNumberOrNull(attrs.stock),
-        weight_kg: toNumberOrNull(draft.weight),
-        dimensions_cm:
-            length !== null || width !== null || height !== null
-                ? { length, width, height }
-                : null,
+        stock: toNumberOrNull(attrs.stock) ?? 100,
+        weight_kg: toNumberOrNull(draft.weight) ?? 0.2,
+        dimensions_cm: { length, width, height },
         profit: {
             wholesale_price: pricing.wholesale_price,
             suggested_sales_price: pricing.suggested_sales_price,

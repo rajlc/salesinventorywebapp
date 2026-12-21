@@ -101,10 +101,10 @@ export async function POST(request: NextRequest) {
                 price: body.price || 500,
                 specialPrice: body.specialPrice || body.special_price,
                 quantity: body.quantity || 100,
-                packageWeight: body.packageWeight || body.weight || 0.1,
-                packageLength: body.packageLength || body.pkg_length || 1,
-                packageWidth: body.packageWidth || body.pkg_width || 1,
-                packageHeight: body.packageHeight || body.pkg_height || 1,
+                packageWeight: body.packageWeight || body.weight || 0.2,
+                packageLength: body.packageLength || body.pkg_length || 10,
+                packageWidth: body.packageWidth || body.pkg_width || 10,
+                packageHeight: body.packageHeight || body.pkg_height || 10,
                 images: Array.isArray(images) && images.length > 0 ? images.slice(0, 1) : [],
                 color_family: 'Not Specified'
             }]
@@ -246,10 +246,10 @@ export async function POST(request: NextRequest) {
                         specialPriceFrom: sku.specialPriceFrom || (skuSpecialPrice ? today : undefined),
                         specialPriceTo: sku.specialPriceTo || (skuSpecialPrice ? defaultSpecialTo : undefined),
                         quantity: sku.quantity !== undefined ? Number(sku.quantity) : 100,
-                        packageWeight: sku.packageWeight !== undefined ? Number(sku.packageWeight) : 0.1,
+                        packageWeight: sku.packageWeight !== undefined ? Number(sku.packageWeight) : 0.2,
                         packageLength: sku.packageLength !== undefined ? Number(sku.packageLength) : 10,
                         packageWidth: sku.packageWidth !== undefined ? Number(sku.packageWidth) : 10,
-                        packageHeight: sku.packageHeight !== undefined ? Number(sku.packageHeight) : 5,
+                        packageHeight: sku.packageHeight !== undefined ? Number(sku.packageHeight) : 10,
                         packageContent: sku.packageContent || 'Standard Package',
                         images: darazSkuImages.length > 0 ? darazSkuImages : [darazMainImages[0]],
                         variantAttributes

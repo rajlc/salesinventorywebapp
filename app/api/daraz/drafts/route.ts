@@ -10,6 +10,7 @@ import {
     collectMobileCaptureUrlsFromDraft,
     deleteUnusedMobileCaptureUrls
 } from '@/lib/supabase/storage-cleanup'
+import { resolveDarazCategoryByPath } from '@/lib/daraz/category-service'
 
 const unauthorized = () => NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
 const readOnly = () => NextResponse.json({ error: 'You have view-only access to Daraz Listing' }, { status: 403 })
@@ -162,6 +163,9 @@ export async function POST(req: NextRequest) {
             created_by: scope.userId,
             product_link: productLink,
             draft_type: draftType,
+            stock: body.stock !== undefined && body.stock !== null && body.stock !== ''
+                ? Number(body.stock)
+                : (body.attributes?.stock !== undefined && body.attributes?.stock !== null ? Number(body.attributes.stock) : 100),
             ...(campaignPrice !== null ? { campaign_price: campaignPrice } : {}),
             ...(megaCampaignPrice !== null ? { mega_campaign_price: megaCampaignPrice } : {}),
             ...(mrpPrice !== null ? { mrp_price: mrpPrice } : {})
@@ -189,10 +193,10 @@ export async function POST(req: NextRequest) {
             special_price: body.special_price || null,
             special_price_from: body.special_price_from || null,
             special_price_to: body.special_price_to || null,
-            weight: body.weight ?? 0.1,
-            pkg_length: body.pkg_length ?? 1,
-            pkg_width: body.pkg_width ?? 1,
-            pkg_height: body.pkg_height ?? 1,
+            weight: body.weight !== undefined && body.weight !== null && body.weight !== '' ? Number(body.weight) : 0.2,
+            pkg_length: body.pkg_length !== undefined && body.pkg_length !== null && body.pkg_length !== '' ? Number(body.pkg_length) : 10,
+            pkg_width: body.pkg_width !== undefined && body.pkg_width !== null && body.pkg_width !== '' ? Number(body.pkg_width) : 10,
+            pkg_height: body.pkg_height !== undefined && body.pkg_height !== null && body.pkg_height !== '' ? Number(body.pkg_height) : 10,
             supplier_id: body.supplier_id || null,
             wholesale_price: body.wholesale_price || null,
             status: initialStatus,
@@ -357,6 +361,22 @@ export async function PATCH(req: NextRequest) {
 
         if (fields.mrp_price !== undefined) {
             mergedAttributes.mrp_price = fields.mrp_price !== null && fields.mrp_price !== '' ? Number(fields.mrp_price) : null
+        }
+
+        // If category_path changed without a new category_id, resolve matching Daraz leaf category_id so stale IDs never persist
+        if (fields.category_path !== undefined && fields.category_id === undefined) {
+            const nextPath = typeof fields.category_path === 'string' ? fields.category_path.trim() : ''
+            if (!nextPath) {
+                fields.category_id = null
+            } else if ((existing.category_path || '').trim().toLowerCase() !== nextPath.toLowerCase()) {
+                const resolved = await resolveDarazCategoryByPath(nextPath).catch(() => null)
+                if (resolved?.matched) {
+                    fields.category_id = resolved.matched.id
+                    fields.category_path = resolved.matched.path
+                } else {
+                    fields.category_id = null
+                }
+            }
         }
 
         const productLink = mergedAttributes.product_link || null
