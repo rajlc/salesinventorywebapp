@@ -278,7 +278,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     id: draft.id,
-                    deleted_attribute_keys: ['flagged', 'flag_reason', 'flagged_at']
+                    deleted_attribute_keys: ['flagged', 'flag_reason', 'flag_reason_code', 'flagged_at']
                 })
             })
             const json = await res.json().catch(() => null)
@@ -6093,16 +6093,17 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     // Filter out internal metadata keys from attributes display
                     const INTERNAL_ATTR_KEYS = new Set([
                         'product_link', 'draft_type', 'campaign_price', 'mega_campaign_price', 'mrp_price',
-                        'qc_passed', 'qc_passed_at', 'flagged', 'flag_reason', 'flagged_at',
+                        'qc_passed', 'qc_passed_at', 'flagged', 'flag_reason', 'flag_reason_code', 'flagged_at',
                         'created_by', 'descriptions_per_store', 'highlights_per_store',
                         'auto_ai_generated_at', 'auto_ai_provider',
                         'manual_pushed_mappings', 'manual_pushed_at', 'source_product_id',
                         'skus', 'sku_rows', 'variant_images', 'add_variant_images',
                         'has_variants', 'variant1_name', 'variant2_name', 'variant1_values', 'variant2_values',
-                        'color_family', 'size'
+                        'color_family', 'size', 'stock',
+                        '_images_meta', '_connector_idempotency', '_activity_log'
                     ])
                     const specEntries = Object.entries(viewModalDraft.attributes || {}).filter(
-                        ([k, v]) => !INTERNAL_ATTR_KEYS.has(k) && v !== null && v !== undefined && typeof v !== 'object' && String(v).trim() !== ''
+                        ([k, v]) => !k.startsWith('_') && !INTERNAL_ATTR_KEYS.has(k) && v !== null && v !== undefined && typeof v !== 'object' && String(v).trim() !== ''
                     )
 
                     return (

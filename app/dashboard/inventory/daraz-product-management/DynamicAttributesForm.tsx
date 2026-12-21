@@ -34,7 +34,12 @@ const INTERNAL_ATTRIBUTE_KEYS = new Set([
     'qc_passed_at',
     'flagged',
     'flag_reason',
+    'flag_reason_code',
     'flagged_at',
+    'stock',
+    '_images_meta',
+    '_connector_idempotency',
+    '_activity_log',
     'skus',
     'sku_rows',
     'variant_images',
@@ -168,7 +173,7 @@ export default function DynamicAttributesForm({
         const extras: Array<[string, string]> = []
         if (values && typeof values === 'object') {
             for (const [k, v] of Object.entries(values)) {
-                if (INTERNAL_ATTRIBUTE_KEYS.has(k)) continue
+                if (k.startsWith('_') || INTERNAL_ATTRIBUTE_KEYS.has(k)) continue
                 if (schemaClaimedKeys.has(k)) continue
                 if (v === undefined || v === null || typeof v === 'object') continue
                 const strVal = String(v).trim()

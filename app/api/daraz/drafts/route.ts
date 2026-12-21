@@ -332,7 +332,8 @@ export async function PATCH(req: NextRequest) {
         // Also delete non-internal spec keys explicitly set to null
         const NULLABLE_INTERNAL_KEYS = new Set([
             'product_link', 'draft_type', 'campaign_price', 'mega_campaign_price', 'mrp_price',
-            'qc_passed', 'qc_passed_at', 'flagged', 'flag_reason', 'flagged_at'
+            'qc_passed', 'qc_passed_at', 'flagged', 'flag_reason', 'flag_reason_code', 'flagged_at',
+            'stock', '_images_meta', '_connector_idempotency', '_activity_log'
         ])
         if (fields.attributes && typeof fields.attributes === 'object') {
             for (const [k, v] of Object.entries(fields.attributes)) {

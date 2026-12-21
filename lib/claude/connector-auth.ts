@@ -7,6 +7,18 @@ export const CONNECTOR_TOKEN_PREFIX = 'dzc_'
 export const MASTER_USER_ID = '__master__'
 export const CONNECTOR_TOKENS_SETTINGS_KEY = 'daraz_connector_tokens'
 
+export type ConnectorTokenScope = 'read' | 'write' | 'qc'
+export const VALID_CONNECTOR_SCOPES: ConnectorTokenScope[] = ['read', 'write', 'qc']
+export const DEFAULT_CONNECTOR_SCOPES: ConnectorTokenScope[] = ['read', 'write', 'qc']
+
+export function sanitizeConnectorScopes(input?: unknown): ConnectorTokenScope[] {
+    if (!Array.isArray(input) || input.length === 0) return [...DEFAULT_CONNECTOR_SCOPES]
+    const filtered = input
+        .map(s => String(s).trim().toLowerCase())
+        .filter((s): s is ConnectorTokenScope => VALID_CONNECTOR_SCOPES.includes(s as ConnectorTokenScope))
+    return filtered.length > 0 ? Array.from(new Set(filtered)) : [...DEFAULT_CONNECTOR_SCOPES]
+}
+
 export interface ConnectorTokenRecord {
     id: string
     user_id: string
@@ -14,6 +26,7 @@ export interface ConnectorTokenRecord {
     token_hash: string
     token_preview: string
     raw_token?: string
+    scopes?: ConnectorTokenScope[]
     created_at: string
     last_used_at: string | null
     revoked_at: string | null
@@ -81,6 +94,7 @@ export interface ConnectorAuthResult {
     error?: string
     scope?: ListingScope
     tokenId?: string
+    tokenScopes?: ConnectorTokenScope[]
 }
 
 export function extractToken(req: NextRequest): string | null {
@@ -151,13 +165,15 @@ export async function listAllActiveConnectorTokens(): Promise<ConnectorTokenReco
 
 export async function createConnectorTokenForUser(
     userId: string,
-    label = 'AI Connector Token'
+    label = 'AI Connector Token',
+    scopes?: ConnectorTokenScope[]
 ): Promise<{ token: string; record: ConnectorTokenRecord }> {
     const admin = await createAdminClient()
     const raw = generateConnectorToken()
     const tokenHash = hashSecret(raw)
     const preview = `${raw.slice(0, 8)}...${raw.slice(-4)}`
     const now = new Date().toISOString()
+    const normalizedScopes = sanitizeConnectorScopes(scopes)
 
     const record: ConnectorTokenRecord = {
         id: randomUUID(),
@@ -166,6 +182,7 @@ export async function createConnectorTokenForUser(
         token_hash: tokenHash,
         token_preview: preview,
         raw_token: raw,
+        scopes: normalizedScopes,
         created_at: now,
         last_used_at: null,
         revoked_at: null
@@ -258,7 +275,7 @@ export async function authenticateRawToken(rawInput: string): Promise<ConnectorA
     // Optional server-wide owner master key (ONLY when explicitly configured via env var)
     const masterKey = (process.env.CLAUDE_CONNECTOR_API_KEY || '').trim()
     if (masterKey && raw === masterKey) {
-        return { ok: true, scope: masterScope() }
+        return { ok: true, scope: masterScope(), tokenScopes: [...DEFAULT_CONNECTOR_SCOPES] }
     }
 
     // Reject legacy static/unscoped bearer tokens (claude_daraz_bearer_token_<timestamp>) and anything not starting with dzc_
@@ -327,7 +344,12 @@ export async function authenticateRawToken(rawInput: string): Promise<ConnectorA
     const nextRecords = all.map(t => (t.id === matched!.id ? { ...t, last_used_at: now } : t))
     writeAllTokenRecords(nextRecords).catch(() => {})
 
-    return { ok: true, scope, tokenId: matched.id }
+    return {
+        ok: true,
+        scope,
+        tokenId: matched.id,
+        tokenScopes: sanitizeConnectorScopes(matched.scopes)
+    }
 }
 
 export async function authenticateConnectorRequest(req: NextRequest): Promise<ConnectorAuthResult> {

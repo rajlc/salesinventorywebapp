@@ -4,7 +4,8 @@ import {
     createConnectorTokenForUser,
     listAllActiveConnectorTokens,
     listConnectorTokensForUser,
-    revokeConnectorToken
+    revokeConnectorToken,
+    sanitizeConnectorScopes
 } from '@/lib/claude/connector-auth'
 import { resolveListingScope } from '@/lib/daraz/listing-access'
 
@@ -53,7 +54,7 @@ export async function GET(req: NextRequest) {
     }
 }
 
-// POST /api/connector-tokens — Body: { userId?: string, label?: string }
+// POST /api/connector-tokens — Body: { userId?: string, label?: string, scopes?: ('read'|'write'|'qc')[] }
 export async function POST(req: NextRequest) {
     try {
         const { user, isAdmin } = await getCurrentUserAndRole()
@@ -64,8 +65,9 @@ export async function POST(req: NextRequest) {
         const body = await req.json().catch(() => ({}))
         const targetUserId = (isAdmin && body.userId) ? String(body.userId) : user.id
         const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : 'AI Connector Token'
+        const scopes = sanitizeConnectorScopes(body.scopes)
 
-        const created = await createConnectorTokenForUser(targetUserId, label)
+        const created = await createConnectorTokenForUser(targetUserId, label, scopes)
         const scope = await resolveListingScope(targetUserId)
 
         return NextResponse.json({
