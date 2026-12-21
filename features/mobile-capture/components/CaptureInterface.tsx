@@ -163,14 +163,14 @@ export default function CaptureInterface({ trigger }: { trigger?: React.ReactNod
                 let width = img.width
                 let height = img.height
 
-                // Resize if image is too large (e.g., > 2048px)
-                const maxDimension = 2048
+                // Resize to 1200px max (crisp for Daraz listings while 3-5x smaller in Supabase Storage)
+                const maxDimension = 1200
                 if (width > maxDimension || height > maxDimension) {
                     if (width > height) {
-                        height = (height / width) * maxDimension
+                        height = Math.round((height / width) * maxDimension)
                         width = maxDimension
                     } else {
-                        width = (width / height) * maxDimension
+                        width = Math.round((width / height) * maxDimension)
                         height = maxDimension
                     }
                 }
@@ -179,16 +179,20 @@ export default function CaptureInterface({ trigger }: { trigger?: React.ReactNod
                 canvas.height = height
 
                 const ctx = canvas.getContext('2d')!
+                ctx.fillStyle = '#ffffff'
+                ctx.fillRect(0, 0, width, height)
+                ctx.imageSmoothingEnabled = true
+                ctx.imageSmoothingQuality = 'high'
                 ctx.drawImage(img, 0, 0, width, height)
 
-                // Convert to blob with 85% quality (good balance)
+                // Convert to JPEG at 80% quality (~90-180 KB per phone photo)
                 canvas.toBlob(
                     (compressedBlob) => {
                         URL.revokeObjectURL(url)
                         resolve(compressedBlob || blob)
                     },
                     'image/jpeg',
-                    0.85
+                    0.80
                 )
             }
 

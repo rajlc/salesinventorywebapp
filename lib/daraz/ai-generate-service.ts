@@ -129,11 +129,11 @@ REQUIRED ATTRIBUTES SCHEMA:
 ${schemaStr}
 
 INSTRUCTIONS:
-1. For singleSelect attributes, choose exactly one option from the provided options array.
-2. For text attributes, infer a concise appropriate value from the product details.
-3. Return ONLY a valid JSON object mapping the attribute "name" to its filled value:
+1. For singleSelect attributes, ONLY choose an option from the provided options array if it is clearly supported by the product name/description. If completely unknown, OMIT the key.
+2. For text attributes, ONLY fill values explicitly present in the product name/description. NEVER invent or guess wattage, power, voltage, capacity (L/ml), material, battery mAh, dimensions, weight, or model numbers.
+3. Return ONLY a valid JSON object mapping the attribute "name" to its verified value (omit uncertain keys):
 {
-  "attribute_name_1": "selected_option_or_text_value"
+  "attribute_name_1": "verified_value"
 }`
 
     try {
@@ -227,7 +227,7 @@ INSTRUCTIONS:
    - Below the list, if a product image is available, add the image using: "<p><img src=\\"{imageUrl}\\" alt=\\"{productName}\\" /></p>". (Use the primary image from the added images represented by {imageUrl}).
    - Underneath the image, write approximately 200 words of a compelling, beautifully-written product description using paragraphs "<p>" and lists "<ul><li>" where appropriate to highlight details.
 4. HIGHLIGHTS: Write exactly 8 to 10 specific bullet points as complete sentences. Each point MUST start with the bullet symbol '• ' (e.g. "• Premium durable material designed for everyday resilience."). Cover: product material/quality, key design features, dimensions/weight if relevant, use cases, compatibility, care instructions, and value proposition. Make each point unique and informative.
-5. ATTRIBUTES: Fill values for ALL provided category attributes. Rules: (a) "brand" attribute MUST always be "No Brand", (b) for singleSelect attributes, choose the most appropriate option from the provided options array, (c) for text attributes, infer a concise appropriate value from the product context.
+5. ATTRIBUTES: Fill ONLY verified attributes from CATEGORY ATTRIBUTES SCHEMA. Rules: (a) "brand" attribute MUST always be "No Brand", (b) NEVER invent, guess, or fabricate technical specs (wattage, power, voltage, capacity, liters/ml, material, dimensions, weight, battery mAh, warranty, or model numbers) unless explicitly stated in the product name or visibly readable on the product/box photo, (c) if a non-mandatory spec is not explicitly known, OMIT it completely — do not add extra custom keys outside CATEGORY ATTRIBUTES SCHEMA.
 
 CRITICAL RULES:
 - Absolutely DO NOT use direct promotional phrases or sales pitches in the titles, description, or highlights.
@@ -383,6 +383,12 @@ Keep "description" and "highlights" populated with the first store's content as 
     if (input.extraContext && input.extraContext.trim()) {
         filledPrompt += `\n\n${input.extraContext.trim()}`
     }
+
+    // Always append strict anti-hallucination specification guard (even when a custom saved prompt is active)
+    filledPrompt += `\n\nSTRICT SPECIFICATION & BRAND ACCURACY RULES (MANDATORY):
+- "attributes.brand" MUST ALWAYS be "No Brand".
+- NEVER invent, guess, or fabricate technical specifications (wattage, power, voltage, capacity, liters/ml, material, weight, dimensions, battery mAh, warranty, or model numbers) that are NOT explicitly written in the product name or clearly readable on the attached product/box photo.
+- Only include attribute keys from CATEGORY ATTRIBUTES SCHEMA (plus "brand": "No Brand", and "model" ONLY if a model code is explicitly written in the product name or box photo). Omit any uncertain or unverified attribute.`
 
     // ── Optimize image if provided for multimodal vision ─────────────────
     let optImg = null
@@ -569,12 +575,43 @@ Keep "description" and "highlights" populated with the first store's content as 
         throw new AiGenerationError('AI returned invalid JSON. Try again.', 500)
     }
 
-    // ── Enforce brand = "No Brand" ───────────────────────────────────────
-    if (parsed.attributes) {
-        parsed.attributes.brand = 'No Brand'
-    } else {
-        parsed.attributes = { brand: 'No Brand' }
+    // ── Enforce brand = "No Brand" & strip unverified / non-schema AI-invented attributes ──
+    const rawAiAttrs: Record<string, unknown> = (parsed.attributes && typeof parsed.attributes === 'object')
+        ? parsed.attributes
+        : {}
+
+    const JUNK_SPEC_VALUES = new Set(['n/a', 'na', 'none', 'unknown', 'not specified', 'generic', 'null', 'undefined', '-'])
+    const schemaByNorm = new Map<string, string>()
+    if (Array.isArray(attributesSchema)) {
+        for (const a of attributesSchema) {
+            if (a?.name) {
+                schemaByNorm.set(a.name.trim().toLowerCase(), a.name)
+                if (a.label) schemaByNorm.set(a.label.trim().toLowerCase(), a.name)
+            }
+        }
     }
+
+    const sanitizedAttrs: Record<string, unknown> = { brand: 'No Brand' }
+    for (const [rawKey, rawVal] of Object.entries(rawAiAttrs)) {
+        if (rawVal === undefined || rawVal === null || typeof rawVal === 'object') continue
+        const strVal = String(rawVal).trim()
+        if (!strVal || JUNK_SPEC_VALUES.has(strVal.toLowerCase())) continue
+
+        const keyNorm = rawKey.trim().toLowerCase()
+        if (keyNorm === 'brand') continue // Always "No Brand"
+
+        // If a category schema was supplied, only keep keys belonging to that schema (canonicalized)
+        if (schemaByNorm.size > 0) {
+            const canonical = schemaByNorm.get(keyNorm)
+            if (canonical) {
+                sanitizedAttrs[canonical] = strVal
+            }
+        } else if (keyNorm === 'model' || keyNorm === 'model_number') {
+            // Without a schema, only keep model (mandatory attributes will be added from Daraz schema below)
+            sanitizedAttrs.model = strVal
+        }
+    }
+    parsed.attributes = sanitizedAttrs
 
     // ── Normalize titles if model returned array instead of object ────────
     if (Array.isArray(parsed.titles)) {
@@ -674,9 +711,20 @@ Keep "description" and "highlights" populated with the first store's content as 
         parsed.category_suggestion = resolvedCategoryPath
     }
 
+    // Merge only non-empty verified mandatory attributes (always keeping brand = "No Brand")
+    const cleanedMandatory: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(mandatoryAttributesFilled || {})) {
+        if (v === undefined || v === null || typeof v === 'object') continue
+        const s = String(v).trim()
+        if (!s || JUNK_SPEC_VALUES.has(s.toLowerCase())) continue
+        if (k.trim().toLowerCase() === 'brand') continue
+        cleanedMandatory[k] = s
+    }
+
     parsed.attributes = {
         ...parsed.attributes,
-        ...mandatoryAttributesFilled
+        ...cleanedMandatory,
+        brand: 'No Brand'
     }
 
     return {

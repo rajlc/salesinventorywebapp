@@ -1,5 +1,5 @@
-import { useState, useEffect, useRef } from 'react'
-import { Folder, Search, ChevronRight, Loader2 } from 'lucide-react'
+import { useState, useEffect, useRef, useCallback } from 'react'
+import { Folder, Search, ChevronRight, Loader2, RefreshCw } from 'lucide-react'
 
 interface Category {
     category_id: number
@@ -27,8 +27,58 @@ export default function CategoryPicker({ productName, selectedCategoryId, select
 
     const [isBrowsing, setIsBrowsing] = useState(false)
     const [currentPath, setCurrentPath] = useState<Category[]>([])
+    const [commissionsMap, setCommissionsMap] = useState<Record<string, { raw: number; total: number }>>({})
+    const fetchedPathsRef = useRef<Set<string>>(new Set())
     const lastAutoSelectedTitleRef = useRef<string>('')
     const initialCategoryMountedRef = useRef<boolean>(false)
+
+    // Batch-fetch Daraz total commission % for any visible category paths (suggestions, selected, search results)
+    const fetchCommissionsForPaths = useCallback(async (paths: string[]) => {
+        const cleanPaths = Array.from(
+            new Set(
+                paths
+                    .map(p => (p || '').trim())
+                    .filter(p => p.length > 0 && !fetchedPathsRef.current.has(p))
+            )
+        )
+        if (cleanPaths.length === 0) return
+
+        cleanPaths.forEach(p => fetchedPathsRef.current.add(p))
+        try {
+            const res = await fetch('/api/daraz/profit/category-commission', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ paths: cleanPaths }),
+            })
+            const json = await res.json()
+            if (json?.success && json.commissions) {
+                setCommissionsMap(prev => {
+                    const next = { ...prev }
+                    for (const p of cleanPaths) {
+                        const raw = Number(json.commissions[p])
+                        const total = Number(json.totalCommissions?.[p])
+                        if (Number.isFinite(raw) && Number.isFinite(total)) {
+                            next[p] = { raw, total }
+                        }
+                    }
+                    return next
+                })
+            }
+        } catch {
+            // Allow retry next time if fetch failed
+            cleanPaths.forEach(p => fetchedPathsRef.current.delete(p))
+        }
+    }, [])
+
+    useEffect(() => {
+        const pathsToFetch: string[] = []
+        if (selectedCategoryPath) pathsToFetch.push(selectedCategoryPath)
+        suggestions.forEach(s => pathsToFetch.push(s.path))
+        searchResults.forEach(r => pathsToFetch.push(r.path))
+        if (pathsToFetch.length > 0) {
+            fetchCommissionsForPaths(pathsToFetch)
+        }
+    }, [selectedCategoryPath, suggestions, searchResults, fetchCommissionsForPaths])
 
     // Preserve existing category on mount when editing an existing product
     useEffect(() => {
@@ -282,17 +332,30 @@ export default function CategoryPicker({ productName, selectedCategoryId, select
             </div>
 
             {/* Currently Selected Category Banner */}
-            {selectedCategoryPath && (
-                <div className="flex items-center justify-between p-3 bg-[#f8f9fa] dark:bg-zinc-850/50 border border-gray-200/90 dark:border-zinc-800 rounded-lg text-xs">
-                    <div className="flex items-center gap-2">
-                        <span className="text-[11px] font-bold text-orange-600 dark:text-orange-400 uppercase tracking-wide">Selected:</span>
-                        <span className="font-medium text-gray-800 dark:text-zinc-200">{selectedCategoryPath}</span>
+            {selectedCategoryPath && (() => {
+                const selComm = commissionsMap[selectedCategoryPath.trim()]
+                return (
+                    <div className="flex items-center justify-between gap-2 p-3 bg-[#f8f9fa] dark:bg-zinc-850/50 border border-gray-200/90 dark:border-zinc-800 rounded-lg text-xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-[11px] font-bold text-orange-600 dark:text-orange-400 uppercase tracking-wide shrink-0">Selected:</span>
+                            <span className="font-medium text-gray-800 dark:text-zinc-200 truncate">{selectedCategoryPath}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                            {selComm && (
+                                <span
+                                    title={`Raw Category Commission: ${selComm.raw.toFixed(2)}% (+13% VAT + Active % Fees = ${selComm.total.toFixed(2)}% Total Comm)`}
+                                    className="text-[10px] font-semibold px-2 py-0.5 rounded border tabular-nums bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60"
+                                >
+                                    {selComm.total.toFixed(2)}% comm
+                                </span>
+                            )}
+                            <span className="text-[10px] text-green-700 dark:text-green-400 font-semibold bg-green-50 dark:bg-green-950/30 px-2 py-0.5 rounded border border-green-200 dark:border-green-900/40">
+                                Saved ✓
+                            </span>
+                        </div>
                     </div>
-                    <span className="text-[10px] text-green-700 dark:text-green-400 font-semibold bg-green-50 dark:bg-green-950/30 px-2 py-0.5 rounded border border-green-200 dark:border-green-900/40">
-                        Saved ✓
-                    </span>
-                </div>
-            )}
+                )
+            })()}
 
             {/* Category Suggestions */}
             {suggestions.length > 0 && (
@@ -303,27 +366,42 @@ export default function CategoryPicker({ productName, selectedCategoryId, select
                             {fetchingSuggestions && <Loader2 className="animate-spin text-orange-500" size={12} />}
                         </span>
                         <span className="text-[10px] text-gray-400 font-medium">
-                            Daraz Categories
+                            Daraz Categories &amp; Total Comm %
                         </span>
                     </div>
                     <div className="space-y-2">
-                        {suggestions.map(sug => (
-                            <label
-                                key={sug.id}
-                                className="flex items-start gap-2.5 text-xs text-gray-700 dark:text-zinc-300 cursor-pointer hover:text-orange-600 transition-colors"
-                            >
-                                <input
-                                    type="radio"
-                                    name="category_suggestion"
-                                    checked={selectedCategoryId === sug.id}
-                                    onChange={() => onSelectCategory(sug.id, sug.path)}
-                                    className="mt-0.5 text-orange-600 border-gray-300 focus:ring-orange-500 cursor-pointer"
-                                />
-                                <span className={`${selectedCategoryId === sug.id ? 'font-semibold text-orange-600 dark:text-orange-400' : 'font-normal'}`}>
-                                    {sug.path}
-                                </span>
-                            </label>
-                        ))}
+                        {suggestions.map(sug => {
+                            const comm = commissionsMap[sug.path.trim()]
+                            return (
+                                <label
+                                    key={sug.id}
+                                    className="flex items-center justify-between gap-2 text-xs text-gray-700 dark:text-zinc-300 cursor-pointer hover:text-orange-600 transition-colors"
+                                >
+                                    <span className="flex items-start gap-2.5 min-w-0">
+                                        <input
+                                            type="radio"
+                                            name="category_suggestion"
+                                            checked={selectedCategoryId === sug.id}
+                                            onChange={() => onSelectCategory(sug.id, sug.path)}
+                                            className="mt-0.5 text-orange-600 border-gray-300 focus:ring-orange-500 cursor-pointer shrink-0"
+                                        />
+                                        <span className={`${selectedCategoryId === sug.id ? 'font-semibold text-orange-600 dark:text-orange-400' : 'font-normal'}`}>
+                                            {sug.path}
+                                        </span>
+                                    </span>
+                                    {comm ? (
+                                        <span
+                                            title={`Raw Category Comm: ${comm.raw.toFixed(2)}% (+13% VAT + Active % Fees = ${comm.total.toFixed(2)}% Total Comm)`}
+                                            className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded border tabular-nums bg-white dark:bg-zinc-900 text-amber-700 dark:text-amber-300 border-amber-200/90 dark:border-amber-800/50"
+                                        >
+                                            {comm.total.toFixed(2)}% comm
+                                        </span>
+                                    ) : (
+                                        <span className="shrink-0 text-[10px] text-gray-400 tabular-nums">...</span>
+                                    )}
+                                </label>
+                            )
+                        })}
                     </div>
                 </div>
             )}
@@ -377,20 +455,31 @@ export default function CategoryPicker({ productName, selectedCategoryId, select
                     />
                     {searchResults.length > 0 && searchQuery && (
                         <div className="absolute w-full z-50 mt-1 bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-md shadow-lg max-h-52 overflow-y-auto divide-y divide-gray-100 dark:divide-zinc-800 text-xs">
-                            {searchResults.map(res => (
-                                <button
-                                    key={res.id}
-                                    type="button"
-                                    onClick={() => {
-                                        onSelectCategory(res.id, res.path)
-                                        setSearchQuery('')
-                                        setSearchResults([])
-                                    }}
-                                    className="w-full text-left p-2.5 hover:bg-orange-50 dark:hover:bg-orange-950/20 text-gray-700 dark:text-zinc-300 transition-colors"
-                                >
-                                    {res.path}
-                                </button>
-                            ))}
+                            {searchResults.map(res => {
+                                const comm = commissionsMap[res.path.trim()]
+                                return (
+                                    <button
+                                        key={res.id}
+                                        type="button"
+                                        onClick={() => {
+                                            onSelectCategory(res.id, res.path)
+                                            setSearchQuery('')
+                                            setSearchResults([])
+                                        }}
+                                        className="w-full text-left p-2.5 hover:bg-orange-50 dark:hover:bg-orange-950/20 text-gray-700 dark:text-zinc-300 transition-colors flex items-center justify-between gap-2"
+                                    >
+                                        <span className="truncate">{res.path}</span>
+                                        {comm && (
+                                            <span
+                                                title={`Raw Category Comm: ${comm.raw.toFixed(2)}% (+13% VAT + Active % Fees = ${comm.total.toFixed(2)}% Total Comm)`}
+                                                className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded border tabular-nums bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/50"
+                                            >
+                                                {comm.total.toFixed(2)}%
+                                            </span>
+                                        )}
+                                    </button>
+                                )
+                            })}
                         </div>
                     )}
                 </div>

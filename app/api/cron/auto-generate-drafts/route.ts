@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
 import { generateDarazListingContent, AiGenerationError } from '@/lib/daraz/ai-generate-service'
 import { lookupExactDarazCommission } from '@/lib/daraz/category-commission-service'
+import { calculateExactTargetProfitPrice } from '@/features/sales/utils/daraz-fee-calculator'
 import { processCrossListQueue, processListingAiQueue } from '@/lib/daraz/cross-list-service'
 import { processQueue as processMarketplaceQueue } from '@/lib/marketplace/service'
 
@@ -201,7 +202,6 @@ export async function GET(request: NextRequest) {
 
         const storeMap = new Map<string, string>()
         ;(stores || []).forEach(s => storeMap.set(s.id, s.seller_account || s.id))
-        const defaultStoreId = stores?.[0]?.id
 
         let processed = 0
         let rescheduled = 0
@@ -215,6 +215,15 @@ export async function GET(request: NextRequest) {
             }
 
             const draft = dueDrafts[i]
+
+            // Skip flagged drafts (needs human verification) and stop rescheduling them
+            if (Boolean(draft.attributes?.flagged)) {
+                await supabase
+                    .from('daraz_draft_listings')
+                    .update({ auto_ai_scheduled_at: null })
+                    .eq('id', draft.id)
+                continue
+            }
 
             // ── Atomic claim: only proceed if still 'draft' ─────────────────
             const { data: claimed, error: claimErr } = await supabase
@@ -257,12 +266,15 @@ export async function GET(request: NextRequest) {
                 continue
             }
 
+            // Do NOT silently auto-assign stores[0] (e.g. Cosmetic Shop) when target_stores is empty
             const targetStores: string[] =
                 Array.isArray(claimed.target_stores) && claimed.target_stores.length > 0
                     ? claimed.target_stores
-                    : (defaultStoreId ? [defaultStoreId] : [])
+                    : []
 
-            const storeNames = targetStores.map(id => storeMap.get(id) || id)
+            const storeNames = targetStores.length > 0
+                ? targetStores.map(id => storeMap.get(id) || id)
+                : ['Default Store']
 
             try {
                 const aiResult = await generateDarazListingContent({
@@ -285,21 +297,35 @@ export async function GET(request: NextRequest) {
                 const resolvedCategoryPath = aiResult.category_suggestion || claimed.category_path || null
 
                 // Auto-calculate Sales Price if wholesale_price & category exist:
-                // Formula: Sales Price = (Wholesale * 1.2) / (1 - Total Commission %)
+                // True net profit % after category commission (+13% VAT), active % fees, tiered handling & fixed fees (rounded up to 5)
                 let autoSalesPrice: number | null = null
                 let nextListedPrice: number | null = claimed.price ?? null
                 const wholesaleNum = Number(claimed.wholesale_price || 0)
                 if (wholesaleNum > 0 && resolvedCategoryPath) {
                     try {
-                        const commInfo = await lookupExactDarazCommission(supabase, resolvedCategoryPath)
-                        const totalCommPct = commInfo.totalCommissionPercent
-                        if (Number.isFinite(totalCommPct) && totalCommPct >= 0 && totalCommPct < 95) {
-                            const computed = Math.round((wholesaleNum * 1.2) / (1 - totalCommPct / 100))
-                            if (computed > 0) {
-                                autoSalesPrice = computed
-                                if (!nextListedPrice || nextListedPrice < computed) {
-                                    nextListedPrice = Math.round(computed * 1.25)
-                                }
+                        const [commInfo, priceSetRes] = await Promise.all([
+                            lookupExactDarazCommission(supabase, resolvedCategoryPath),
+                            supabase
+                                .from('app_settings')
+                                .select('value')
+                                .eq('key', 'daraz_listing_price_settings')
+                                .maybeSingle()
+                        ])
+                        const configuredProfitPct = Number(priceSetRes.data?.value?.salesProfitPercent)
+                        const targetProfitPct = Number.isFinite(configuredProfitPct) && configuredProfitPct >= 0
+                            ? configuredProfitPct
+                            : 20
+                        const target = calculateExactTargetProfitPrice({
+                            purchasingPrice: wholesaleNum,
+                            targetProfitPercent: targetProfitPct,
+                            categoryCommissionRate: commInfo.commissionRate,
+                            otherFees: commInfo.otherFees
+                        })
+                        if (target && target.exactPrice > 0) {
+                            const computed = Math.max(5, Math.ceil(Number((target.exactPrice / 5).toFixed(6))) * 5)
+                            autoSalesPrice = computed
+                            if (!nextListedPrice || nextListedPrice < computed) {
+                                nextListedPrice = Math.round(computed * 1.25)
                             }
                         }
                     } catch {

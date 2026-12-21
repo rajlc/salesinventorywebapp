@@ -30,19 +30,30 @@ async function getImageBuffer(urlOrBase64: string): Promise<Buffer> {
     return Buffer.from(response.data)
 }
 
-// Helper: Upload buffer to Supabase storage 'mobile-captures'
+// Helper: Compress & upload buffer to Supabase storage 'mobile-captures' (max 1200px, 82% mozjpeg)
 async function uploadToStorage(supabase: any, buffer: Buffer, prefix: string): Promise<string> {
+    let uploadBuffer = buffer
+    try {
+        uploadBuffer = await sharp(buffer)
+            .resize(1200, 1200, { fit: 'inside', withoutEnlargement: true })
+            .flatten({ background: { r: 255, g: 255, b: 255 } })
+            .jpeg({ quality: 82, mozjpeg: true })
+            .toBuffer()
+    } catch {
+        uploadBuffer = buffer
+    }
+
     const fileName = `${prefix}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.jpg`
     const { error } = await supabase.storage
         .from('mobile-captures')
-        .upload(fileName, buffer, {
+        .upload(fileName, uploadBuffer, {
             contentType: 'image/jpeg',
             upsert: true
         })
 
     if (error) {
         console.warn(`[AIStudioStorage] Upload failed for ${fileName}:`, error.message)
-        return `data:image/jpeg;base64,${buffer.toString('base64')}`
+        return `data:image/jpeg;base64,${uploadBuffer.toString('base64')}`
     }
 
     const { data: { publicUrl } } = supabase.storage

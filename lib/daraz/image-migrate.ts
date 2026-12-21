@@ -88,8 +88,8 @@ export async function migrateImageToDaraz(
     return darazUrl
 }
 
-// Helper to convert any image (WebP, PNG, etc.) to standard Daraz-compatible JPEG and re-upload to Supabase
-async function convertAndReuploadAsJpeg(imageUrl: string): Promise<string> {
+// Helper to convert any image (WebP, PNG, etc.) to standard Daraz-compatible JPEG and re-upload temporarily to Supabase
+async function convertAndReuploadAsJpeg(imageUrl: string): Promise<{ publicUrl: string; fileName: string; supabase: any }> {
     const downloadRes = await axios.get(imageUrl, {
         responseType: 'arraybuffer',
         timeout: 15000,
@@ -104,8 +104,9 @@ async function convertAndReuploadAsJpeg(imageUrl: string): Promise<string> {
     }
 
     const jpegBuffer = await sharp(downloadRes.data)
+        .resize(1200, 1200, { fit: 'inside', withoutEnlargement: true })
         .flatten({ background: { r: 255, g: 255, b: 255 } }) // Replace transparent backgrounds with white
-        .jpeg({ quality: 90, mozjpeg: true })
+        .jpeg({ quality: 85, mozjpeg: true })
         .toBuffer()
 
     const supabase = await createAdminClient()
@@ -126,7 +127,7 @@ async function convertAndReuploadAsJpeg(imageUrl: string): Promise<string> {
         .from('mobile-captures')
         .getPublicUrl(fileName)
 
-    return publicUrl
+    return { publicUrl, fileName, supabase }
 }
 
 // Migrate multiple images at once (up to 8 per Daraz limit).
@@ -158,16 +159,24 @@ export async function migrateImagesToDaraz(
             console.warn(`[ImageMigrate] /image/migrate failed for ${cleanUrl} (${migrateErr.message}). Attempting automatic JPEG conversion...`)
         }
 
-        // 3. Fallback A: Convert image to genuine JPEG and retry /image/migrate
+        // 3. Fallback A: Convert image to genuine JPEG, migrate to Daraz, and ALWAYS delete the temp Supabase file
+        let tempUpload: { publicUrl: string; fileName: string; supabase: any } | null = null
         try {
             console.log(`[ImageMigrate] Converting ${cleanUrl} to standard JPEG format...`)
-            const convertedJpegUrl = await convertAndReuploadAsJpeg(cleanUrl)
-            const darazUrl = await migrateImageToDaraz(convertedJpegUrl, accessToken)
+            tempUpload = await convertAndReuploadAsJpeg(cleanUrl)
+            const darazUrl = await migrateImageToDaraz(tempUpload.publicUrl, accessToken)
             results.push(darazUrl)
             console.log(`[ImageMigrate] Successfully migrated converted JPEG to Daraz CDN: ${darazUrl}`)
             continue
         } catch (convErr: any) {
             console.warn(`[ImageMigrate] Converted JPEG migration also failed:`, convErr.message)
+        } finally {
+            if (tempUpload) {
+                tempUpload.supabase.storage
+                    .from('mobile-captures')
+                    .remove([tempUpload.fileName])
+                    .catch(() => {})
+            }
         }
 
         // 4. Fallback B: Direct binary upload via /image/upload

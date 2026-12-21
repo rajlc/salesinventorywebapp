@@ -18,6 +18,7 @@ import {
     Send
 } from 'lucide-react'
 import { supabase } from '@/lib/supabase/client'
+import { compressImageForUpload } from '@/lib/utils/compress-image'
 
 interface EditProductDrawerProps {
     product: any
@@ -67,12 +68,13 @@ export default function EditProductDrawer({ product, onClose, onSuccess }: EditP
     const imageInputRef = useRef<HTMLInputElement>(null)
     const descImageInputRef = useRef<HTMLInputElement>(null)
 
-    // Upload image to Supabase Storage
+    // Compress & upload image to Supabase Storage (max 1200px, 82% JPEG)
     const uploadImageToSupabase = async (file: File): Promise<string> => {
+        const compressedBlob = await compressImageForUpload(file, { maxDimension: 1200, quality: 0.82 })
         const fileName = `${Date.now()}-${Math.random().toString(36).substring(7)}.jpg`
         const { error } = await supabase.storage
             .from('mobile-captures')
-            .upload(fileName, file, { contentType: 'image/jpeg', upsert: false })
+            .upload(fileName, compressedBlob, { contentType: 'image/jpeg', upsert: false })
         if (error) throw new Error(error.message)
         const { data: { publicUrl } } = supabase.storage.from('mobile-captures').getPublicUrl(fileName)
         return publicUrl

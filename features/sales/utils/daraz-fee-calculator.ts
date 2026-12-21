@@ -354,3 +354,101 @@ export function calculateExactBreakevenPrice(params: {
     const finalCandidate = (purchasingPrice + 30 * vatMultiplier + otherFixedFees) / (1 - variableRateFactor)
     return parseFloat(finalCandidate.toFixed(2))
 }
+
+/**
+ * Calculate mathematically exact selling price required to achieve a target net profit %
+ * on purchasing/wholesale cost AFTER deducting all active Daraz fees:
+ * - Category commission (+13% VAT)
+ * - Active percentage other fees (+13% VAT if apply_vat)
+ * - Active fixed-amount other fees (+13% VAT if apply_vat)
+ * - Active tiered handling fee bracket (0-400, 401-1000, 1001-1500, 1500+, +13% VAT if apply_vat)
+ */
+export function calculateExactTargetProfitPrice(params: {
+    purchasingPrice: number
+    targetProfitPercent: number
+    categoryCommissionRate: number
+    otherFees: OtherFeeItem[]
+}): {
+    exactPrice: number
+    variableFeePercent: number
+    handlingFeeAmount: number
+    fixedOtherFeesAmount: number
+    totalFixedFeesAmount: number
+} | null {
+    const {
+        purchasingPrice,
+        targetProfitPercent = 20,
+        categoryCommissionRate = 0,
+        otherFees = []
+    } = params
+
+    if (!Number.isFinite(purchasingPrice) || purchasingPrice <= 0) return null
+    if (!Number.isFinite(targetProfitPercent) || targetProfitPercent < 0) return null
+
+    const targetNetPayout = purchasingPrice * (1 + targetProfitPercent / 100)
+
+    let totalVariablePct = categoryCommissionRate * 1.13
+    let otherFixedFees = 0
+    let hasTieredHandling = false
+    let handlingFeeVat = true
+
+    for (const fee of otherFees) {
+        if (!fee.is_active) continue
+        if (fee.type === 'percentage') {
+            totalVariablePct += fee.apply_vat ? fee.rate * 1.13 : fee.rate
+        } else if (fee.type === 'bracket' || fee.id === 'handling_fee') {
+            hasTieredHandling = true
+            handlingFeeVat = Boolean(fee.apply_vat)
+        } else {
+            otherFixedFees += fee.apply_vat ? fee.rate * 1.13 : fee.rate
+        }
+    }
+
+    const variableRateFactor = totalVariablePct / 100
+    if (!Number.isFinite(variableRateFactor) || variableRateFactor < 0 || variableRateFactor >= 0.95) {
+        return null
+    }
+
+    if (!hasTieredHandling) {
+        const exact = (targetNetPayout + otherFixedFees) / (1 - variableRateFactor)
+        return {
+            exactPrice: parseFloat(exact.toFixed(2)),
+            variableFeePercent: parseFloat(totalVariablePct.toFixed(2)),
+            handlingFeeAmount: 0,
+            fixedOtherFeesAmount: parseFloat(otherFixedFees.toFixed(2)),
+            totalFixedFeesAmount: parseFloat(otherFixedFees.toFixed(2)),
+        }
+    }
+
+    const vatMultiplier = handlingFeeVat ? 1.13 : 1.0
+    const tiers = [
+        { max: 400, fee: parseFloat((5 * vatMultiplier).toFixed(2)) },
+        { max: 1000, fee: parseFloat((10 * vatMultiplier).toFixed(2)) },
+        { max: 1500, fee: parseFloat((15 * vatMultiplier).toFixed(2)) },
+        { max: Infinity, fee: parseFloat((30 * vatMultiplier).toFixed(2)) }
+    ]
+
+    for (let i = 0; i < tiers.length; i++) {
+        const handlingFee = tiers[i].fee
+        const candidate = (targetNetPayout + handlingFee + otherFixedFees) / (1 - variableRateFactor)
+        if (candidate <= tiers[i].max) {
+            return {
+                exactPrice: parseFloat(candidate.toFixed(2)),
+                variableFeePercent: parseFloat(totalVariablePct.toFixed(2)),
+                handlingFeeAmount: handlingFee,
+                fixedOtherFeesAmount: parseFloat(otherFixedFees.toFixed(2)),
+                totalFixedFeesAmount: parseFloat((handlingFee + otherFixedFees).toFixed(2)),
+            }
+        }
+    }
+
+    const highestHandling = tiers[tiers.length - 1].fee
+    const finalCandidate = (targetNetPayout + highestHandling + otherFixedFees) / (1 - variableRateFactor)
+    return {
+        exactPrice: parseFloat(finalCandidate.toFixed(2)),
+        variableFeePercent: parseFloat(totalVariablePct.toFixed(2)),
+        handlingFeeAmount: highestHandling,
+        fixedOtherFeesAmount: parseFloat(otherFixedFees.toFixed(2)),
+        totalFixedFeesAmount: parseFloat((highestHandling + otherFixedFees).toFixed(2)),
+    }
+}

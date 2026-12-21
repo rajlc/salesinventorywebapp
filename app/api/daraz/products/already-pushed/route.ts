@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
 import { getRequestListingScope, isDraftVisible, sellerAccountAllowed } from '@/lib/daraz/listing-access'
+import { syncPushedPricesToAvgSalesPrice } from '@/lib/daraz/sync-avg-prices'
 
 interface StoreMapping {
     sellerAccount: string
@@ -94,6 +95,7 @@ export async function POST(request: NextRequest) {
         }
 
         let targetProductId = existing?.id
+        const mappedSlots: Array<{ slot: number; sellerSku?: string | null }> = []
 
         if (existing) {
             console.log(`[AlreadyPushed] Product already exists in inventory: "${effectiveRawName}". Merging new store accounts...`)
@@ -117,6 +119,7 @@ export async function POST(request: NextRequest) {
                     // Update the SKU for this existing account slot
                     updatePayload[`seller_sku${accountFoundSlot}`] = targetSku
                     existing[`seller_sku${accountFoundSlot}`] = targetSku
+                    mappedSlots.push({ slot: accountFoundSlot, sellerSku: targetSku })
                 } else {
                     // Find first empty slot
                     for (let j = 1; j <= 4; j++) {
@@ -125,6 +128,7 @@ export async function POST(request: NextRequest) {
                             updatePayload[`seller_sku${j}`] = targetSku
                             existing[`seller_account${j}`] = targetAccount
                             existing[`seller_sku${j}`] = targetSku
+                            mappedSlots.push({ slot: j, sellerSku: targetSku })
                             break
                         }
                     }
@@ -199,6 +203,9 @@ export async function POST(request: NextRequest) {
             if (newProd) {
                 targetProductId = newProd.id
             }
+            validMappings.slice(0, 4).forEach((m, idx) => {
+                mappedSlots.push({ slot: idx + 1, sellerSku: m.sellerSku })
+            })
         }
 
         // Auto-insert wholesale price & supplier into product_wholesale_prices if provided
@@ -213,26 +220,19 @@ export async function POST(request: NextRequest) {
                 })
         }
 
-        // Auto-upsert sales price (market_price) & campaign price into daraz_avg_prices
-        const effectiveMarketPrice = draft.special_price
-        const effectiveCampPrice = draft.campaign_price || draft.attributes?.campaign_price
-        if (targetProductId && (effectiveMarketPrice !== undefined || effectiveCampPrice !== undefined)) {
-            const avgPayload: Record<string, any> = {
-                product_id: targetProductId,
-                updated_at: new Date().toISOString()
-            }
-            if (effectiveMarketPrice !== undefined && effectiveMarketPrice !== null && !isNaN(Number(effectiveMarketPrice))) {
-                avgPayload.market_price = Number(effectiveMarketPrice)
-            }
-            if (effectiveCampPrice !== undefined && effectiveCampPrice !== null && !isNaN(Number(effectiveCampPrice))) {
-                avgPayload.campaign_price = Number(effectiveCampPrice)
-            }
-
-            if (avgPayload.market_price !== undefined || avgPayload.campaign_price !== undefined) {
-                await supabase
-                    .from('daraz_avg_prices')
-                    .upsert(avgPayload, { onConflict: 'product_id' })
-            }
+        // Auto-upsert Daraz Price (Sales Price -> market_price), Campaign Price & M Campaign Price
+        // into both daraz_avg_prices and daraz_sku_prices for /dashboard/sales/daraz/average-sales-price
+        const effectiveMarketPrice = draft.special_price ?? draft.price
+        const effectiveCampPrice = draft.campaign_price ?? draft.attributes?.campaign_price
+        const effectiveMegaCampPrice = draft.mega_campaign_price ?? draft.attributes?.mega_campaign_price
+        if (targetProductId) {
+            await syncPushedPricesToAvgSalesPrice(supabase, {
+                productId: String(targetProductId),
+                slots: mappedSlots,
+                marketPrice: effectiveMarketPrice,
+                campaignPrice: effectiveCampPrice,
+                megaCampaignPrice: effectiveMegaCampPrice
+            })
         }
 
         // 4. Update the draft listing to 'pushed'

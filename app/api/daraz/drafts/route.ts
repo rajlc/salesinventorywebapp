@@ -6,6 +6,10 @@ import {
     isDraftVisible,
     mergeTargetStoresForScope
 } from '@/lib/daraz/listing-access'
+import {
+    collectMobileCaptureUrlsFromDraft,
+    deleteUnusedMobileCaptureUrls
+} from '@/lib/supabase/storage-cleanup'
 
 const unauthorized = () => NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
 const readOnly = () => NextResponse.json({ error: 'You have view-only access to Daraz Listing' }, { status: 403 })
@@ -33,7 +37,10 @@ export async function GET() {
                 : (item.mrp_price !== undefined && item.mrp_price !== null ? Number(item.mrp_price) : null),
             campaign_price: item.campaign_price !== undefined && item.campaign_price !== null
                 ? Number(item.campaign_price)
-                : (item.attributes?.campaign_price !== undefined && item.attributes?.campaign_price !== null ? Number(item.attributes.campaign_price) : null)
+                : (item.attributes?.campaign_price !== undefined && item.attributes?.campaign_price !== null ? Number(item.attributes.campaign_price) : null),
+            mega_campaign_price: item.mega_campaign_price !== undefined && item.mega_campaign_price !== null
+                ? Number(item.mega_campaign_price)
+                : (item.attributes?.mega_campaign_price !== undefined && item.attributes?.mega_campaign_price !== null ? Number(item.attributes.mega_campaign_price) : null)
         }))
 
         return NextResponse.json({ success: true, data: normalized })
@@ -140,7 +147,12 @@ export async function POST(req: NextRequest) {
             category_id: body.category_id
         })
 
-        const campaignPrice = body.campaign_price !== undefined && body.campaign_price !== null ? Number(body.campaign_price) : null
+        const campaignPrice = body.campaign_price !== undefined && body.campaign_price !== null && body.campaign_price !== '' ? Number(body.campaign_price) : null
+        const megaCampaignPrice = body.mega_campaign_price !== undefined && body.mega_campaign_price !== null && body.mega_campaign_price !== ''
+            ? Number(body.mega_campaign_price)
+            : (body.attributes?.mega_campaign_price !== undefined && body.attributes?.mega_campaign_price !== null && body.attributes?.mega_campaign_price !== ''
+                ? Number(body.attributes.mega_campaign_price)
+                : null)
         const mrpPrice = body.mrp_price !== undefined && body.mrp_price !== null
             ? Number(body.mrp_price)
             : (body.attributes?.mrp_price !== undefined && body.attributes?.mrp_price !== null ? Number(body.attributes.mrp_price) : null)
@@ -151,6 +163,7 @@ export async function POST(req: NextRequest) {
             product_link: productLink,
             draft_type: draftType,
             ...(campaignPrice !== null ? { campaign_price: campaignPrice } : {}),
+            ...(megaCampaignPrice !== null ? { mega_campaign_price: megaCampaignPrice } : {}),
             ...(mrpPrice !== null ? { mrp_price: mrpPrice } : {})
         }
 
@@ -226,7 +239,10 @@ export async function POST(req: NextRequest) {
                 : (data.mrp_price !== undefined && data.mrp_price !== null ? Number(data.mrp_price) : null),
             campaign_price: data.campaign_price !== undefined && data.campaign_price !== null
                 ? Number(data.campaign_price)
-                : (data.attributes?.campaign_price !== undefined && data.attributes?.campaign_price !== null ? Number(data.attributes.campaign_price) : null)
+                : (data.attributes?.campaign_price !== undefined && data.attributes?.campaign_price !== null ? Number(data.attributes.campaign_price) : null),
+            mega_campaign_price: data.mega_campaign_price !== undefined && data.mega_campaign_price !== null
+                ? Number(data.mega_campaign_price)
+                : (data.attributes?.mega_campaign_price !== undefined && data.attributes?.mega_campaign_price !== null ? Number(data.attributes.mega_campaign_price) : null)
         } : data
 
         return NextResponse.json({ success: true, data: normalizedData })
@@ -304,16 +320,42 @@ export async function PATCH(req: NextRequest) {
             ...(fields.attributes || {})
         }
 
+        // Permanently delete explicitly removed attribute keys from JSONB (fixes stuck AI-invented specs)
+        if (Array.isArray(fields.deleted_attribute_keys)) {
+            for (const delKey of fields.deleted_attribute_keys) {
+                if (typeof delKey === 'string' && delKey.trim()) {
+                    delete mergedAttributes[delKey]
+                }
+            }
+        }
+
+        // Also delete non-internal spec keys explicitly set to null
+        const NULLABLE_INTERNAL_KEYS = new Set([
+            'product_link', 'draft_type', 'campaign_price', 'mega_campaign_price', 'mrp_price',
+            'qc_passed', 'qc_passed_at', 'flagged', 'flag_reason', 'flagged_at'
+        ])
+        if (fields.attributes && typeof fields.attributes === 'object') {
+            for (const [k, v] of Object.entries(fields.attributes)) {
+                if (v === null && !NULLABLE_INTERNAL_KEYS.has(k)) {
+                    delete mergedAttributes[k]
+                }
+            }
+        }
+
         if (fields.product_link !== undefined) {
             mergedAttributes.product_link = fields.product_link
         }
 
         if (fields.campaign_price !== undefined) {
-            mergedAttributes.campaign_price = fields.campaign_price !== null ? Number(fields.campaign_price) : null
+            mergedAttributes.campaign_price = fields.campaign_price !== null && fields.campaign_price !== '' ? Number(fields.campaign_price) : null
+        }
+
+        if (fields.mega_campaign_price !== undefined) {
+            mergedAttributes.mega_campaign_price = fields.mega_campaign_price !== null && fields.mega_campaign_price !== '' ? Number(fields.mega_campaign_price) : null
         }
 
         if (fields.mrp_price !== undefined) {
-            mergedAttributes.mrp_price = fields.mrp_price !== null ? Number(fields.mrp_price) : null
+            mergedAttributes.mrp_price = fields.mrp_price !== null && fields.mrp_price !== '' ? Number(fields.mrp_price) : null
         }
 
         const productLink = mergedAttributes.product_link || null
@@ -371,6 +413,18 @@ export async function PATCH(req: NextRequest) {
 
         if (error) throw error
 
+        // Auto-cleanup any removed Supabase `mobile-captures` images (e.g. replaced, deleted, or swapped to Daraz CDN)
+        if (data) {
+            const prevUrls = collectMobileCaptureUrlsFromDraft(existing)
+            if (prevUrls.length > 0) {
+                const nextUrlSet = new Set(collectMobileCaptureUrlsFromDraft(data))
+                const removedUrls = prevUrls.filter(u => !nextUrlSet.has(u))
+                if (removedUrls.length > 0) {
+                    await deleteUnusedMobileCaptureUrls(supabase, removedUrls).catch(() => {})
+                }
+            }
+        }
+
         const normalizedData = data ? {
             ...data,
             product_link: data.attributes?.product_link || null,
@@ -380,7 +434,10 @@ export async function PATCH(req: NextRequest) {
                 : (data.mrp_price !== undefined && data.mrp_price !== null ? Number(data.mrp_price) : null),
             campaign_price: data.campaign_price !== undefined && data.campaign_price !== null
                 ? Number(data.campaign_price)
-                : (data.attributes?.campaign_price !== undefined && data.attributes?.campaign_price !== null ? Number(data.attributes.campaign_price) : null)
+                : (data.attributes?.campaign_price !== undefined && data.attributes?.campaign_price !== null ? Number(data.attributes.campaign_price) : null),
+            mega_campaign_price: data.mega_campaign_price !== undefined && data.mega_campaign_price !== null
+                ? Number(data.mega_campaign_price)
+                : (data.attributes?.mega_campaign_price !== undefined && data.attributes?.mega_campaign_price !== null ? Number(data.attributes.mega_campaign_price) : null)
         } : data
 
         return NextResponse.json({ success: true, data: normalizedData })
@@ -402,16 +459,17 @@ export async function DELETE(req: NextRequest) {
 
         if (!id) return NextResponse.json({ error: 'id is required' }, { status: 400 })
 
-        if (scope.restricted) {
-            const { data: existing } = await supabase
-                .from('daraz_draft_listings')
-                .select('*')
-                .eq('id', id)
-                .maybeSingle()
-            if (!existing || !isDraftVisible(scope, existing)) {
-                return NextResponse.json({ error: 'Draft not found' }, { status: 404 })
-            }
+        const { data: existing } = await supabase
+            .from('daraz_draft_listings')
+            .select('*')
+            .eq('id', id)
+            .maybeSingle()
+
+        if (scope.restricted && (!existing || !isDraftVisible(scope, existing))) {
+            return NextResponse.json({ error: 'Draft not found' }, { status: 404 })
         }
+
+        const draftImageUrls = existing ? collectMobileCaptureUrlsFromDraft(existing) : []
 
         const { error } = await supabase
             .from('daraz_draft_listings')
@@ -419,6 +477,11 @@ export async function DELETE(req: NextRequest) {
             .eq('id', id)
 
         if (error) throw error
+
+        if (draftImageUrls.length > 0) {
+            await deleteUnusedMobileCaptureUrls(supabase, draftImageUrls, { ignoreDraftId: id }).catch(() => {})
+        }
+
         return NextResponse.json({ success: true })
     } catch (err: any) {
         return NextResponse.json({ error: err.message }, { status: 500 })

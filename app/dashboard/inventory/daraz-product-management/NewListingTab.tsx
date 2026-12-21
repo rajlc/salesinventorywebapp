@@ -5,11 +5,12 @@ import {
     Sparkles, Copy, Check, Pencil, X, Trash2, Plus, Upload, Loader2, Info, CheckCircle2,
     RefreshCw, ChevronDown, ArrowLeft, Edit3, Send, Calendar, MoreVertical, Store,
     AlignLeft, AlignCenter, AlignRight, List, ListOrdered, Image as ImageIcon, Maximize2,
-    Search, Zap, Camera, Link as LinkIcon, ExternalLink, FileText, Clock, Download, Eye, ShieldCheck
+    Search, Zap, Camera, Link as LinkIcon, ExternalLink, FileText, Clock, Download, Eye, ShieldCheck, Settings, Flag, AlertTriangle
 } from 'lucide-react'
 import { supabase } from '@/lib/supabase/client'
 import { getCachedImageUrl } from '@/lib/utils/cached-image'
-import { calculateDarazFeeBreakdown, DEFAULT_OTHER_FEES, type OtherFeeItem } from '@/features/sales/utils/daraz-fee-calculator'
+import { compressImageForUpload } from '@/lib/utils/compress-image'
+import { calculateDarazFeeBreakdown, calculateExactTargetProfitPrice, DEFAULT_OTHER_FEES, type OtherFeeItem } from '@/features/sales/utils/daraz-fee-calculator'
 import CategoryPicker from './CategoryPicker'
 import DynamicAttributesForm from './DynamicAttributesForm'
 import SearchableSupplierSelect from './SearchableSupplierSelect'
@@ -58,6 +59,7 @@ interface DraftListing {
     supplier_id?: string
     wholesale_price?: number
     campaign_price?: number
+    mega_campaign_price?: number
     mrp_price?: number
     category_commission_rate?: number
     product_link?: string
@@ -79,6 +81,7 @@ interface BulkAddRow {
     price?: number
     special_price?: number
     campaign_price?: number
+    mega_campaign_price?: number
     mrp_price?: number
     supplier_id?: string
     wholesale_price?: number
@@ -121,6 +124,39 @@ const COMMON_COLORS = [
     'Teal'
 ]
 
+const normalizeCommissionPath = (path?: string | null): string =>
+    (path || '')
+        .trim()
+        .toLowerCase()
+        .replace(/\s*>\s*/g, ' > ')
+        .replace(/\s+/g, ' ')
+
+// Round to nearest multiple of 5 (exact .5 midpoints like 142.5 -> 140, 133 -> 135)
+const roundToFive = (val: number): number => {
+    const q = Number((val / 5).toFixed(6))
+    return Math.max(5, Math.ceil(q - 0.5) * 5)
+}
+
+// Round UP to next multiple of 5 so net profit always meets or exceeds the target profit %
+const ceilToFive = (val: number): number => {
+    const q = Number((val / 5).toFixed(6))
+    return Math.max(5, Math.ceil(q) * 5)
+}
+
+interface ListingPriceSettings {
+    salesProfitPercent: number
+    campaignDiscountPercent: number
+    megaCampaignDiscountPercent: number
+}
+
+const DEFAULT_LISTING_PRICE_SETTINGS: ListingPriceSettings = {
+    salesProfitPercent: 20,
+    campaignDiscountPercent: 5,
+    megaCampaignDiscountPercent: 5,
+}
+
+const PRICE_SETTINGS_STORAGE_KEY = 'daraz_listing_price_settings_v1'
+
 export default function NewListingTab({ prefilledData, onClearPrefilled }: NewListingTabProps) {
     const { userRole, hasPermission } = usePermissions()
     const isStoreRestricted = userRole !== 'admin' && hasPermission('Daraz Listing') && !hasPermission('Daraz Listing', 'All')
@@ -161,9 +197,113 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     const [viewActiveImageIdx, setViewActiveImageIdx] = useState<number>(0)
     const [qcPassSavingId, setQcPassSavingId] = useState<string | null>(null)
 
+    // ── Flagged / Needs Verification State ──────────────────────────────────
+    const [flagModalDraft, setFlagModalDraft] = useState<DraftListing | null>(null)
+    const [flagReasonInput, setFlagReasonInput] = useState<string>('')
+    const [flagSavingId, setFlagSavingId] = useState<string | null>(null)
+
+    const FLAG_REASON_PRESETS = [
+        'Unreadable specs / blurry box text',
+        'Photos do not match title',
+        'Missing wholesale price',
+        'Missing seller store',
+        'Wrong category / needs check',
+    ]
+
     const isQcPassed = useCallback((draft?: DraftListing | null): boolean => {
         return Boolean(draft?.attributes?.qc_passed)
     }, [])
+
+    const isFlagged = useCallback((draft?: DraftListing | null): boolean => {
+        if (!draft || draft.status === 'pushed') return false
+        return Boolean(draft.attributes?.flagged)
+    }, [])
+
+    const getFlagReason = useCallback((draft?: DraftListing | null): string => {
+        return String(draft?.attributes?.flag_reason || '').trim()
+    }, [])
+
+    const handleOpenFlagModal = (draft: DraftListing) => {
+        setFlagModalDraft(draft)
+        setFlagReasonInput(getFlagReason(draft))
+    }
+
+    const handleSaveFlag = async () => {
+        if (!flagModalDraft) return
+        const reason = flagReasonInput.trim() || 'Needs manual verification'
+        setFlagSavingId(flagModalDraft.id)
+        try {
+            const nextAttributes = {
+                ...(flagModalDraft.attributes || {}),
+                flagged: true,
+                flag_reason: reason,
+                flagged_at: new Date().toISOString()
+            }
+            const res = await fetch('/api/daraz/drafts', {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    id: flagModalDraft.id,
+                    auto_ai_scheduled_at: null,
+                    attributes: nextAttributes
+                })
+            })
+            const json = await res.json().catch(() => null)
+            if (!res.ok || !json?.success) {
+                throw new Error(json?.error || 'Failed to flag listing')
+            }
+            const savedAttrs = json.data?.attributes || nextAttributes
+            setDrafts(prev => prev.map(d => d.id === flagModalDraft.id ? {
+                ...d,
+                auto_ai_scheduled_at: null,
+                attributes: savedAttrs
+            } : d))
+            if (viewModalDraft?.id === flagModalDraft.id) {
+                setViewModalDraft(prev => prev ? { ...prev, auto_ai_scheduled_at: null, attributes: savedAttrs } : null)
+            }
+            setFlagModalDraft(null)
+            setFlagReasonInput('')
+        } catch (err: any) {
+            alert('Failed to flag product: ' + (err.message || 'Unknown error'))
+        } finally {
+            setFlagSavingId(null)
+        }
+    }
+
+    const handleResolveFlag = async (draft: DraftListing) => {
+        setFlagSavingId(draft.id)
+        try {
+            const res = await fetch('/api/daraz/drafts', {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    id: draft.id,
+                    deleted_attribute_keys: ['flagged', 'flag_reason', 'flagged_at']
+                })
+            })
+            const json = await res.json().catch(() => null)
+            if (!res.ok || !json?.success) {
+                throw new Error(json?.error || 'Failed to resolve flag')
+            }
+            const fallbackAttrs = { ...(draft.attributes || {}) }
+            delete fallbackAttrs.flagged
+            delete fallbackAttrs.flag_reason
+            delete fallbackAttrs.flagged_at
+            const savedAttrs = json.data?.attributes || fallbackAttrs
+
+            setDrafts(prev => prev.map(d => d.id === draft.id ? {
+                ...d,
+                attributes: savedAttrs
+            } : d))
+            if (viewModalDraft?.id === draft.id) {
+                setViewModalDraft(prev => prev ? { ...prev, attributes: savedAttrs } : null)
+            }
+        } catch (err: any) {
+            alert('Failed to resolve flag: ' + (err.message || 'Unknown error'))
+        } finally {
+            setFlagSavingId(null)
+        }
+    }
 
     const canViewListing = useCallback((draft?: DraftListing | null): boolean => {
         if (!draft) return false
@@ -305,6 +445,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
             all: storeFiltered.length,
             image_only: 0,
             link_only: 0,
+            flagged: 0,
             pending: 0,
             ready: 0,
             qc_pass: 0,
@@ -314,6 +455,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         storeFiltered.forEach(d => {
             const type = getDraftClassification(d)
             if (type === 'pushed' || d.status === 'pushed') counts.pushed++
+            else if (Boolean(d.attributes?.flagged)) counts.flagged++
             else if (Boolean(d.attributes?.qc_passed)) counts.qc_pass++
             else if (type === 'image_only') counts.image_only++
             else if (type === 'link_only') counts.link_only++
@@ -328,6 +470,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         { label: 'All', value: 'all', count: tabCounts.all },
         { label: 'Image Only', value: 'image_only', count: tabCounts.image_only },
         { label: 'Link Only', value: 'link_only', count: tabCounts.link_only },
+        { label: 'Flagged', value: 'flagged', count: tabCounts.flagged },
         { label: 'Pending', value: 'pending', count: tabCounts.pending },
         { label: 'Ready', value: 'ready', count: tabCounts.ready },
         { label: 'QC Pass', value: 'qc_pass', count: tabCounts.qc_pass },
@@ -347,6 +490,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     const [selectedSupplierId, setSelectedSupplierId] = useState<string>('')
     const [wholesalePrice, setWholesalePrice] = useState<number | undefined>(undefined)
     const [campaignPrice, setCampaignPrice] = useState<number | undefined>(undefined)
+    const [megaCampaignPrice, setMegaCampaignPrice] = useState<number | undefined>(undefined)
     const [mrpPrice, setMrpPrice] = useState<number | undefined>(undefined)
 
     // ── Quick Edit Modals on Card (Desktop) ─────────────────────────────────
@@ -363,6 +507,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     const [editCatId, setEditCatId] = useState<number | null>(null)
     const [editCatPath, setEditCatPath] = useState<string>('')
     const [editAttributes, setEditAttributes] = useState<Record<string, any>>({})
+    const [editDeletedAttrKeys, setEditDeletedAttrKeys] = useState<string[]>([])
     const [categoryModalSaving, setCategoryModalSaving] = useState(false)
 
     const [priceModalDraft, setPriceModalDraft] = useState<DraftListing | null>(null)
@@ -375,7 +520,238 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
 
     // ── Real-Time Profit & Margin Calculator State ───────────────────────────
     const [categoryCommissions, setCategoryCommissions] = useState<Record<string, number>>({})
+    const categoryCommissionsRef = useRef<Record<string, number>>({})
     const [activeOtherFees, setActiveOtherFees] = useState<OtherFeeItem[]>(DEFAULT_OTHER_FEES)
+    const [loadingCommissionKeys, setLoadingCommissionKeys] = useState<Set<string>>(new Set())
+    const inFlightCommissionKeysRef = useRef<Set<string>>(new Set())
+
+    // ── Listing Price Set Settings (Sales Profit %, Campaign Discount %, M Campaign Discount %) ──
+    const [priceSettings, setPriceSettings] = useState<ListingPriceSettings>(() => {
+        if (typeof window !== 'undefined') {
+            try {
+                const cached = window.localStorage.getItem(PRICE_SETTINGS_STORAGE_KEY)
+                if (cached) {
+                    const parsed = JSON.parse(cached)
+                    if (parsed && typeof parsed === 'object') {
+                        return {
+                            salesProfitPercent: Number.isFinite(Number(parsed.salesProfitPercent)) ? Number(parsed.salesProfitPercent) : DEFAULT_LISTING_PRICE_SETTINGS.salesProfitPercent,
+                            campaignDiscountPercent: Number.isFinite(Number(parsed.campaignDiscountPercent)) ? Number(parsed.campaignDiscountPercent) : DEFAULT_LISTING_PRICE_SETTINGS.campaignDiscountPercent,
+                            megaCampaignDiscountPercent: Number.isFinite(Number(parsed.megaCampaignDiscountPercent)) ? Number(parsed.megaCampaignDiscountPercent) : DEFAULT_LISTING_PRICE_SETTINGS.megaCampaignDiscountPercent,
+                        }
+                    }
+                }
+            } catch {
+                // Ignore localStorage parse errors
+            }
+        }
+        return DEFAULT_LISTING_PRICE_SETTINGS
+    })
+    const [priceSettingsModalOpen, setPriceSettingsModalOpen] = useState(false)
+    const [draftSalesProfitPct, setDraftSalesProfitPct] = useState<string>('20')
+    const [draftCampaignDiscountPct, setDraftCampaignDiscountPct] = useState<string>('5')
+    const [draftMegaCampaignDiscountPct, setDraftMegaCampaignDiscountPct] = useState<string>('5')
+    const [savingPriceSettings, setSavingPriceSettings] = useState(false)
+
+    // ── Storage Cleanup State (inside Settings Modal) ────────────────────────
+    const [storageScanReport, setStorageScanReport] = useState<{
+        totalFiles: number
+        totalBytes: number
+        inUseCount: number
+        unusedCount: number
+        unusedBytes: number
+    } | null>(null)
+    const [scanningStorage, setScanningStorage] = useState(false)
+    const [cleaningStorage, setCleaningStorage] = useState(false)
+    const [storageCleanupMsg, setStorageCleanupMsg] = useState<string | null>(null)
+
+    const formatBytes = (bytes: number) => {
+        if (!bytes || bytes <= 0) return '0 B'
+        if (bytes < 1024) return `${bytes} B`
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+        return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+    }
+
+    const handleScanStorage = async () => {
+        setScanningStorage(true)
+        setStorageCleanupMsg(null)
+        try {
+            const res = await fetch('/api/daraz/storage/cleanup', { cache: 'no-store' })
+            const json = await res.json().catch(() => null)
+            if (!res.ok || !json?.success) throw new Error(json?.error || 'Failed to scan storage')
+            setStorageScanReport({
+                totalFiles: json.totalFiles,
+                totalBytes: json.totalBytes,
+                inUseCount: json.inUseCount,
+                unusedCount: json.unusedCount,
+                unusedBytes: json.unusedBytes,
+            })
+        } catch (err: any) {
+            setStorageCleanupMsg(`Error: ${err?.message || 'Scan failed'}`)
+        } finally {
+            setScanningStorage(false)
+        }
+    }
+
+    const handleRunStorageCleanup = async () => {
+        if (!storageScanReport || storageScanReport.unusedCount === 0) return
+        if (!confirm(`Safely delete ${storageScanReport.unusedCount} unused image file(s) (${formatBytes(storageScanReport.unusedBytes)}) from Supabase Storage?\n\nActive images used by any Draft, Product, Daraz Listing, or Mobile Capture will NOT be touched.`)) {
+            return
+        }
+        setCleaningStorage(true)
+        setStorageCleanupMsg(null)
+        try {
+            const res = await fetch('/api/daraz/storage/cleanup', { method: 'POST' })
+            const json = await res.json().catch(() => null)
+            if (!res.ok || !json?.success) throw new Error(json?.error || 'Cleanup failed')
+            setStorageCleanupMsg(`Deleted ${json.deletedCount} unused file(s) and freed ${formatBytes(json.freedBytes)}.`)
+            setStorageScanReport({
+                totalFiles: json.remainingFiles,
+                totalBytes: json.remainingBytes,
+                inUseCount: json.remainingFiles,
+                unusedCount: 0,
+                unusedBytes: 0,
+            })
+        } catch (err: any) {
+            setStorageCleanupMsg(`Error: ${err?.message || 'Cleanup failed'}`)
+        } finally {
+            setCleaningStorage(false)
+        }
+    }
+
+    const handleOpenPriceSettingsModal = () => {
+        setDraftSalesProfitPct(String(priceSettings.salesProfitPercent))
+        setDraftCampaignDiscountPct(String(priceSettings.campaignDiscountPercent))
+        setDraftMegaCampaignDiscountPct(String(priceSettings.megaCampaignDiscountPercent))
+        setStorageCleanupMsg(null)
+        setPriceSettingsModalOpen(true)
+    }
+
+    const handleSavePriceSettings = async () => {
+        const salesProfit = Math.min(500, Math.max(0, Number(draftSalesProfitPct === '' ? DEFAULT_LISTING_PRICE_SETTINGS.salesProfitPercent : draftSalesProfitPct)))
+        const campDisc = Math.min(95, Math.max(0, Number(draftCampaignDiscountPct === '' ? 0 : draftCampaignDiscountPct)))
+        const megaDisc = Math.min(95, Math.max(0, Number(draftMegaCampaignDiscountPct === '' ? 0 : draftMegaCampaignDiscountPct)))
+
+        if (!Number.isFinite(salesProfit) || !Number.isFinite(campDisc) || !Number.isFinite(megaDisc)) {
+            alert('Please enter valid percentage numbers.')
+            return
+        }
+
+        const nextSettings: ListingPriceSettings = {
+            salesProfitPercent: Number(salesProfit.toFixed(2)),
+            campaignDiscountPercent: Number(campDisc.toFixed(2)),
+            megaCampaignDiscountPercent: Number(megaDisc.toFixed(2)),
+        }
+
+        const prevSettings = priceSettings
+        setPriceSettings(nextSettings)
+        try {
+            window.localStorage.setItem(PRICE_SETTINGS_STORAGE_KEY, JSON.stringify(nextSettings))
+        } catch {}
+
+        setSavingPriceSettings(true)
+        try {
+            const res = await fetch('/api/daraz/listing-price-settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(nextSettings),
+            })
+            const json = await res.json().catch(() => null)
+            if (!res.ok || !json?.success) {
+                throw new Error(json?.error || 'Failed to save price settings')
+            }
+            if (json.settings) {
+                setPriceSettings(json.settings)
+                try {
+                    window.localStorage.setItem(PRICE_SETTINGS_STORAGE_KEY, JSON.stringify(json.settings))
+                } catch {}
+            }
+            setPriceSettingsModalOpen(false)
+        } catch (err: any) {
+            setPriceSettings(prevSettings)
+            try {
+                window.localStorage.setItem(PRICE_SETTINGS_STORAGE_KEY, JSON.stringify(prevSettings))
+            } catch {}
+            alert('Failed to save Price Set settings: ' + (err?.message || 'Unknown error'))
+        } finally {
+            setSavingPriceSettings(false)
+        }
+    }
+
+    useEffect(() => {
+        categoryCommissionsRef.current = categoryCommissions
+    }, [categoryCommissions])
+
+    const getCachedCommissionRate = useCallback((path?: string | null): number | undefined => {
+        if (!path || !path.trim()) return undefined
+        const norm = normalizeCommissionPath(path)
+        return categoryCommissions[norm]
+            ?? categoryCommissions[path]
+            ?? categoryCommissions[path.trim()]
+            ?? categoryCommissions[path.toLowerCase().trim()]
+    }, [categoryCommissions])
+
+    const ensureCategoryCommission = useCallback(async (path?: string | null) => {
+        const cleanPath = (path || '').trim()
+        if (!cleanPath) return
+        const norm = normalizeCommissionPath(cleanPath)
+        if (
+            categoryCommissionsRef.current[norm] !== undefined ||
+            categoryCommissionsRef.current[cleanPath] !== undefined ||
+            inFlightCommissionKeysRef.current.has(norm)
+        ) {
+            return
+        }
+
+        inFlightCommissionKeysRef.current.add(norm)
+        setLoadingCommissionKeys(prev => {
+            const next = new Set(prev)
+            next.add(norm)
+            return next
+        })
+
+        try {
+            const res = await fetch(`/api/daraz/profit/category-commission?path=${encodeURIComponent(cleanPath)}`)
+            const json = await res.json()
+            if (json.success && json.commissionRate !== undefined) {
+                const rate = Number(json.commissionRate)
+                categoryCommissionsRef.current = {
+                    ...categoryCommissionsRef.current,
+                    [cleanPath]: rate,
+                    [norm]: rate
+                }
+                setCategoryCommissions(prev => ({
+                    ...prev,
+                    [cleanPath]: rate,
+                    [norm]: rate
+                }))
+                if (json.otherFees) {
+                    setActiveOtherFees(json.otherFees)
+                }
+            }
+        } catch {
+            // Ignore transient fetch failures
+        } finally {
+            inFlightCommissionKeysRef.current.delete(norm)
+            setLoadingCommissionKeys(prev => {
+                if (!prev.has(norm)) return prev
+                const next = new Set(prev)
+                next.delete(norm)
+                return next
+            })
+        }
+    }, [])
+
+    const isDraftReadyToPublish = useCallback((draft?: DraftListing | null): boolean => {
+        if (!draft) return false
+        if (draft.status === 'pushed' || draft.status === 'pushing' || draft.draft_type === 'pushed') {
+            return false
+        }
+        return (
+            draft.status === 'generated' ||
+            isQcPassed(draft) ||
+            getDraftClassification(draft) === 'ready'
+        )
+    }, [isQcPassed, getDraftClassification])
 
     // ── Delete Confirmation Modal State ─────────────────────────────────────
     const [deleteConfirmDraft, setDeleteConfirmDraft] = useState<DraftListing | null>(null)
@@ -400,18 +776,106 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
             if (!Number.isFinite(totalCommPct) || totalCommPct < 0 || totalCommPct >= 95) return null
 
             if (commJson.commissionRate !== undefined) {
-                setCategoryCommissions(prev => ({ ...prev, [cleanPath]: commJson.commissionRate }))
+                const rate = Number(commJson.commissionRate)
+                const norm = normalizeCommissionPath(cleanPath)
+                categoryCommissionsRef.current = {
+                    ...categoryCommissionsRef.current,
+                    [cleanPath]: rate,
+                    [norm]: rate
+                }
+                setCategoryCommissions(prev => ({ ...prev, [cleanPath]: rate, [norm]: rate }))
             }
             if (commJson.otherFees) {
                 setActiveOtherFees(commJson.otherFees)
             }
 
-            const calculated = Math.round((Number(wholesale) * 1.2) / (1 - totalCommPct / 100))
+            const effectiveOtherFees: OtherFeeItem[] = Array.isArray(commJson.otherFees) && commJson.otherFees.length > 0
+                ? commJson.otherFees
+                : (activeOtherFees.length > 0 ? activeOtherFees : DEFAULT_OTHER_FEES)
+            const rawCommRate = commJson.commissionRate !== undefined ? Number(commJson.commissionRate) : 12.0
+
+            const targetResult = calculateExactTargetProfitPrice({
+                purchasingPrice: Number(wholesale),
+                targetProfitPercent: priceSettings.salesProfitPercent,
+                categoryCommissionRate: rawCommRate,
+                otherFees: effectiveOtherFees
+            })
+            if (!targetResult) return null
+
+            const calculated = ceilToFive(targetResult.exactPrice)
             return calculated > 0 ? calculated : null
         } catch {
             return null
         }
-    }, [])
+    }, [priceSettings.salesProfitPercent, activeOtherFees])
+
+    // ── Compute Real-time Suggested Prices Helper (True Net Profit % After Handling & Fixed Fees, Round Figure of 5) ──
+    // Sales Price:      ceil5((Wholesale * (1 + salesProfit%) + Tiered Handling + Fixed Fees) / (1 - Total % Comm))
+    // Campaign Price:   round5(Suggested Sales Price * (1 - campaignDiscount%))
+    // M Campaign Price: round5(Suggested Campaign Price * (1 - megaCampaignDiscount%))
+    const computeSuggestedPriceInfo = useCallback((
+        path?: string | null,
+        wholesale?: number | null
+    ): {
+        suggestedPrice: number
+        exactPrice: number
+        suggestedCampaignPrice: number
+        exactCampaignPrice: number
+        suggestedMegaCampaignPrice: number
+        exactMegaCampaignPrice: number
+        salesProfitPercent: number
+        campaignDiscountPercent: number
+        megaCampaignDiscountPercent: number
+        handlingFeeAmount: number
+        fixedOtherFeesAmount: number
+        totalFixedFeesAmount: number
+        commRate: number
+        totalCommRate: number
+        isLoading: boolean
+    } | null => {
+        const wholesaleNum = Number(wholesale)
+        if (!Number.isFinite(wholesaleNum) || wholesaleNum <= 0) return null
+        if (!path || !path.trim()) return null
+
+        const norm = normalizeCommissionPath(path)
+        const isLoading = loadingCommissionKeys.has(norm)
+        const commRate = getCachedCommissionRate(path) ?? 12.0
+
+        const effectiveOtherFees = activeOtherFees.length > 0 ? activeOtherFees : DEFAULT_OTHER_FEES
+        const { salesProfitPercent, campaignDiscountPercent, megaCampaignDiscountPercent } = priceSettings
+
+        const targetResult = calculateExactTargetProfitPrice({
+            purchasingPrice: wholesaleNum,
+            targetProfitPercent: salesProfitPercent,
+            categoryCommissionRate: commRate,
+            otherFees: effectiveOtherFees
+        })
+        if (!targetResult || !Number.isFinite(targetResult.exactPrice) || targetResult.exactPrice <= 0) return null
+
+        const suggestedPrice = ceilToFive(targetResult.exactPrice)
+        const exactCampaignPrice = suggestedPrice * (1 - campaignDiscountPercent / 100)
+        const suggestedCampaignPrice = roundToFive(exactCampaignPrice)
+        const exactMegaCampaignPrice = suggestedCampaignPrice * (1 - megaCampaignDiscountPercent / 100)
+        const suggestedMegaCampaignPrice = roundToFive(exactMegaCampaignPrice)
+
+        return {
+            suggestedPrice,
+            exactPrice: targetResult.exactPrice,
+            suggestedCampaignPrice,
+            exactCampaignPrice: parseFloat(exactCampaignPrice.toFixed(2)),
+            suggestedMegaCampaignPrice,
+            exactMegaCampaignPrice: parseFloat(exactMegaCampaignPrice.toFixed(2)),
+            salesProfitPercent,
+            campaignDiscountPercent,
+            megaCampaignDiscountPercent,
+            handlingFeeAmount: targetResult.handlingFeeAmount,
+            fixedOtherFeesAmount: targetResult.fixedOtherFeesAmount,
+            totalFixedFeesAmount: targetResult.totalFixedFeesAmount,
+            commRate,
+            totalCommRate: targetResult.variableFeePercent,
+            isLoading
+        }
+    }, [getCachedCommissionRate, activeOtherFees, loadingCommissionKeys, priceSettings])
 
     // ── Compute Real-time Profit / Receivable Helper ────────────────────────
     const computeProfitInfo = useCallback((
@@ -421,9 +885,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     ) => {
         if (!path || !path.trim() || !selling || selling <= 0) return null
 
-        const commRate = categoryCommissions[path] 
-            ?? categoryCommissions[path.toLowerCase().trim()] 
-            ?? 12.0 // average Daraz commission rate fallback
+        const commRate = getCachedCommissionRate(path) ?? 12.0 // average Daraz commission rate fallback
 
         const effectiveOtherFees = activeOtherFees.length > 0 ? activeOtherFees : DEFAULT_OTHER_FEES
         const breakdown = calculateDarazFeeBreakdown({
@@ -438,18 +900,28 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
             .filter(f => f.is_active && f.type === 'percentage')
             .reduce((sum, f) => sum + (f.apply_vat ? f.rate * 1.13 : f.rate), 0)
         const totalCommRate = parseFloat((commWithVat + otherFeesPct).toFixed(2))
+        const totalFixedFees = parseFloat(
+            breakdown.otherFeeDetails
+                .filter(f => f.type !== 'percentage')
+                .reduce((sum, f) => sum + f.deductionAmount, 0)
+                .toFixed(2)
+        )
 
         const netPayout = breakdown.netPayout
 
         if (wholesale !== undefined && wholesale !== null && Number(wholesale) > 0) {
-            const profit = netPayout - Number(wholesale)
+            const wholesaleNum = Number(wholesale)
+            const profit = netPayout - wholesaleNum
+            const profitPercent = (profit / wholesaleNum) * 100
             return {
                 hasWholesale: true,
                 profit: parseFloat(profit.toFixed(2)),
+                profitPercent: parseFloat(profitPercent.toFixed(1)),
                 isPositive: profit >= 0,
                 receivableAmount: parseFloat(netPayout.toFixed(2)),
                 commRate,
                 totalCommRate,
+                totalFixedFees,
                 breakdown
             }
         }
@@ -457,13 +929,15 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         return {
             hasWholesale: false,
             profit: null,
+            profitPercent: null,
             isPositive: true,
             receivableAmount: parseFloat(netPayout.toFixed(2)),
             commRate,
             totalCommRate,
+            totalFixedFees,
             breakdown
         }
-    }, [categoryCommissions, activeOtherFees])
+    }, [getCachedCommissionRate, activeOtherFees])
 
     // Publish dropdown & Already Pushed modal states
     const [publishDropdownId, setPublishDropdownId] = useState<string | null>(null)
@@ -498,7 +972,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     const [categoryId, setCategoryId] = useState<number | null>(null)
     const [categoryPath, setCategoryPath] = useState('')
     const [aiCategorySuggestion, setAiCategorySuggestion] = useState<string | null>(null)
-    const [dynamicAttributes, setDynamicAttributes] = useState<Record<string, string>>({})
+    const [dynamicAttributes, setDynamicAttributes] = useState<Record<string, any>>({})
+    const [deletedAttrKeys, setDeletedAttrKeys] = useState<string[]>([])
     const [attributesSchema, setAttributesSchema] = useState<any[]>([])
     const [saleProps, setSaleProps] = useState<any[]>([])
 
@@ -568,8 +1043,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     const [countdownNow, setCountdownNow] = useState(() => Date.now())
 
     const hasQueuedAutoAiDrafts = useMemo(
-        () => autoAiEnabled && drafts.some(d => d.status === 'draft' && Boolean(d.auto_ai_scheduled_at)),
-        [autoAiEnabled, drafts]
+        () => autoAiEnabled && drafts.some(d => d.status === 'draft' && !isFlagged(d) && Boolean(d.auto_ai_scheduled_at)),
+        [autoAiEnabled, drafts, isFlagged]
     )
 
     useEffect(() => {
@@ -640,26 +1115,74 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 }
             })
             .catch(() => {})
-    }, [])
 
-    // Batch load commissions for drafts to calculate profit in real time
-    const loadCommissionsForDrafts = useCallback((items: DraftListing[]) => {
-        const paths = Array.from(new Set(items.map(d => d.category_path).filter(Boolean) as string[]))
-        if (paths.length > 0) {
-            fetch('/api/daraz/profit/category-commission', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ paths })
-            })
-            .then(r => r.json())
+        // Auto-load persisted Price Set settings (Sales profit %, Campaign & M Campaign discount %)
+        fetch('/api/daraz/listing-price-settings', { cache: 'no-store' })
+            .then(res => res.json())
             .then(json => {
-                if (json.success) {
-                    if (json.commissions) setCategoryCommissions(prev => ({ ...prev, ...json.commissions }))
-                    if (json.otherFees) setActiveOtherFees(json.otherFees)
+                if (json?.success && json.settings) {
+                    setPriceSettings(json.settings)
+                    try {
+                        window.localStorage.setItem(PRICE_SETTINGS_STORAGE_KEY, JSON.stringify(json.settings))
+                    } catch {}
                 }
             })
             .catch(() => {})
-        }
+    }, [])
+
+    // Batch load commissions for drafts to calculate profit & suggested price in real time
+    const loadCommissionsForDrafts = useCallback((items: DraftListing[]) => {
+        const paths = Array.from(new Set(items.map(d => d.category_path?.trim()).filter(Boolean) as string[]))
+        const uncachedPaths = paths.filter(p => {
+            const norm = normalizeCommissionPath(p)
+            return (
+                categoryCommissionsRef.current[norm] === undefined &&
+                categoryCommissionsRef.current[p] === undefined &&
+                !inFlightCommissionKeysRef.current.has(norm)
+            )
+        })
+        if (uncachedPaths.length === 0) return
+
+        const normKeys = uncachedPaths.map(p => normalizeCommissionPath(p))
+        normKeys.forEach(k => inFlightCommissionKeysRef.current.add(k))
+        setLoadingCommissionKeys(prev => {
+            const next = new Set(prev)
+            normKeys.forEach(k => next.add(k))
+            return next
+        })
+
+        fetch('/api/daraz/profit/category-commission', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ paths: uncachedPaths })
+        })
+        .then(r => r.json())
+        .then(json => {
+            if (json.success) {
+                if (json.commissions) {
+                    const merged: Record<string, number> = {}
+                    for (const [k, v] of Object.entries(json.commissions)) {
+                        const rate = Number(v)
+                        if (!Number.isNaN(rate)) {
+                            merged[k] = rate
+                            merged[normalizeCommissionPath(k)] = rate
+                        }
+                    }
+                    categoryCommissionsRef.current = { ...categoryCommissionsRef.current, ...merged }
+                    setCategoryCommissions(prev => ({ ...prev, ...merged }))
+                }
+                if (json.otherFees) setActiveOtherFees(json.otherFees)
+            }
+        })
+        .catch(() => {})
+        .finally(() => {
+            normKeys.forEach(k => inFlightCommissionKeysRef.current.delete(k))
+            setLoadingCommissionKeys(prev => {
+                const next = new Set(prev)
+                normKeys.forEach(k => next.delete(k))
+                return next
+            })
+        })
     }, [])
 
     // ── Real-time Auto-Refresh when AI Connector (Claude / ChatGPT / Gemini) updates drafts ──
@@ -729,8 +1252,10 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
             const json = await res.json().catch(() => null)
             if (json?.success && json.data) {
                 setStores(json.data)
-                if (json.data.length > 0) setSelectedStores([json.data[0].id])
+                // Only auto-select a seller store when the user is restricted to a single store.
+                // Never silently default multi-store users to stores[0] (e.g. Cosmetic Shop).
                 if (isStoreRestricted && json.data.length === 1) {
+                    setSelectedStores([json.data[0].id])
                     setStoreFilter(json.data[0].id)
                 }
             }
@@ -793,19 +1318,14 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     // Reactive watcher: automatically fetch category commission when category changes in edit/single form
     useEffect(() => {
         if (!categoryPath || !categoryPath.trim()) return
-        const key = categoryPath.trim()
-        if (categoryCommissions[key] !== undefined) return
+        ensureCategoryCommission(categoryPath)
+    }, [categoryPath, ensureCategoryCommission])
 
-        fetch(`/api/daraz/profit/category-commission?path=${encodeURIComponent(key)}`)
-            .then(r => r.json())
-            .then(json => {
-                if (json.success && json.commissionRate !== undefined) {
-                    setCategoryCommissions(prev => ({ ...prev, [key]: json.commissionRate }))
-                    if (json.otherFees) setActiveOtherFees(json.otherFees)
-                }
-            })
-            .catch(() => {})
-    }, [categoryPath, categoryCommissions])
+    // Reactive watcher: automatically fetch category commission when category changes in Quick Category Modal
+    useEffect(() => {
+        if (!categoryModalDraft || !editCatPath || !editCatPath.trim()) return
+        ensureCategoryCommission(editCatPath)
+    }, [categoryModalDraft, editCatPath, ensureCategoryCommission])
 
     // ── Prefilled data from Products Tab ─────────────────────────────────────
     useEffect(() => {
@@ -966,40 +1486,16 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         }))
     }
 
-    // Auto-filter dynamic attributes to keep ONLY required specifications
-    // Auto-fills empty required fields with sensible defaults (e.g. first option)
+    // Ensure brand always defaults to "No Brand" without wiping saved optional specs (like Model)
+    // or extra/legacy attributes that the user needs to view, edit, or delete.
     useEffect(() => {
         if (attributesSchema.length === 0) return
 
-        const requiredKeys = new Set(
-            attributesSchema
-                .filter(a => a.is_mandatory === 1 || a.is_mandatory === '1')
-                .map(a => a.name)
-        )
-
         setDynamicAttributes(prev => {
-            const filtered: Record<string, string> = { brand: 'No Brand' }
-
-            // 1. Keep existing values for required/system keys
-            Object.entries(prev).forEach(([key, val]) => {
-                if (requiredKeys.has(key) || key === 'brand' || key === 'warranty_type') {
-                    filtered[key] = val
-                }
-            })
-
-            // 2. Auto-fill any missing required fields
-            attributesSchema.forEach(attr => {
-                const isMandatory = attr.is_mandatory === 1 || attr.is_mandatory === '1'
-                if (isMandatory && !filtered[attr.name]) {
-                    if (attr.input_type === 'singleSelect' && attr.options && attr.options.length > 0) {
-                        filtered[attr.name] = attr.options[0].name
-                    } else {
-                        filtered[attr.name] = 'Standard'
-                    }
-                }
-            })
-
-            return filtered
+            if (prev.brand && String(prev.brand).trim()) {
+                return prev
+            }
+            return { ...prev, brand: 'No Brand' }
         })
     }, [attributesSchema])
 
@@ -1142,7 +1638,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         setCategoryModalDraft(draft)
         setEditCatId(draft.category_id || null)
         setEditCatPath(draft.category_path || '')
-        setEditAttributes(draft.attributes || {})
+        setEditAttributes({ ...(draft.attributes || {}) })
+        setEditDeletedAttrKeys([])
     }
 
     const handleSaveCategoryModal = async () => {
@@ -1156,19 +1653,34 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     id: categoryModalDraft.id,
                     category_id: editCatId,
                     category_path: editCatPath,
-                    attributes: editAttributes
+                    attributes: editAttributes,
+                    ...(editDeletedAttrKeys.length > 0 ? { deleted_attribute_keys: editDeletedAttrKeys } : {})
                 })
             })
             const json = await res.json()
             if (!res.ok || json.error) throw new Error(json.error || 'Failed to update category')
 
+            const fallbackAttrs: Record<string, any> = { ...(categoryModalDraft.attributes || {}), ...editAttributes }
+            editDeletedAttrKeys.forEach(k => { delete fallbackAttrs[k] })
+            const savedAttrs = json.data?.attributes || fallbackAttrs
+
             setDrafts(prev => prev.map(d => d.id === categoryModalDraft.id ? {
                 ...d,
                 category_id: editCatId || undefined,
                 category_path: editCatPath,
-                attributes: { ...(d.attributes || {}), ...editAttributes }
+                attributes: savedAttrs
             } : d))
+            if (viewModalDraft?.id === categoryModalDraft.id) {
+                setViewModalDraft(prev => prev ? {
+                    ...prev,
+                    category_id: editCatId || undefined,
+                    category_path: editCatPath,
+                    attributes: savedAttrs
+                } : null)
+            }
+            ensureCategoryCommission(editCatPath)
             setCategoryModalDraft(null)
+            setEditDeletedAttrKeys([])
         } catch (err: any) {
             alert('Failed to save category & specifications: ' + err.message)
         } finally {
@@ -1180,6 +1692,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         setPriceModalDraft(draft)
         setEditRegularPrice(draft.price !== undefined && draft.price !== null ? String(draft.price) : '')
         setEditSpecialPrice(draft.special_price !== undefined && draft.special_price !== null ? String(draft.special_price) : '')
+        ensureCategoryCommission(draft.category_path)
     }
 
     const handleSavePriceModal = async () => {
@@ -1350,44 +1863,13 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         }
     }
 
-    // ── Convert image file to genuine standard JPEG in browser ──────────────
-    const convertFileToJpeg = async (file: File): Promise<Blob> => {
-        if (file.type === 'image/jpeg' || file.type === 'image/jpg') {
-            return file
-        }
-        return new Promise((resolve) => {
-            const img = new Image()
-            const objectUrl = URL.createObjectURL(file)
-            img.onload = () => {
-                URL.revokeObjectURL(objectUrl)
-                const canvas = document.createElement('canvas')
-                canvas.width = img.naturalWidth || 800
-                canvas.height = img.naturalHeight || 800
-                const ctx = canvas.getContext('2d')
-                if (!ctx) return resolve(file)
-                // Fill clean white background for transparent PNG/WebP
-                ctx.fillStyle = '#ffffff'
-                ctx.fillRect(0, 0, canvas.width, canvas.height)
-                ctx.drawImage(img, 0, 0)
-                canvas.toBlob((blob) => {
-                    resolve(blob || file)
-                }, 'image/jpeg', 0.92)
-            }
-            img.onerror = () => {
-                URL.revokeObjectURL(objectUrl)
-                resolve(file)
-            }
-            img.src = objectUrl
-        })
-    }
-
-    // ── Supabase image upload ────────────────────────────────────────────────
+    // ── Compress (1200px max, 82% JPEG) & upload to Supabase Storage ─────────
     const uploadImageToSupabase = async (file: File): Promise<string> => {
-        const jpegBlob = await convertFileToJpeg(file)
+        const compressedBlob = await compressImageForUpload(file, { maxDimension: 1200, quality: 0.82 })
         const fileName = `${Date.now()}-${Math.random().toString(36).substring(7)}.jpg`
         const { error } = await supabase.storage
             .from('mobile-captures')
-            .upload(fileName, jpegBlob, { contentType: 'image/jpeg', upsert: false })
+            .upload(fileName, compressedBlob, { contentType: 'image/jpeg', upsert: false })
         if (error) throw new Error(error.message)
         const { data: { publicUrl } } = supabase.storage.from('mobile-captures').getPublicUrl(fileName)
         return publicUrl
@@ -1595,6 +2077,9 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     price: sellingPrice || null,
                     supplier_id: selectedSupplierId || null,
                     wholesale_price: wholesalePrice || null,
+                    campaign_price: campaignPrice || null,
+                    mega_campaign_price: megaCampaignPrice || null,
+                    mrp_price: mrpPrice || null,
                     status: 'draft'
                 })
             })
@@ -1612,14 +2097,18 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     }
 
     // ── Save/patch draft field ────────────────────────────────────────────────
-    const patchDraft = useCallback(async (fields: Partial<DraftListing>) => {
+    const patchDraft = useCallback(async (fields: Partial<DraftListing> & { deleted_attribute_keys?: string[] }) => {
         if (!editingDraftId) return
         try {
-            await fetch('/api/daraz/drafts', {
+            const res = await fetch('/api/daraz/drafts', {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ id: editingDraftId, ...fields })
             })
+            const json = await res.json().catch(() => null)
+            if (res.ok && json?.success && json.data) {
+                setDrafts(prev => prev.map(d => d.id === editingDraftId ? { ...d, ...json.data } : d))
+            }
         } catch (err) {
             console.error('Patch draft failed:', err)
         }
@@ -1749,6 +2238,30 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 ? 'pushed'
                 : (isReadyNow ? 'generated' : (existingDraftObj?.status || 'draft'))
 
+            const mergedDraftAttributes: Record<string, any> = {
+                ...(existingDraftObj?.attributes || {}),
+                ...(dynamicAttributes || {}),
+                descriptions_per_store: descriptionsPerStore,
+                highlights_per_store: cleanedHighlightsPerStore,
+                ...(hasVariants ? {
+                    has_variants: true,
+                    variant1_name: variant1Name,
+                    variant1_values: variant1Values,
+                    variant2_name: variant2Name,
+                    variant2_values: variant2Values,
+                    sku_rows: skuRows,
+                    variant_images: variantImages,
+                    add_variant_images: addVariantImages
+                } : {
+                    has_variants: false,
+                    color_family: singleColorFamily,
+                    size: singleSize
+                })
+            }
+            if (deletedAttrKeys.length > 0) {
+                deletedAttrKeys.forEach(k => { delete mergedDraftAttributes[k] })
+            }
+
             const draftPayload: any = {
                 raw_name: effectiveRawName,
                 product_link: singleProductLink.trim() || undefined,
@@ -1759,26 +2272,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 category_id: categoryId || null,
                 category_path: categoryPath || '',
                 images: images || [],
-                attributes: {
-                    ...(existingDraftObj?.attributes || {}),
-                    ...(dynamicAttributes || {}),
-                    descriptions_per_store: descriptionsPerStore,
-                    highlights_per_store: cleanedHighlightsPerStore,
-                    ...(hasVariants ? {
-                        has_variants: true,
-                        variant1_name: variant1Name,
-                        variant1_values: variant1Values,
-                        variant2_name: variant2Name,
-                        variant2_values: variant2Values,
-                        sku_rows: skuRows,
-                        variant_images: variantImages,
-                        add_variant_images: addVariantImages
-                    } : {
-                        has_variants: false,
-                        color_family: singleColorFamily,
-                        size: singleSize
-                    })
-                },
+                attributes: mergedDraftAttributes,
+                ...(deletedAttrKeys.length > 0 ? { deleted_attribute_keys: deletedAttrKeys } : {}),
                 target_stores: selectedStores || [],
                 price: (hasVariants && skuRows.length > 0) ? (Number(skuRows[0]?.price) || sellingPrice || null) : (sellingPrice || null),
                 special_price: (hasVariants && skuRows.length > 0) ? (Number(skuRows[0]?.specialPrice) || specialPrice || null) : (specialPrice || null),
@@ -1791,6 +2286,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 supplier_id: selectedSupplierId || null,
                 wholesale_price: wholesalePrice || null,
                 campaign_price: campaignPrice || null,
+                mega_campaign_price: megaCampaignPrice || null,
                 mrp_price: mrpPrice || null,
                 status: nextStatus
             }
@@ -1834,7 +2330,6 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     const handleAIGenerate = async () => {
         const hasImage = images.length > 0
         if (!rawName.trim() && !hasImage) return alert('Please enter a product name or upload an image first')
-        if (selectedStores.length === 0) return alert('Please select at least one seller account')
         setGenerating(true)
 
         // Mark draft as generating
@@ -1843,9 +2338,10 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         }
 
         try {
-            // Get store names for per-store title generation
-            const storeNames = selectedStores
-                .map(id => stores.find(s => s.id === id)?.seller_account || id)
+            // Get store names for per-store title generation (keep stores unassigned if none selected yet)
+            const storeNames = selectedStores.length > 0
+                ? selectedStores.map(id => stores.find(s => s.id === id)?.seller_account || id)
+                : ['Default Store']
 
             const effectiveName = rawName.trim() || 'Product from uploaded image'
 
@@ -1872,6 +2368,13 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
             // 1. Per-store titles, descriptions & highlights
             const { newTitles: newTitlesPerStore, newDescriptions: newDescriptionsPerStore, newHighlights: newHighlightsPerStore } =
                 mapAiPerStoreFields(data, selectedStores, rawName)
+            const aiFallbackTitle = (data.titles && typeof data.titles === 'object'
+                ? Object.values(data.titles).find(v => typeof v === 'string' && v.trim())
+                : null) as string | null
+            const resolvedPrimaryTitle = Object.values(newTitlesPerStore)[0] || aiFallbackTitle || rawName
+            if (selectedStores.length === 0 && resolvedPrimaryTitle) {
+                newTitlesPerStore['__manual__'] = resolvedPrimaryTitle
+            }
             setTitlesPerStore(newTitlesPerStore)
             setDescriptionsPerStore(newDescriptionsPerStore)
             setHighlightsPerStore(newHighlightsPerStore)
@@ -1920,12 +2423,13 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
             // ── Save generated content to DB ──────────────────────────────────
             if (editingDraftId) {
                 await patchDraft({
-                    title: Object.values(newTitlesPerStore)[0] || rawName,
+                    title: resolvedPrimaryTitle,
                     titles_per_store: newTitlesPerStore as any,
                     description: data.description || '',
                     highlights: data.highlights || [],
                     attributes: {
                         ...(data.attributes || {}),
+                        brand: 'No Brand',
                         descriptions_per_store: newDescriptionsPerStore,
                         highlights_per_store: newHighlightsPerStore
                     },
@@ -1953,14 +2457,10 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         const effectiveName = !isImageOnly ? draft.raw_name!.trim() : (hasImage ? 'Product from uploaded image' : '')
         if (!effectiveName && !hasImage) return alert('Product name or image is required')
 
-        let targetStores = draft.target_stores
-        if (!targetStores || targetStores.length === 0) {
-            if (stores.length > 0) {
-                targetStores = [stores[0].id]
-            } else {
-                return alert('No online store found. Please connect a Daraz store first.')
-            }
-        }
+        // Preserve existing target_stores — never silently default to stores[0] (e.g. Cosmetic Shop)
+        const targetStores = (draft.target_stores && draft.target_stores.length > 0)
+            ? draft.target_stores
+            : (isStoreRestricted && stores.length === 1 ? [stores[0].id] : [])
 
         setGeneratingId(draft.id)
         
@@ -1975,8 +2475,9 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         setDrafts(prev => prev.map(d => d.id === draft.id ? { ...d, status: 'generating' } : d))
 
         try {
-            const storeNames = targetStores
-                .map(id => stores.find(s => s.id === id)?.seller_account || id)
+            const storeNames = targetStores.length > 0
+                ? targetStores.map(id => stores.find(s => s.id === id)?.seller_account || id)
+                : ['Default Store']
 
             let targetCategoryPath = draft.category_path || ''
             if (!targetCategoryPath && effectiveName && !isImageOnly) {
@@ -1996,7 +2497,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     productName: effectiveName,
                     price: draft.price || 500,
                     imageUrl: draft.images?.[0] || null,
-                    storeNames: storeNames.length > 0 ? storeNames : ['Default Store'],
+                    storeNames,
                     categoryPath: targetCategoryPath || 'General',
                     model: aiModel
                 })
@@ -2007,7 +2508,13 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 const { newTitles: newTitlesPerStore, newDescriptions: newDescriptionsPerStore, newHighlights: newHighlightsPerStore } =
                     mapAiPerStoreFields(data, targetStores, effectiveName)
 
-                const finalTitle = Object.values(newTitlesPerStore)[0] || effectiveName
+                const aiFallbackTitle = (data.titles && typeof data.titles === 'object'
+                    ? Object.values(data.titles).find(v => typeof v === 'string' && v.trim())
+                    : null) as string | null
+                const finalTitle = Object.values(newTitlesPerStore)[0] || aiFallbackTitle || effectiveName
+                if (targetStores.length === 0 && finalTitle) {
+                    newTitlesPerStore['__manual__'] = finalTitle
+                }
 
                 let resolvedCatId = data.category_id || null
                 let resolvedCatPath = data.category_suggestion || ''
@@ -2082,10 +2589,11 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
             rawName: '',
             productLink: '',
             images: [],
-            targetStores: stores.length > 0 ? [stores[0].id] : [],
+            targetStores: (isStoreRestricted && stores.length === 1) ? [stores[0].id] : [],
             price: undefined,
             special_price: undefined,
             campaign_price: undefined,
+            mega_campaign_price: undefined,
             supplier_id: undefined,
             wholesale_price: undefined
         }])
@@ -2242,6 +2750,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     price: r.price || null,
                     special_price: r.special_price || null,
                     campaign_price: r.campaign_price || null,
+                    mega_campaign_price: r.mega_campaign_price || null,
                     mrp_price: r.mrp_price || null,
                     supplier_id: r.supplier_id || null,
                     wholesale_price: r.wholesale_price || null,
@@ -2257,9 +2766,9 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     // ── Bulk AI generation ────────────────────────────────────────────────────
     const handleBulkGenerateContent = async () => {
         const toGen = drafts.filter(
-            d => selectedDraftIds.has(d.id) && (d.status === 'draft' || d.status === 'failed')
+            d => selectedDraftIds.has(d.id) && (d.status === 'draft' || d.status === 'failed') && !isFlagged(d)
         )
-        if (toGen.length === 0) return alert('No selected drafts need AI generation (already ready or pushed)')
+        if (toGen.length === 0) return alert('No selected drafts need AI generation (flagged, already ready, or pushed items are skipped)')
         setBulkGenerating(true)
 
         let successCount = 0
@@ -2282,13 +2791,14 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 })
                 setDrafts(prev => prev.map(d => d.id === item.id ? { ...d, status: 'generating', error: undefined } : d))
 
-                let targetStores = item.target_stores
-                if (!targetStores || targetStores.length === 0) {
-                    targetStores = stores.length > 0 ? [stores[0].id] : []
-                }
+                // Preserve existing target_stores — never silently default to stores[0] (e.g. Cosmetic Shop)
+                const targetStores = (item.target_stores && item.target_stores.length > 0)
+                    ? item.target_stores
+                    : (isStoreRestricted && stores.length === 1 ? [stores[0].id] : [])
 
-                const storeNames = targetStores
-                    .map(id => stores.find(s => s.id === id)?.seller_account || id)
+                const storeNames = targetStores.length > 0
+                    ? targetStores.map(id => stores.find(s => s.id === id)?.seller_account || id)
+                    : ['Default Store']
 
                 let targetCategoryPath = item.category_path || ''
                 if (!targetCategoryPath && effectiveName && !isImageOnly) {
@@ -2308,7 +2818,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                         productName: effectiveName,
                         price: item.price || 500,
                         imageUrl: item.images?.[0] || null,
-                        storeNames: storeNames.length > 0 ? storeNames : ['Default Store'],
+                        storeNames,
                         categoryPath: targetCategoryPath || 'General',
                         model: aiModel
                     })
@@ -2322,7 +2832,13 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 const { newTitles: newTitlesPerStore, newDescriptions: newDescriptionsPerStore, newHighlights: newHighlightsPerStore } =
                     mapAiPerStoreFields(data, targetStores, effectiveName)
 
-                const finalTitle = Object.values(newTitlesPerStore)[0] || effectiveName
+                const aiFallbackTitle = (data.titles && typeof data.titles === 'object'
+                    ? Object.values(data.titles).find(v => typeof v === 'string' && v.trim())
+                    : null) as string | null
+                const finalTitle = Object.values(newTitlesPerStore)[0] || aiFallbackTitle || effectiveName
+                if (targetStores.length === 0 && finalTitle) {
+                    newTitlesPerStore['__manual__'] = finalTitle
+                }
 
                 let resolvedCatId = data.category_id || null
                 let resolvedCatPath = data.category_suggestion || ''
@@ -2446,6 +2962,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         setSelectedSupplierId(draft.supplier_id || '')
         setWholesalePrice(draft.wholesale_price || undefined)
         setCampaignPrice(draft.campaign_price || (draft as any).attributes?.campaign_price || undefined)
+        setMegaCampaignPrice(draft.mega_campaign_price || (draft as any).attributes?.mega_campaign_price || undefined)
         setMrpPrice(draft.mrp_price || (draft as any).attributes?.mrp_price || undefined)
         
         // Helper to normalize per-store maps that may be keyed by store name instead of store UUID
@@ -2472,10 +2989,11 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         }
 
         // Populate titles per store from draft.titles_per_store and draft.title fallback
+        // Never silently pre-assign stores[0] when draft has no target_stores yet.
         const initialTitles: Record<string, string> = normalizePerStoreMap(draft.titles_per_store)
         const targetStores = draft.target_stores && draft.target_stores.length > 0
             ? draft.target_stores
-            : (stores.length > 0 ? [stores[0].id] : [])
+            : []
 
         if (draft.title) {
             targetStores.forEach(sId => {
@@ -2495,8 +3013,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         setImages(draft.images || [])
         setDescription(draft.description || '')
         setHighlights(draft.highlights && draft.highlights.length > 0 ? draft.highlights : [''])
-        setDynamicAttributes(draft.attributes || {})
-        setSelectedStores(draft.target_stores || [])
+        setDynamicAttributes({ ...(draft.attributes || {}) })
+        setDeletedAttrKeys([])
         const draftSpecialPrice = draft.special_price || (draft.price && draft.price > 200 ? draft.price - 200 : undefined)
         setSellingPrice(draft.price || 0)
         setSpecialPrice(draftSpecialPrice)
@@ -2541,6 +3059,9 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         setSelectedSupplierId('')
         setWholesalePrice(undefined)
         setCampaignPrice(undefined)
+        setMegaCampaignPrice(undefined)
+        setMrpPrice(undefined)
+        setDeletedAttrKeys([])
         if (onClearPrefilled) onClearPrefilled()
         fetchDrafts()
     }
@@ -2618,6 +3139,17 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     }
 
     const pushSingleDraft = async (draft: DraftListing): Promise<{ success: boolean; summary?: string; error?: string }> => {
+        if (!draft.target_stores || draft.target_stores.length === 0) {
+            const errMsg = 'Please select at least one Seller Account before pushing to Daraz'
+            await fetch('/api/daraz/drafts', {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: draft.id, status: 'failed', error: errMsg })
+            })
+            setDrafts(prev => prev.map(d => d.id === draft.id ? { ...d, status: 'failed', error: errMsg } : d))
+            return { success: false, error: errMsg }
+        }
+
         let categoryId = draft.category_id
         let categoryPath = draft.category_path
         const primaryTitle = Object.values(draft.titles_per_store || {})[0] || draft.title || draft.raw_name
@@ -2679,6 +3211,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     wholesale_price: draft.wholesale_price || undefined,
                     sales_price: draft.special_price || undefined,
                     campaign_price: draft.campaign_price || (draft as any).attributes?.campaign_price || undefined,
+                    mega_campaign_price: draft.mega_campaign_price || (draft as any).attributes?.mega_campaign_price || undefined,
+                    megaCampaignPrice: draft.mega_campaign_price || (draft as any).attributes?.mega_campaign_price || undefined,
                     mrp_price: draft.mrp_price || (draft as any).attributes?.mrp_price || mrpPrice || undefined,
                     mrpPrice: draft.mrp_price || (draft as any).attributes?.mrp_price || mrpPrice || undefined,
                     skus: (draft.attributes?.has_variants && Array.isArray(draft.attributes?.sku_rows) && draft.attributes.sku_rows.length > 0)
@@ -2724,12 +3258,47 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     errorSummary = result.results.filter((r: any) => !r.success).map((r: any) => `${r.sellerAccount}: ${r.error}`).join('; ')
                 }
 
+                // If push succeeded completely, swap Supabase image URLs on the draft to permanent Daraz CDN URLs
+                // so PATCH /api/daraz/drafts automatically cleans up the old copies from `mobile-captures`.
+                const patchBody: Record<string, any> = {
+                    id: draft.id,
+                    status: targetStatus,
+                    error: errorSummary || null
+                }
+                let nextImagesForState = draft.images
+                if (!anyFailed && Array.isArray(result.migratedImages) && result.migratedImages.length > 0) {
+                    const urlMap: Record<string, string> = result.migratedImageMap || {}
+                    const swapStr = (s?: string) => {
+                        if (!s) return s
+                        let out = s
+                        for (const [oldU, newU] of Object.entries(urlMap)) {
+                            if (oldU && newU && out.includes(oldU)) out = out.split(oldU).join(newU)
+                        }
+                        return out
+                    }
+                    patchBody.images = result.migratedImages
+                    nextImagesForState = result.migratedImages
+                    if (draft.description) {
+                        patchBody.description = swapStr(draft.description)
+                    }
+                    if (draft.attributes?.descriptions_per_store && typeof draft.attributes.descriptions_per_store === 'object') {
+                        const swappedDescPerStore: Record<string, string> = {}
+                        for (const [k, v] of Object.entries(draft.attributes.descriptions_per_store)) {
+                            swappedDescPerStore[k] = typeof v === 'string' ? (swapStr(v) || v) : (v as string)
+                        }
+                        patchBody.attributes = {
+                            ...(draft.attributes || {}),
+                            descriptions_per_store: swappedDescPerStore
+                        }
+                    }
+                }
+
                 await fetch('/api/daraz/drafts', {
                     method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ id: draft.id, status: targetStatus, error: errorSummary || null })
+                    body: JSON.stringify(patchBody)
                 })
-                setDrafts(prev => prev.map(d => d.id === draft.id ? { ...d, status: targetStatus, category_id: categoryId, category_path: categoryPath, error: errorSummary || undefined } : d))
+                setDrafts(prev => prev.map(d => d.id === draft.id ? { ...d, images: nextImagesForState, status: targetStatus, category_id: categoryId, category_path: categoryPath, error: errorSummary || undefined } : d))
                 const summary = result.results.map((r: any) => `${r.sellerAccount}: ${r.success ? '✅ Success' : `❌ ${r.error}`}`).join('\n')
                 return { success: !anyFailed, summary }
             } else {
@@ -2756,8 +3325,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
     }
 
     const handleBulkPush = async () => {
-        const toPush = drafts.filter(d => selectedDraftIds.has(d.id) && d.status === 'generated')
-        if (toPush.length === 0) return alert('No selected products are ready to push (pushed or draft status will be skipped)')
+        const toPush = drafts.filter(d => selectedDraftIds.has(d.id) && d.status === 'generated' && !isFlagged(d))
+        if (toPush.length === 0) return alert('No selected products are ready to push (flagged, pushed, or draft items will be skipped)')
         if (!confirm(`Push all ${toPush.length} selected ready products to Daraz?`)) return
 
         setBulkPushing(true)
@@ -2878,6 +3447,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     wholesale_price: wholesalePrice || undefined,
                     sales_price: specialPrice || undefined,
                     campaign_price: campaignPrice || undefined,
+                    mega_campaign_price: megaCampaignPrice || undefined,
+                    megaCampaignPrice: megaCampaignPrice || undefined,
                     mrp_price: mrpPrice || undefined,
                     mrpPrice: mrpPrice || undefined,
                     skus: finalSkus,
@@ -2905,6 +3476,27 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 alert(`Push Completed!\n\n${summary}`)
 
                 if (editingDraftId) {
+                    const urlMap: Record<string, string> = (!anyFailed && result.migratedImageMap) ? result.migratedImageMap : {}
+                    const swapStr = (s: string) => {
+                        let out = s
+                        for (const [oldU, newU] of Object.entries(urlMap)) {
+                            if (oldU && newU && out.includes(oldU)) out = out.split(oldU).join(newU)
+                        }
+                        return out
+                    }
+                    const nextDraftImages = (!anyFailed && Array.isArray(result.migratedImages) && result.migratedImages.length > 0)
+                        ? result.migratedImages
+                        : images
+                    const nextDescription = Object.keys(urlMap).length > 0 ? swapStr(description) : description
+                    const nextAttrs: Record<string, any> = { ...submissionAttributes }
+                    if (Object.keys(urlMap).length > 0 && descriptionsPerStore && typeof descriptionsPerStore === 'object') {
+                        const swappedDescPerStore: Record<string, string> = {}
+                        for (const [k, v] of Object.entries(descriptionsPerStore)) {
+                            swappedDescPerStore[k] = typeof v === 'string' ? swapStr(v) : v
+                        }
+                        nextAttrs.descriptions_per_store = swappedDescPerStore
+                    }
+
                     await fetch('/api/daraz/drafts', {
                         method: 'PATCH',
                         headers: { 'Content-Type': 'application/json' },
@@ -2913,14 +3505,19 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                             product_link: singleProductLink.trim() || undefined,
                             status: targetStatus,
                             error: errorSummary,
+                            images: nextDraftImages,
                             titles_per_store: titlesPerStore,
-                            description,
+                            description: nextDescription,
                             highlights: validHighlights,
-                            attributes: submissionAttributes,
+                            attributes: nextAttrs,
+                            ...(deletedAttrKeys.length > 0 ? { deleted_attribute_keys: deletedAttrKeys } : {}),
                             price: Number(sellingPrice) || null,
                             special_price: specialPrice ? Number(specialPrice) : null,
                             special_price_from: specialPrice ? specialPriceFrom : null,
                             special_price_to: specialPrice ? specialPriceTo : null,
+                            campaign_price: campaignPrice || null,
+                            mega_campaign_price: megaCampaignPrice || null,
+                            mrp_price: mrpPrice || null,
                             weight,
                             pkg_length: length,
                             pkg_width: width,
@@ -2999,6 +3596,15 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
 
         const classification = draft ? getDraftClassification(draft) : (status === 'generated' ? 'ready' : 'pending')
 
+        if (draft && isFlagged(draft)) {
+            return (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-50 text-rose-700 dark:bg-rose-950/30 dark:text-rose-300 border border-rose-200 dark:border-rose-800/50">
+                    <Flag size={10} className="shrink-0 text-rose-600 dark:text-rose-400" />
+                    Flagged
+                </span>
+            )
+        }
+
         if (draft && isQcPassed(draft)) {
             return (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-teal-50 text-teal-700 dark:bg-teal-950/30 dark:text-teal-300 border border-teal-200 dark:border-teal-800/50">
@@ -3049,6 +3655,302 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
         )
     }
 
+    // ── Shared Settings Popup Modal ("Price Set" Compartment) ────────────────
+    const renderPriceSettingsModal = () => {
+        if (!priceSettingsModalOpen) return null
+
+        const previewSalesProfit = Math.min(500, Math.max(0, Number(draftSalesProfitPct === '' ? 0 : draftSalesProfitPct) || 0))
+        const previewCampDisc = Math.min(95, Math.max(0, Number(draftCampaignDiscountPct === '' ? 0 : draftCampaignDiscountPct) || 0))
+        const previewMegaDisc = Math.min(95, Math.max(0, Number(draftMegaCampaignDiscountPct === '' ? 0 : draftMegaCampaignDiscountPct) || 0))
+
+        // Live preview with Rs. 100 wholesale, 20% total % comm, plus active handling & fixed fees
+        const sampleWholesale = 100
+        const effectivePreviewFees = activeOtherFees.length > 0 ? activeOtherFees : DEFAULT_OTHER_FEES
+        const activePreviewPct = effectivePreviewFees
+            .filter(f => f.is_active && f.type === 'percentage')
+            .reduce((sum, f) => sum + (f.apply_vat ? f.rate * 1.13 : f.rate), 0)
+        // Reverse-solve raw category rate so total variable % equals ~20% for the sample
+        const sampleRawComm = Math.max(0, (20 - activePreviewPct) / 1.13)
+        const sampleTarget = calculateExactTargetProfitPrice({
+            purchasingPrice: sampleWholesale,
+            targetProfitPercent: previewSalesProfit,
+            categoryCommissionRate: sampleRawComm,
+            otherFees: effectivePreviewFees
+        })
+        const sampleFixedFees = sampleTarget?.totalFixedFeesAmount ?? 0
+        const sampleSalesExact = sampleTarget ? sampleTarget.exactPrice : ((sampleWholesale * (1 + previewSalesProfit / 100)) / 0.8)
+        const sampleSales = ceilToFive(sampleSalesExact)
+        const sampleCampExact = sampleSales * (1 - previewCampDisc / 100)
+        const sampleCamp = roundToFive(sampleCampExact)
+        const sampleMegaExact = sampleCamp * (1 - previewMegaDisc / 100)
+        const sampleMega = roundToFive(sampleMegaExact)
+
+        return (
+            <div
+                className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+                onClick={() => !savingPriceSettings && setPriceSettingsModalOpen(false)}
+            >
+                <div
+                    className="bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-xl shadow-2xl max-w-md w-full flex flex-col overflow-hidden"
+                    onClick={(e) => e.stopPropagation()}
+                >
+                    {/* Header */}
+                    <div className="flex items-center justify-between px-5 py-4 border-b border-gray-200 dark:border-zinc-800 bg-gray-50/60 dark:bg-zinc-900">
+                        <div className="flex items-center gap-2.5">
+                            <div className="w-8 h-8 rounded-lg bg-orange-100 dark:bg-orange-950/50 text-orange-600 dark:text-orange-400 flex items-center justify-center shrink-0">
+                                <Settings size={16} />
+                            </div>
+                            <div>
+                                <h3 className="text-sm font-bold text-gray-900 dark:text-zinc-100">
+                                    New Listing Settings
+                                </h3>
+                                <p className="text-[11px] text-gray-500 dark:text-zinc-400">
+                                    Configure automatic suggested price rules
+                                </p>
+                            </div>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => !savingPriceSettings && setPriceSettingsModalOpen(false)}
+                            className="p-1.5 text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 rounded-md transition-colors cursor-pointer"
+                        >
+                            <X size={16} />
+                        </button>
+                    </div>
+
+                    {/* Body */}
+                    <div className="p-5 space-y-4 overflow-y-auto max-h-[75vh]">
+                        {/* Compartment: Price Set */}
+                        <div className="rounded-xl border border-gray-200 dark:border-zinc-800 bg-gray-50/50 dark:bg-zinc-850/40 p-4 space-y-4">
+                            <div className="flex items-center justify-between border-b border-gray-200/80 dark:border-zinc-800 pb-2.5">
+                                <div className="flex items-center gap-2">
+                                    <span className="w-2 h-2 rounded-full bg-orange-500" />
+                                    <h4 className="text-xs font-bold uppercase tracking-wider text-gray-800 dark:text-zinc-100">
+                                        Price Set
+                                    </h4>
+                                </div>
+                                <span className="text-[10px] text-gray-400 dark:text-zinc-500 font-medium">
+                                    Rounded to figure of 5
+                                </span>
+                            </div>
+
+                            {/* 1. Sales Price Profit % */}
+                            <div className="space-y-1">
+                                <div className="flex items-center justify-between">
+                                    <label className="text-xs font-semibold text-gray-700 dark:text-zinc-200">
+                                        Sales Price
+                                    </label>
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-900/50">
+                                        Profit % on Wholesale
+                                    </span>
+                                </div>
+                                <div className="relative">
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        max="500"
+                                        step="0.5"
+                                        value={draftSalesProfitPct}
+                                        onChange={(e) => setDraftSalesProfitPct(e.target.value)}
+                                        placeholder="20"
+                                        className="w-full h-9 pl-3 pr-8 text-xs font-semibold bg-white dark:bg-zinc-900 border border-gray-300 dark:border-zinc-700 rounded-lg text-gray-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-orange-500/30 focus:border-orange-500"
+                                    />
+                                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-gray-400">%</span>
+                                </div>
+                                <p className="text-[10px] text-gray-500 dark:text-zinc-400">
+                                    Formula: (Wholesale × (1 + Profit%) + Handling &amp; Fixed Fees) / (1 − % Comm) → rounded up to 5
+                                </p>
+                            </div>
+
+                            {/* 2. Campaign Price Discount % */}
+                            <div className="space-y-1">
+                                <div className="flex items-center justify-between">
+                                    <label className="text-xs font-semibold text-gray-700 dark:text-zinc-200">
+                                        Campaign Price
+                                    </label>
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 dark:bg-purple-950/40 dark:text-purple-300 border border-purple-200/70 dark:border-purple-900/50">
+                                        Discount % on Sales Price
+                                    </span>
+                                </div>
+                                <div className="relative">
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        max="95"
+                                        step="0.5"
+                                        value={draftCampaignDiscountPct}
+                                        onChange={(e) => setDraftCampaignDiscountPct(e.target.value)}
+                                        placeholder="5"
+                                        className="w-full h-9 pl-3 pr-8 text-xs font-semibold bg-white dark:bg-zinc-900 border border-gray-300 dark:border-zinc-700 rounded-lg text-gray-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-purple-500/30 focus:border-purple-500"
+                                    />
+                                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-gray-400">%</span>
+                                </div>
+                                <p className="text-[10px] text-gray-500 dark:text-zinc-400">
+                                    Formula: Suggested Sales Price − Discount% (rounded to 5)
+                                </p>
+                            </div>
+
+                            {/* 3. M Campaign Price Discount % */}
+                            <div className="space-y-1">
+                                <div className="flex items-center justify-between">
+                                    <label className="text-xs font-semibold text-gray-700 dark:text-zinc-200">
+                                        M Campaign Price
+                                    </label>
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300 border border-rose-200/70 dark:border-rose-900/50">
+                                        Discount % on Campaign Price
+                                    </span>
+                                </div>
+                                <div className="relative">
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        max="95"
+                                        step="0.5"
+                                        value={draftMegaCampaignDiscountPct}
+                                        onChange={(e) => setDraftMegaCampaignDiscountPct(e.target.value)}
+                                        placeholder="5"
+                                        className="w-full h-9 pl-3 pr-8 text-xs font-semibold bg-white dark:bg-zinc-900 border border-gray-300 dark:border-zinc-700 rounded-lg text-gray-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-500"
+                                    />
+                                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-gray-400">%</span>
+                                </div>
+                                <p className="text-[10px] text-gray-500 dark:text-zinc-400">
+                                    Formula: Suggested Campaign Price − Discount% (rounded to 5)
+                                </p>
+                            </div>
+
+                            {/* Live Example Preview */}
+                            <div className="rounded-lg bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 p-3 space-y-1.5">
+                                <div className="text-[10px] font-bold uppercase tracking-wider text-gray-500 dark:text-zinc-400">
+                                    Live Example (Wholesale Rs. 100 • 20% Comm{sampleFixedFees > 0 ? ` + Rs. ${sampleFixedFees} Fees` : ''})
+                                </div>
+                                <div className="grid grid-cols-3 gap-2 text-center pt-1">
+                                    <div className="rounded-md bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/40 p-2">
+                                        <div className="text-[10px] text-amber-700 dark:text-amber-300 font-medium">Sales (+{previewSalesProfit}%)</div>
+                                        <div className="text-xs font-bold text-amber-800 dark:text-amber-200 tabular-nums mt-0.5">Rs. {sampleSales}</div>
+                                        <div className="text-[9px] text-amber-600/80 dark:text-amber-400/80 tabular-nums">({sampleSalesExact.toFixed(1)})</div>
+                                    </div>
+                                    <div className="rounded-md bg-purple-50/80 dark:bg-purple-950/30 border border-purple-200/70 dark:border-purple-800/40 p-2">
+                                        <div className="text-[10px] text-purple-700 dark:text-purple-300 font-medium">Campaign (-{previewCampDisc}%)</div>
+                                        <div className="text-xs font-bold text-purple-800 dark:text-purple-200 tabular-nums mt-0.5">Rs. {sampleCamp}</div>
+                                        <div className="text-[9px] text-purple-600/80 dark:text-purple-400/80 tabular-nums">({sampleCampExact.toFixed(1)})</div>
+                                    </div>
+                                    <div className="rounded-md bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200/70 dark:border-rose-800/40 p-2">
+                                        <div className="text-[10px] text-rose-700 dark:text-rose-300 font-medium">M Camp (-{previewMegaDisc}%)</div>
+                                        <div className="text-xs font-bold text-rose-800 dark:text-rose-200 tabular-nums mt-0.5">Rs. {sampleMega}</div>
+                                        <div className="text-[9px] text-rose-600/80 dark:text-rose-400/80 tabular-nums">({sampleMegaExact.toFixed(1)})</div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Compartment 2: Storage Cleanup (Supabase mobile-captures) */}
+                        <div className="rounded-xl border border-gray-200 dark:border-zinc-800 bg-gray-50/50 dark:bg-zinc-850/40 p-4 space-y-3">
+                            <div className="flex items-center justify-between border-b border-gray-200/80 dark:border-zinc-800 pb-2">
+                                <div className="flex items-center gap-2">
+                                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                                    <h4 className="text-xs font-bold uppercase tracking-wider text-gray-800 dark:text-zinc-100">
+                                        Storage Cleanup
+                                    </h4>
+                                </div>
+                                <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                    Auto-compress 1200px ON
+                                </span>
+                            </div>
+
+                            <p className="text-[11px] text-gray-500 dark:text-zinc-400 leading-relaxed">
+                                New uploads compress automatically and pushed/deleted listing images auto-clean. Scan below to safely remove older unused files in <code className="text-[10px] px-1 py-0.5 rounded bg-gray-200/70 dark:bg-zinc-800">mobile-captures</code>.
+                            </p>
+
+                            {storageScanReport && (
+                                <div className="grid grid-cols-3 gap-2 text-center">
+                                    <div className="rounded-md bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 p-2">
+                                        <div className="text-[10px] text-gray-500 dark:text-zinc-400">Total Files</div>
+                                        <div className="text-xs font-bold text-gray-900 dark:text-zinc-100 tabular-nums mt-0.5">{storageScanReport.totalFiles}</div>
+                                        <div className="text-[9px] text-gray-400 tabular-nums">{formatBytes(storageScanReport.totalBytes)}</div>
+                                    </div>
+                                    <div className="rounded-md bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 p-2">
+                                        <div className="text-[10px] text-emerald-600 dark:text-emerald-400">In Use</div>
+                                        <div className="text-xs font-bold text-emerald-700 dark:text-emerald-300 tabular-nums mt-0.5">{storageScanReport.inUseCount}</div>
+                                        <div className="text-[9px] text-gray-400">Protected</div>
+                                    </div>
+                                    <div className="rounded-md bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/50 p-2">
+                                        <div className="text-[10px] text-amber-700 dark:text-amber-300">Unused</div>
+                                        <div className="text-xs font-bold text-amber-800 dark:text-amber-200 tabular-nums mt-0.5">{storageScanReport.unusedCount}</div>
+                                        <div className="text-[9px] text-amber-600/80 dark:text-amber-400/80 tabular-nums">{formatBytes(storageScanReport.unusedBytes)}</div>
+                                    </div>
+                                </div>
+                            )}
+
+                            {storageCleanupMsg && (
+                                <p className={`text-[11px] font-medium ${storageCleanupMsg.startsWith('Error:') ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                                    {storageCleanupMsg}
+                                </p>
+                            )}
+
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    disabled={scanningStorage || cleaningStorage}
+                                    onClick={handleScanStorage}
+                                    className="flex-1 h-8 px-3 rounded-lg border border-gray-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-gray-100 dark:hover:bg-zinc-800 text-xs font-semibold text-gray-700 dark:text-zinc-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                    {scanningStorage ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                                    {scanningStorage ? 'Scanning...' : 'Scan Unused Files'}
+                                </button>
+                                {storageScanReport && storageScanReport.unusedCount > 0 && (
+                                    <button
+                                        type="button"
+                                        disabled={cleaningStorage || scanningStorage}
+                                        onClick={handleRunStorageCleanup}
+                                        className="flex-1 h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+                                    >
+                                        {cleaningStorage ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
+                                        {cleaningStorage ? 'Cleaning...' : `Clean ${storageScanReport.unusedCount} Files`}
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Footer */}
+                    <div className="flex items-center justify-between gap-2 px-5 py-3 border-t border-gray-200 dark:border-zinc-800 bg-gray-50 dark:bg-zinc-900/60">
+                        <button
+                            type="button"
+                            disabled={savingPriceSettings}
+                            onClick={() => {
+                                setDraftSalesProfitPct(String(DEFAULT_LISTING_PRICE_SETTINGS.salesProfitPercent))
+                                setDraftCampaignDiscountPct(String(DEFAULT_LISTING_PRICE_SETTINGS.campaignDiscountPercent))
+                                setDraftMegaCampaignDiscountPct(String(DEFAULT_LISTING_PRICE_SETTINGS.megaCampaignDiscountPercent))
+                            }}
+                            className="text-[11px] font-medium text-gray-500 hover:text-orange-600 dark:text-zinc-400 dark:hover:text-orange-400 hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                            Reset Defaults
+                        </button>
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={() => setPriceSettingsModalOpen(false)}
+                                disabled={savingPriceSettings}
+                                className="px-3.5 py-1.5 text-xs font-semibold text-gray-700 dark:text-zinc-300 hover:bg-gray-200 dark:hover:bg-zinc-800 rounded-md transition-colors cursor-pointer"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                onClick={handleSavePriceSettings}
+                                disabled={savingPriceSettings}
+                                className="px-4 py-1.5 text-xs font-semibold bg-orange-600 hover:bg-orange-700 text-white rounded-md flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-50 cursor-pointer"
+                            >
+                                {savingPriceSettings ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                                Save Settings
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        )
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
     // VIEW 1: DRAFTS LIST
     // ═══════════════════════════════════════════════════════════════════════
@@ -3062,36 +3964,56 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     </div>
                 )}
                 {/* Compact Status Overview Strip */}
-                <div className="bg-white dark:bg-zinc-900 border border-slate-200/90 dark:border-zinc-800 rounded-xl p-1.5 flex items-center gap-1 overflow-x-auto scrollbar-none">
-                    {statusTabs.map(tab => {
-                        const isSelected = statusFilter === tab.value
-                        return (
-                            <button
-                                key={tab.value}
-                                type="button"
-                                onClick={() => {
-                                    setStatusFilter(tab.value)
-                                    setCurrentPage(1)
-                                }}
-                                className={`h-8 px-3 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                                    isSelected
-                                        ? 'bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-2xs'
-                                        : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-100/80 dark:hover:bg-zinc-800/80 hover:text-slate-900 dark:hover:text-zinc-100'
-                                }`}
-                            >
-                                <span>{tab.value === 'all' ? 'All Products' : tab.label}</span>
-                                <span
-                                    className={`px-1.5 py-0.5 rounded-md text-[11px] font-semibold tabular-nums ${
+                <div className="bg-white dark:bg-zinc-900 border border-slate-200/90 dark:border-zinc-800 rounded-xl p-1.5 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1 overflow-x-auto scrollbar-none">
+                        {statusTabs.map(tab => {
+                            const isSelected = statusFilter === tab.value
+                            const isFlaggedTab = tab.value === 'flagged'
+                            return (
+                                <button
+                                    key={tab.value}
+                                    type="button"
+                                    onClick={() => {
+                                        setStatusFilter(tab.value)
+                                        setCurrentPage(1)
+                                    }}
+                                    className={`h-8 px-3 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                                         isSelected
-                                            ? 'bg-white/15 text-white dark:bg-zinc-900/15 dark:text-zinc-900'
-                                            : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400'
+                                            ? isFlaggedTab
+                                                ? 'bg-rose-600 text-white shadow-2xs'
+                                                : 'bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-2xs'
+                                            : isFlaggedTab && tab.count > 0
+                                                ? 'text-rose-700 dark:text-rose-300 bg-rose-50/80 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/50'
+                                                : 'text-slate-600 dark:text-zinc-400 hover:bg-slate-100/80 dark:hover:bg-zinc-800/80 hover:text-slate-900 dark:hover:text-zinc-100'
                                     }`}
                                 >
-                                    {tab.count}
-                                </span>
-                            </button>
-                        )
-                    })}
+                                    {isFlaggedTab && <Flag size={11} className="shrink-0" />}
+                                    <span>{tab.value === 'all' ? 'All Products' : tab.label}</span>
+                                    <span
+                                        className={`px-1.5 py-0.5 rounded-md text-[11px] font-semibold tabular-nums ${
+                                            isSelected
+                                                ? isFlaggedTab
+                                                    ? 'bg-white/20 text-white'
+                                                    : 'bg-white/15 text-white dark:bg-zinc-900/15 dark:text-zinc-900'
+                                                : isFlaggedTab && tab.count > 0
+                                                    ? 'bg-rose-200/70 dark:bg-rose-900/60 text-rose-800 dark:text-rose-200'
+                                                    : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400'
+                                        }`}
+                                    >
+                                        {tab.count}
+                                    </span>
+                                </button>
+                            )
+                        })}
+                    </div>
+                    <button
+                        type="button"
+                        onClick={handleOpenPriceSettingsModal}
+                        className="shrink-0 h-8 w-8 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50/80 dark:bg-zinc-800/80 hover:bg-orange-50 hover:border-orange-300 hover:text-orange-600 dark:hover:bg-orange-950/30 dark:hover:text-orange-400 text-slate-600 dark:text-zinc-300 flex items-center justify-center transition-colors cursor-pointer"
+                        title={`Price Set Settings (Sales: +${priceSettings.salesProfitPercent}% profit, Campaign: -${priceSettings.campaignDiscountPercent}%, M Campaign: -${priceSettings.megaCampaignDiscountPercent}%)`}
+                    >
+                        <Settings size={15} />
+                    </button>
                 </div>
 
                 {/* Search, Filter & Primary Action Bar */}
@@ -3195,9 +4117,10 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                             setRawName(''); setTitlesPerStore({}); setImages([])
                                             setDescription(''); setHighlights(['']); setCategoryId(null)
                                             setCategoryPath(''); setSellingPrice(0); setSpecialPrice(undefined)
-                                            setSelectedSupplierId(''); setWholesalePrice(undefined); setCampaignPrice(undefined)
+                                            setSelectedSupplierId(''); setWholesalePrice(undefined); setCampaignPrice(undefined); setMegaCampaignPrice(undefined); setMrpPrice(undefined)
                                             setSpecialPriceFrom(today()); setSpecialPriceTo(fiveYearsFromNow())
-                                            setDynamicAttributes({}); setAiCategorySuggestion(null)
+                                            setDynamicAttributes({}); setDeletedAttrKeys([]); setAiCategorySuggestion(null)
+                                            setSelectedStores(isStoreRestricted && stores.length === 1 ? [stores[0].id] : [])
                                             setViewMode('add-single'); setIsAddMenuOpen(false)
                                         }}
                                         className="w-full text-left px-3 py-2.5 hover:bg-orange-50 dark:hover:bg-orange-950/30 text-gray-800 dark:text-zinc-200 rounded-lg font-medium flex items-center gap-2.5 transition-colors cursor-pointer"
@@ -3232,8 +4155,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 {/* Bulk action bar */}
                 {(() => {
                     const selectedDraftsList = drafts.filter(d => selectedDraftIds.has(d.id));
-                    const readyToPushCount = selectedDraftsList.filter(d => d.status === 'generated').length;
-                    const draftsToGenerateCount = selectedDraftsList.filter(d => d.status === 'draft' || d.status === 'failed').length;
+                    const readyToPushCount = selectedDraftsList.filter(d => d.status === 'generated' && !isFlagged(d)).length;
+                    const draftsToGenerateCount = selectedDraftsList.filter(d => (d.status === 'draft' || d.status === 'failed') && !isFlagged(d)).length;
 
                     return selectedDraftIds.size > 0 && (
                         <div className="rounded-xl p-3 bg-amber-50/70 dark:bg-amber-950/10 border border-amber-200/50 flex justify-between items-center shadow-sm">
@@ -3284,16 +4207,21 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                 const classification = getDraftClassification(draft)
                                 if (statusFilter === 'pushed') {
                                     if (draft.status !== 'pushed' && classification !== 'pushed') return false
-                                } else if (statusFilter === 'qc_pass') {
-                                    if (!isQcPassed(draft) || draft.status === 'pushed') return false
-                                } else if (statusFilter === 'ready') {
-                                    if ((draft.status !== 'generated' && classification !== 'ready') || isQcPassed(draft)) return false
-                                } else if (statusFilter === 'image_only') {
-                                    if (classification !== 'image_only') return false
-                                } else if (statusFilter === 'link_only') {
-                                    if (classification !== 'link_only') return false
-                                } else if (statusFilter === 'pending') {
-                                    if (classification !== 'pending' && classification !== 'name_only' && classification !== 'image_only' && classification !== 'link_only') return false
+                                } else if (statusFilter === 'flagged') {
+                                    if (!isFlagged(draft)) return false
+                                } else {
+                                    if (isFlagged(draft)) return false
+                                    if (statusFilter === 'qc_pass') {
+                                        if (!isQcPassed(draft) || draft.status === 'pushed') return false
+                                    } else if (statusFilter === 'ready') {
+                                        if ((draft.status !== 'generated' && classification !== 'ready') || isQcPassed(draft)) return false
+                                    } else if (statusFilter === 'image_only') {
+                                        if (classification !== 'image_only') return false
+                                    } else if (statusFilter === 'link_only') {
+                                        if (classification !== 'link_only') return false
+                                    } else if (statusFilter === 'pending') {
+                                        if (classification !== 'pending' && classification !== 'name_only' && classification !== 'image_only' && classification !== 'link_only') return false
+                                    }
                                 }
                             }
 
@@ -3669,34 +4597,67 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                                 {(() => {
                                                                     const effectiveSelling = draft.special_price || draft.price
                                                                     const profitInfo = computeProfitInfo(draft.category_path, effectiveSelling, draft.wholesale_price)
-                                                                    if (!profitInfo) return null
+                                                                    const suggestedInfo = isDraftReadyToPublish(draft)
+                                                                        ? computeSuggestedPriceInfo(draft.category_path, draft.wholesale_price)
+                                                                        : null
 
-                                                                    if (profitInfo.hasWholesale) {
-                                                                        return (
-                                                                            <div className="mt-0.5 text-right tabular-nums" title={`Category commission ~${profitInfo.commRate}% + Daraz fees deducted. Net Payout: NPR ${profitInfo.receivableAmount}`}>
-                                                                                <span className={`text-[11px] font-medium ${
-                                                                                    profitInfo.isPositive
-                                                                                        ? 'text-emerald-600 dark:text-emerald-400'
-                                                                                        : 'text-rose-600 dark:text-rose-400'
-                                                                                }`}>
-                                                                                    {profitInfo.isPositive ? '+' : ''}Rs. {profitInfo.profit} profit
-                                                                                </span>
-                                                                            </div>
-                                                                        )
-                                                                    }
+                                                                    if (!profitInfo && !suggestedInfo) return null
 
                                                                     return (
-                                                                        <div className="mt-0.5 text-right tabular-nums" title={`Category commission ~${profitInfo.commRate}% + Daraz fees deducted`}>
-                                                                            <span className="text-[11px] text-slate-500 dark:text-zinc-400 font-medium">
-                                                                                Payout: NPR {profitInfo.receivableAmount}
-                                                                            </span>
-                                                                        </div>
+                                                                        <>
+                                                                            {suggestedInfo && (
+                                                                                <div
+                                                                                    className="mt-0.5 text-right tabular-nums"
+                                                                                    title={suggestedInfo.isLoading
+                                                                                        ? 'Calculating suggested price for category commission...'
+                                                                                        : `Suggested Sales (${suggestedInfo.salesProfitPercent}% Profit): NPR ${suggestedInfo.suggestedPrice} | Campaign (-${suggestedInfo.campaignDiscountPercent}%): NPR ${suggestedInfo.suggestedCampaignPrice} | M Campaign (-${suggestedInfo.megaCampaignDiscountPercent}%): NPR ${suggestedInfo.suggestedMegaCampaignPrice} (${suggestedInfo.totalCommRate.toFixed(2)}% comm)`}
+                                                                                >
+                                                                                    <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                                                                                        {suggestedInfo.isLoading
+                                                                                            ? 'Suggested: ...'
+                                                                                            : `Suggested: NPR ${suggestedInfo.suggestedPrice}`}
+                                                                                    </span>
+                                                                                </div>
+                                                                            )}
+                                                                            {profitInfo && (
+                                                                                profitInfo.hasWholesale ? (
+                                                                                    <div className="mt-0.5 text-right tabular-nums" title={`Category commission ~${profitInfo.commRate}% + Daraz fees deducted. Net Payout: NPR ${profitInfo.receivableAmount}`}>
+                                                                                        <span className={`text-[11px] font-medium ${
+                                                                                            profitInfo.isPositive
+                                                                                                ? 'text-emerald-600 dark:text-emerald-400'
+                                                                                                : 'text-rose-600 dark:text-rose-400'
+                                                                                        }`}>
+                                                                                            {profitInfo.isPositive ? '+' : ''}Rs. {profitInfo.profit} profit
+                                                                                        </span>
+                                                                                    </div>
+                                                                                ) : (
+                                                                                    <div className="mt-0.5 text-right tabular-nums" title={`Category commission ~${profitInfo.commRate}% + Daraz fees deducted`}>
+                                                                                        <span className="text-[11px] text-slate-500 dark:text-zinc-400 font-medium">
+                                                                                            Payout: NPR {profitInfo.receivableAmount}
+                                                                                        </span>
+                                                                                    </div>
+                                                                                )
+                                                                            )}
+                                                                        </>
                                                                     )
                                                                 })()}
 
                                                                 <div className="mt-1">
                                                                     {statusBadge(draft.status, draft)}
                                                                 </div>
+                                                                {isFlagged(draft) && (
+                                                                    <div
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation()
+                                                                            handleOpenFlagModal(draft)
+                                                                        }}
+                                                                        className="mt-1 inline-flex items-center gap-1 max-w-[215px] px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/30 border border-rose-200/80 dark:border-rose-900/50 text-[10px] font-medium text-rose-700 dark:text-rose-300 cursor-pointer hover:bg-rose-100/80 dark:hover:bg-rose-950/50 transition-colors"
+                                                                        title={`Flagged: ${getFlagReason(draft) || 'Needs verification'} (Click to edit reason)`}
+                                                                    >
+                                                                        <AlertTriangle size={10} className="shrink-0 text-rose-500" />
+                                                                        <span className="truncate">{getFlagReason(draft) || 'Needs verification'}</span>
+                                                                    </div>
+                                                                )}
                                                                 {draft.status === 'failed' && draft.error && (
                                                                     <div className="mt-1 text-[10px] text-rose-600 dark:text-rose-400 text-right max-w-[200px] truncate cursor-help" title={draft.error}>
                                                                         {draft.error}
@@ -3725,8 +4686,100 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                         )}
 
                                                         <div className="flex flex-col gap-1 min-w-[96px]">
-                                                {/* 1. Draft/Failed/Generating Status Action Group (when not QC Passed) */}
-                                                {(draft.status === 'draft' || draft.status === 'failed' || draft.status === 'generating') && !isQcPassed(draft) && (
+                                                {/* 0. Flagged Status Action Group */}
+                                                {isFlagged(draft) && draft.status !== 'pushed' && draft.status !== 'pushing' && (
+                                                    <>
+                                                        <button
+                                                            type="button"
+                                                            onClick={(e) => {
+                                                                e.stopPropagation()
+                                                                handleResolveFlag(draft)
+                                                            }}
+                                                            disabled={flagSavingId === draft.id}
+                                                            className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-md transition-all flex items-center gap-1.5 text-xs font-semibold justify-center disabled:opacity-50 shadow-xs cursor-pointer"
+                                                            title="Mark issue as resolved and return to normal workflow queue"
+                                                        >
+                                                            {flagSavingId === draft.id ? (
+                                                                <Loader2 size={12} className="animate-spin" />
+                                                            ) : (
+                                                                <CheckCircle2 size={12} />
+                                                            )}
+                                                            Resolve
+                                                        </button>
+                                                        <div className="relative w-full" data-dropdown-container>
+                                                            <button
+                                                                type="button"
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation()
+                                                                    setActiveDropdownId(activeDropdownId === draft.id ? null : draft.id)
+                                                                    setPublishDropdownId(null)
+                                                                }}
+                                                                className={`w-full px-2.5 py-1.5 hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-zinc-800 text-gray-600 dark:text-zinc-400 rounded-md transition-colors flex items-center gap-1.5 text-xs font-semibold justify-start ${activeDropdownId === draft.id ? 'bg-gray-100 text-gray-700 dark:bg-zinc-800' : ''}`}
+                                                                title="More Actions"
+                                                            >
+                                                                <MoreVertical size={14} />
+                                                                More
+                                                            </button>
+
+                                                            {activeDropdownId === draft.id && (
+                                                                <div className="absolute right-0 bottom-full sm:bottom-auto sm:top-full mt-1 mb-1 sm:mb-0 w-36 bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-lg shadow-xl z-50 py-1 text-xs text-left animate-in fade-in duration-100">
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation()
+                                                                            handleEditDraft(draft)
+                                                                            setActiveDropdownId(null)
+                                                                        }}
+                                                                        className="w-full text-left px-3 py-2 hover:bg-orange-50 dark:hover:bg-orange-950/30 text-gray-700 dark:text-zinc-200 flex items-center gap-2 font-medium transition-colors"
+                                                                    >
+                                                                        <Edit3 size={13} className="text-orange-500" />
+                                                                        Edit Listing
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation()
+                                                                            handleOpenFlagModal(draft)
+                                                                            setActiveDropdownId(null)
+                                                                        }}
+                                                                        className="w-full text-left px-3 py-2 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-700 dark:text-rose-300 flex items-center gap-2 font-medium transition-colors"
+                                                                    >
+                                                                        <Flag size={13} className="text-rose-500" />
+                                                                        Edit Flag Reason
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation()
+                                                                            handleOpenAiStudioForDraft(draft)
+                                                                            setActiveDropdownId(null)
+                                                                        }}
+                                                                        className="w-full text-left px-3 py-2 hover:bg-amber-50 dark:hover:bg-amber-950/30 text-gray-700 dark:text-zinc-200 flex items-center gap-2 font-medium transition-colors"
+                                                                    >
+                                                                        <Sparkles size={13} className="text-amber-500" />
+                                                                        AI Studio
+                                                                    </button>
+                                                                    <div className="border-t border-gray-100 dark:border-zinc-700 my-0.5" />
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation()
+                                                                            handleDeleteDraft(draft)
+                                                                            setActiveDropdownId(null)
+                                                                        }}
+                                                                        className="w-full text-left px-3 py-2 hover:bg-red-50 dark:hover:bg-red-950/30 text-rose-600 flex items-center gap-2 font-medium transition-colors"
+                                                                    >
+                                                                        <Trash2 size={13} />
+                                                                        Delete
+                                                                    </button>
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    </>
+                                                )}
+
+                                                {/* 1. Draft/Failed/Generating Status Action Group (when not Flagged & not QC Passed) */}
+                                                {!isFlagged(draft) && (draft.status === 'draft' || draft.status === 'failed' || draft.status === 'generating') && !isQcPassed(draft) && (
                                                     <>
                                                         <button
                                                             type="button"
@@ -3742,7 +4795,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                             )}
                                                             Generate AI
                                                         </button>
-                                                        {autoAiEnabled && draft.status === 'draft' && draft.auto_ai_scheduled_at && (() => {
+                                                        {autoAiEnabled && !isFlagged(draft) && draft.status === 'draft' && draft.auto_ai_scheduled_at && (() => {
                                                             const label = formatAutoAiCountdown(draft.auto_ai_scheduled_at)
                                                             if (!label) return null
                                                             return (
@@ -3781,7 +4834,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                             </button>
                                                             
                                                             {activeDropdownId === draft.id && (
-                                                                <div className="absolute right-0 bottom-full sm:bottom-auto sm:top-full mt-1 mb-1 sm:mb-0 w-32 bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-lg shadow-xl z-50 py-1 text-xs text-left animate-in fade-in duration-100">
+                                                                <div className="absolute right-0 bottom-full sm:bottom-auto sm:top-full mt-1 mb-1 sm:mb-0 w-36 bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-lg shadow-xl z-50 py-1 text-xs text-left animate-in fade-in duration-100">
                                                                     <button
                                                                         type="button"
                                                                         onClick={(e) => {
@@ -3806,6 +4859,18 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                                         <Sparkles size={13} className="text-amber-500" />
                                                                         AI Studio
                                                                     </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation()
+                                                                            handleOpenFlagModal(draft)
+                                                                            setActiveDropdownId(null)
+                                                                        }}
+                                                                        className="w-full text-left px-3 py-2 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-700 dark:text-rose-300 flex items-center gap-2 font-medium transition-colors"
+                                                                    >
+                                                                        <Flag size={13} className="text-rose-500" />
+                                                                        Flag Issue
+                                                                    </button>
                                                                     <div className="border-t border-gray-100 dark:border-zinc-700 my-0.5" />
                                                                     <button
                                                                         type="button"
@@ -3825,8 +4890,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                     </>
                                                 )}
 
-                                                {/* 2. Ready (Generated) or QC Pass Status Action Group */}
-                                                {(draft.status === 'generated' || (isQcPassed(draft) && draft.status !== 'pushed' && draft.status !== 'pushing')) && (
+                                                {/* 2. Ready (Generated) or QC Pass Status Action Group (when not Flagged) */}
+                                                {!isFlagged(draft) && (draft.status === 'generated' || (isQcPassed(draft) && draft.status !== 'pushed' && draft.status !== 'pushing')) && (
                                                     <>
                                                         <div className="relative" data-dropdown-container>
                                                             <button
@@ -3948,6 +5013,18 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                                             Undo QC Pass
                                                                         </button>
                                                                     )}
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation()
+                                                                            handleOpenFlagModal(draft)
+                                                                            setActiveDropdownId(null)
+                                                                        }}
+                                                                        className="w-full text-left px-3 py-2 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-700 dark:text-rose-300 flex items-center gap-2 font-medium transition-colors"
+                                                                    >
+                                                                        <Flag size={13} className="text-rose-500" />
+                                                                        Flag Issue
+                                                                    </button>
                                                                     <div className="border-t border-gray-100 dark:border-zinc-700 my-0.5" />
                                                                     <button
                                                                         type="button"
@@ -4328,6 +5405,28 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                             setEditCatPath(path)
                                         }}
                                     />
+                                    {(() => {
+                                        if (!isDraftReadyToPublish(categoryModalDraft)) return null
+                                        const modalSuggested = computeSuggestedPriceInfo(editCatPath, categoryModalDraft.wholesale_price)
+                                        if (!modalSuggested) return null
+                                        return (
+                                            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/50 text-xs">
+                                                <span className="text-amber-800 dark:text-amber-300 font-medium">
+                                                    Suggested Price ({modalSuggested.salesProfitPercent}% Profit • {modalSuggested.totalCommRate.toFixed(2)}% comm)
+                                                </span>
+                                                <span className="font-bold text-amber-700 dark:text-amber-200 tabular-nums">
+                                                    {modalSuggested.isLoading ? (
+                                                        <span className="inline-flex items-center gap-1">
+                                                            <Loader2 size={11} className="animate-spin" />
+                                                            Calculating...
+                                                        </span>
+                                                    ) : (
+                                                        `Sales: NPR ${modalSuggested.suggestedPrice} • Camp: NPR ${modalSuggested.suggestedCampaignPrice} • M Camp: NPR ${modalSuggested.suggestedMegaCampaignPrice}`
+                                                    )}
+                                                </span>
+                                            </div>
+                                        )
+                                    })()}
                                 </div>
 
                                 {/* Dynamic Attributes */}
@@ -4341,7 +5440,30 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                             <DynamicAttributesForm
                                                 categoryId={editCatId}
                                                 values={editAttributes}
-                                                onChange={(k, v) => setEditAttributes(prev => ({ ...prev, [k]: v }))}
+                                                onChange={(k, v, aliasKeys) => {
+                                                    setEditAttributes(prev => {
+                                                        const next = { ...prev, [k]: v }
+                                                        if (aliasKeys && aliasKeys.length > 0) {
+                                                            aliasKeys.forEach(ak => { delete next[ak] })
+                                                        }
+                                                        return next
+                                                    })
+                                                    setEditDeletedAttrKeys(prev => {
+                                                        const filtered = prev.filter(x => x !== k)
+                                                        return aliasKeys && aliasKeys.length > 0
+                                                            ? Array.from(new Set([...filtered, ...aliasKeys]))
+                                                            : filtered
+                                                    })
+                                                }}
+                                                onDelete={(keys) => {
+                                                    if (!keys || keys.length === 0) return
+                                                    setEditAttributes(prev => {
+                                                        const next = { ...prev }
+                                                        keys.forEach(k => { delete next[k] })
+                                                        return next
+                                                    })
+                                                    setEditDeletedAttrKeys(prev => Array.from(new Set([...prev, ...keys])))
+                                                }}
                                                 onLoadSaleProps={() => {}}
                                             />
                                         </div>
@@ -4457,6 +5579,40 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                         placeholder="e.g. 850 (leave empty if none)"
                                         className="w-full px-3 py-2 text-sm bg-white dark:bg-zinc-800 border border-gray-300 dark:border-zinc-700 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-orange-500 outline-none"
                                     />
+                                    {(() => {
+                                        if (!isDraftReadyToPublish(priceModalDraft)) return null
+                                        const modalSuggested = computeSuggestedPriceInfo(priceModalDraft.category_path, priceModalDraft.wholesale_price)
+                                        if (!modalSuggested) return null
+                                        return (
+                                            <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
+                                                <span className="text-gray-500 dark:text-zinc-400">
+                                                    Wholesale: NPR {priceModalDraft.wholesale_price} • {modalSuggested.totalCommRate.toFixed(2)}% comm
+                                                </span>
+                                                {modalSuggested.isLoading ? (
+                                                    <span className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
+                                                        <Loader2 size={10} className="animate-spin" />
+                                                        Calculating...
+                                                    </span>
+                                                ) : (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            const nextSales = modalSuggested.suggestedPrice
+                                                            setEditSpecialPrice(String(nextSales))
+                                                            const currentReg = Number(editRegularPrice)
+                                                            if (!currentReg || currentReg <= nextSales) {
+                                                                setEditRegularPrice(String(nextSales + 200))
+                                                            }
+                                                        }}
+                                                        title={`${modalSuggested.salesProfitPercent}% Profit Suggested Price: ((NPR ${priceModalDraft.wholesale_price} + ${modalSuggested.salesProfitPercent}%) / (1 - ${modalSuggested.totalCommRate.toFixed(2)}%)) = NPR ${modalSuggested.exactPrice} → Rounded to 5. Click to apply.`}
+                                                        className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-950/60 border border-amber-200 dark:border-amber-800/60 px-2 py-0.5 rounded transition-colors cursor-pointer"
+                                                    >
+                                                        Suggested Price: NPR {modalSuggested.suggestedPrice}
+                                                    </button>
+                                                )}
+                                            </div>
+                                        )
+                                    })()}
                                     {editSpecialPrice && Number(editSpecialPrice) >= Number(editRegularPrice) && Number(editRegularPrice) > 0 && (
                                         <p className="text-[11px] text-amber-600 mt-1">
                                             ⚠️ Special price is usually lower than regular price.
@@ -4701,6 +5857,16 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                     Sales Price: NPR {alreadyPushedModalDraft.special_price}
                                                 </span>
                                             )}
+                                            {(alreadyPushedModalDraft.campaign_price || alreadyPushedModalDraft.attributes?.campaign_price) && (
+                                                <span className="text-purple-600 dark:text-purple-400 font-medium">
+                                                    Campaign: NPR {alreadyPushedModalDraft.campaign_price || alreadyPushedModalDraft.attributes?.campaign_price}
+                                                </span>
+                                            )}
+                                            {(alreadyPushedModalDraft.mega_campaign_price || alreadyPushedModalDraft.attributes?.mega_campaign_price) && (
+                                                <span className="text-rose-600 dark:text-rose-400 font-medium">
+                                                    M Campaign: NPR {alreadyPushedModalDraft.mega_campaign_price || alreadyPushedModalDraft.attributes?.mega_campaign_price}
+                                                </span>
+                                            )}
                                         </div>
                                     </div>
                                 </div>
@@ -4926,12 +6092,17 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
 
                     // Filter out internal metadata keys from attributes display
                     const INTERNAL_ATTR_KEYS = new Set([
-                        'product_link', 'draft_type', 'campaign_price', 'mrp_price',
-                        'qc_passed', 'qc_passed_at', 'skus', 'variant_images',
-                        'has_variants', 'variant1_name', 'variant2_name', 'variant1_values', 'variant2_values'
+                        'product_link', 'draft_type', 'campaign_price', 'mega_campaign_price', 'mrp_price',
+                        'qc_passed', 'qc_passed_at', 'flagged', 'flag_reason', 'flagged_at',
+                        'created_by', 'descriptions_per_store', 'highlights_per_store',
+                        'auto_ai_generated_at', 'auto_ai_provider',
+                        'manual_pushed_mappings', 'manual_pushed_at', 'source_product_id',
+                        'skus', 'sku_rows', 'variant_images', 'add_variant_images',
+                        'has_variants', 'variant1_name', 'variant2_name', 'variant1_values', 'variant2_values',
+                        'color_family', 'size'
                     ])
                     const specEntries = Object.entries(viewModalDraft.attributes || {}).filter(
-                        ([k, v]) => !INTERNAL_ATTR_KEYS.has(k) && v !== null && v !== undefined && String(v).trim() !== ''
+                        ([k, v]) => !INTERNAL_ATTR_KEYS.has(k) && v !== null && v !== undefined && typeof v !== 'object' && String(v).trim() !== ''
                     )
 
                     return (
@@ -4973,6 +6144,30 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
 
                                 {/* Modal Scrollable Content */}
                                 <div className="p-6 overflow-y-auto flex-1 space-y-6">
+                                    {isFlagged(viewModalDraft) && (
+                                        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 flex flex-wrap items-center justify-between gap-3">
+                                            <div className="flex items-start gap-2.5 min-w-0">
+                                                <AlertTriangle size={16} className="text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                                                <div className="min-w-0">
+                                                    <p className="text-xs font-bold text-rose-800 dark:text-rose-200">
+                                                        Flagged for Verification
+                                                    </p>
+                                                    <p className="text-xs text-rose-700 dark:text-rose-300 mt-0.5 break-words">
+                                                        {getFlagReason(viewModalDraft) || 'Needs manual verification'}
+                                                    </p>
+                                                </div>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                disabled={flagSavingId === viewModalDraft.id}
+                                                onClick={() => handleResolveFlag(viewModalDraft)}
+                                                className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg inline-flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
+                                            >
+                                                {flagSavingId === viewModalDraft.id ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={13} />}
+                                                Resolve Flag
+                                            </button>
+                                        </div>
+                                    )}
                                     {/* Top Section: All Images Gallery + Core Listing Metadata */}
                                     <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
                                         {/* Left: Product Images Gallery (5 cols) */}
@@ -5302,6 +6497,28 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                     </button>
 
                                     <div className="flex items-center gap-2.5">
+                                        {/* Flag / Resolve Button */}
+                                        {isFlagged(viewModalDraft) ? (
+                                            <button
+                                                type="button"
+                                                disabled={flagSavingId === viewModalDraft.id}
+                                                onClick={() => handleResolveFlag(viewModalDraft)}
+                                                className="px-4 py-2 text-xs sm:text-sm font-semibold bg-emerald-50 hover:bg-emerald-600 text-emerald-700 hover:text-white dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 rounded-lg flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
+                                            >
+                                                {flagSavingId === viewModalDraft.id ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
+                                                Resolve Flag
+                                            </button>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                onClick={() => handleOpenFlagModal(viewModalDraft)}
+                                                className="px-4 py-2 text-xs sm:text-sm font-semibold bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white dark:bg-rose-950/40 dark:text-rose-300 border border-rose-300 dark:border-rose-800 rounded-lg flex items-center gap-1.5 transition-all cursor-pointer"
+                                            >
+                                                <Flag size={14} />
+                                                Flag Issue
+                                            </button>
+                                        )}
+
                                         {/* Edit Button */}
                                         <button
                                             type="button"
@@ -5365,6 +6582,110 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     price={aiStudioDraft?.price || ''}
                     onApplyImages={handleApplyStudioImages}
                 />
+
+                {/* ── Flag Issue Modal ──────────────────────────────────────── */}
+                {flagModalDraft && (
+                    <div
+                        className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+                        onClick={() => !flagSavingId && setFlagModalDraft(null)}
+                    >
+                        <div
+                            className="bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-xl shadow-2xl max-w-md w-full overflow-hidden"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div className="flex items-center justify-between px-5 py-4 border-b border-gray-200 dark:border-zinc-800 bg-rose-50/50 dark:bg-rose-950/20">
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                    <div className="w-8 h-8 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                                        <Flag size={16} />
+                                    </div>
+                                    <div className="min-w-0">
+                                        <h3 className="text-sm font-bold text-gray-900 dark:text-zinc-100">
+                                            Flag Product for Verification
+                                        </h3>
+                                        <p className="text-[11px] text-gray-500 dark:text-zinc-400 truncate">
+                                            {flagModalDraft.title || flagModalDraft.raw_name}
+                                        </p>
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    disabled={Boolean(flagSavingId)}
+                                    onClick={() => setFlagModalDraft(null)}
+                                    className="p-1.5 text-gray-400 hover:text-gray-600 dark:hover:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 rounded-md transition-colors cursor-pointer"
+                                >
+                                    <X size={16} />
+                                </button>
+                            </div>
+
+                            <div className="p-5 space-y-4">
+                                <p className="text-xs text-gray-600 dark:text-zinc-400 leading-relaxed">
+                                    Flagged drafts move to the <strong>Flagged</strong> tab and are skipped by Auto-AI and bulk runs until you click <strong>Resolve</strong>.
+                                </p>
+
+                                <div className="space-y-1.5">
+                                    <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-zinc-400 block">
+                                        Quick Reasons
+                                    </span>
+                                    <div className="flex flex-wrap gap-1.5">
+                                        {FLAG_REASON_PRESETS.map(preset => {
+                                            const active = flagReasonInput.trim().toLowerCase() === preset.toLowerCase()
+                                            return (
+                                                <button
+                                                    key={preset}
+                                                    type="button"
+                                                    onClick={() => setFlagReasonInput(preset)}
+                                                    className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                                                        active
+                                                            ? 'bg-rose-600 text-white border-rose-600'
+                                                            : 'bg-gray-50 dark:bg-zinc-800 text-gray-700 dark:text-zinc-300 border-gray-200 dark:border-zinc-700 hover:border-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30'
+                                                    }`}
+                                                >
+                                                    {preset}
+                                                </button>
+                                            )
+                                        })}
+                                    </div>
+                                </div>
+
+                                <div className="space-y-1.5">
+                                    <label className="block text-xs font-semibold text-gray-700 dark:text-zinc-300">
+                                        Flag Reason <span className="text-rose-500">*</span>
+                                    </label>
+                                    <textarea
+                                        rows={2}
+                                        value={flagReasonInput}
+                                        onChange={(e) => setFlagReasonInput(e.target.value)}
+                                        placeholder="Describe what needs verification (e.g. box specs unreadable, photos mismatch title)..."
+                                        className="w-full px-3 py-2 text-xs bg-white dark:bg-zinc-800 border border-gray-300 dark:border-zinc-700 rounded-lg focus:outline-none focus:ring-1 focus:ring-rose-500 focus:border-rose-500 text-gray-900 dark:text-zinc-100"
+                                    />
+                                </div>
+                            </div>
+
+                            <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-gray-200 dark:border-zinc-800 bg-gray-50 dark:bg-zinc-900/50">
+                                <button
+                                    type="button"
+                                    disabled={Boolean(flagSavingId)}
+                                    onClick={() => setFlagModalDraft(null)}
+                                    className="px-3.5 py-1.5 text-xs font-semibold text-gray-700 dark:text-zinc-300 hover:bg-gray-200 dark:hover:bg-zinc-800 rounded-md transition-colors cursor-pointer"
+                                >
+                                    Cancel
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={Boolean(flagSavingId)}
+                                    onClick={handleSaveFlag}
+                                    className="px-4 py-1.5 text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white rounded-md inline-flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-50 cursor-pointer"
+                                >
+                                    {flagSavingId ? <Loader2 size={13} className="animate-spin" /> : <Flag size={13} />}
+                                    Flag Product
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {/* ── New Listing Settings Modal (Price Set) ───────────────── */}
+                {renderPriceSettingsModal()}
             </div>
         )
     }
@@ -5513,8 +6834,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                     </div>
                                 </div>
 
-                                {/* Section 2: 4-Col Pricing & Supplier Row */}
-                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-gray-50/70 dark:bg-zinc-850/40 p-3.5 rounded-lg border border-gray-200/80 dark:border-zinc-800">
+                                {/* Section 2: Pricing & Supplier Row */}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 bg-gray-50/70 dark:bg-zinc-850/40 p-3.5 rounded-lg border border-gray-200/80 dark:border-zinc-800">
                                     {/* Supplier */}
                                     <div className="space-y-1">
                                         <label className="text-xs font-bold text-gray-700 dark:text-zinc-300 block">
@@ -5634,6 +6955,46 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                     ) : (
                                                         <div className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
                                                             Receivable: NPR {campProfit.receivableAmount}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )
+                                        })()}
+                                    </div>
+
+                                    {/* M Campaign Price */}
+                                    <div className="space-y-1">
+                                        <label className="text-xs font-bold text-gray-700 dark:text-zinc-300 block">
+                                            M Campaign Price (NPR)
+                                            <span className="text-[10px] text-rose-600 font-semibold ml-1">(Optional)</span>
+                                        </label>
+                                        <input
+                                            type="number"
+                                            placeholder="M Campaign Price"
+                                            value={row.mega_campaign_price || ''}
+                                            onChange={(e) => {
+                                                const next = [...bulkRows]
+                                                const val = e.target.value ? Number(e.target.value) : undefined
+                                                next[idx].mega_campaign_price = val
+                                                setBulkRows(next)
+                                            }}
+                                            className="w-full h-9 px-3 border border-gray-300 dark:border-zinc-700 rounded-md text-xs bg-white dark:bg-zinc-800 focus:outline-none focus:ring-1 focus:ring-orange-500 font-medium"
+                                        />
+                                        {(() => {
+                                            const mCampProfit = computeProfitInfo(row.extractedCategory?.path, row.mega_campaign_price, row.wholesale_price)
+                                            if (!mCampProfit) return null
+                                            return (
+                                                <div className="pt-0.5">
+                                                    {mCampProfit.hasWholesale ? (
+                                                        <div className={`text-[11px] font-bold flex items-center gap-1 ${
+                                                            mCampProfit.isPositive ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                                                        }`}>
+                                                            <span>{mCampProfit.isPositive ? 'M. Camp:' : 'Loss:'}</span>
+                                                            <span>{mCampProfit.isPositive ? '+' : ''}NPR {mCampProfit.profit}</span>
+                                                        </div>
+                                                    ) : (
+                                                        <div className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+                                                            Receivable: NPR {mCampProfit.receivableAmount}
                                                         </div>
                                                     )}
                                                 </div>
@@ -5817,10 +7178,11 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                 id: crypto.randomUUID(),
                                 rawName: '',
                                 images: [],
-                                targetStores: stores.length > 0 ? [stores[0].id] : [],
+                                targetStores: (isStoreRestricted && stores.length === 1) ? [stores[0].id] : [],
                                 price: undefined,
                                 special_price: undefined,
                                 campaign_price: undefined,
+                                mega_campaign_price: undefined,
                                 supplier_id: undefined,
                                 wholesale_price: undefined
                             }])}
@@ -5914,16 +7276,53 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
 
                     {/* Wholesale Pricing & Supplier Card (Internal Inventory & Target Pricing) */}
                     <div className="bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-xl p-6 space-y-5 shadow-xs">
-                        <div>
-                            <h3 className="text-base font-bold text-gray-900 dark:text-zinc-100 flex items-center gap-2">
-                                Wholesale Price &amp; Supplier
-                                <span className="text-xs font-normal text-gray-400 dark:text-zinc-500">(Optional - Internal Inventory &amp; Target Pricing)</span>
-                            </h3>
-                            <p className="text-xs text-gray-500 dark:text-zinc-400 mt-1">
-                                Link a supplier and prices for internal inventory tracking and profit calculation on Daraz Average Sales Price.
-                            </p>
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                                <h3 className="text-base font-bold text-gray-900 dark:text-zinc-100 flex items-center gap-2">
+                                    Wholesale Price &amp; Supplier
+                                    <span className="text-xs font-normal text-gray-400 dark:text-zinc-500">(Optional - Internal Inventory &amp; Target Pricing)</span>
+                                </h3>
+                                <p className="text-xs text-gray-500 dark:text-zinc-400 mt-1">
+                                    Link a supplier and prices for internal inventory tracking and profit calculation on Daraz Average Sales Price.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={handleOpenPriceSettingsModal}
+                                className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg border border-gray-200 dark:border-zinc-700 bg-gray-50 dark:bg-zinc-800 hover:bg-orange-50 hover:border-orange-300 hover:text-orange-600 dark:hover:bg-orange-950/30 dark:hover:text-orange-400 text-[11px] font-semibold text-gray-600 dark:text-zinc-300 transition-colors cursor-pointer"
+                                title="Configure Price Set rules (Sales profit %, Campaign & M Campaign discount %)"
+                            >
+                                <Settings size={12} />
+                                <span>Price Set (+{priceSettings.salesProfitPercent}% / -{priceSettings.campaignDiscountPercent}% / -{priceSettings.megaCampaignDiscountPercent}%)</span>
+                            </button>
                         </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+                        {(() => {
+                            const editingDraftObj = editingDraftId ? drafts.find(d => d.id === editingDraftId) : null
+                            const isEditingPushed = Boolean(
+                                editingDraftObj && (
+                                    editingDraftObj.status === 'pushed' ||
+                                    editingDraftObj.status === 'pushing' ||
+                                    editingDraftObj.draft_type === 'pushed'
+                                )
+                            )
+                            const hasFormReadyContent = Boolean(
+                                (categoryId || (categoryPath && categoryPath.trim().length > 0)) &&
+                                Boolean(Object.values(descriptionsPerStore)[0]?.trim() || description?.trim()) &&
+                                (
+                                    Object.values(highlightsPerStore).some(arr => Array.isArray(arr) && arr.some(h => h?.trim())) ||
+                                    highlights.some(h => h?.trim())
+                                ) &&
+                                images.length > 0
+                            )
+                            const showSuggestedPrice = !isEditingPushed && Boolean(
+                                (editingDraftObj && isDraftReadyToPublish(editingDraftObj)) || hasFormReadyContent
+                            )
+                            const suggestedInfo = showSuggestedPrice
+                                ? computeSuggestedPriceInfo(categoryPath, wholesalePrice)
+                                : null
+
+                            return (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
                             {/* Supplier Dropdown */}
                             <div className="space-y-1.5">
                                 <label className="text-xs font-medium text-gray-700 dark:text-zinc-300 block">
@@ -5984,8 +7383,46 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                     }}
                                     className="w-full h-9 px-3 border border-gray-300 dark:border-zinc-700 rounded-md text-xs text-gray-800 dark:text-zinc-100 placeholder:text-gray-400 bg-white dark:bg-zinc-850 focus:outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-colors font-medium"
                                 />
-                                {specialPrice && sellingPrice ? (
-                                    <p className="text-[10px] text-gray-400 truncate">Listed Price: NPR {sellingPrice}</p>
+                                {(specialPrice && sellingPrice) || suggestedInfo ? (
+                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px]">
+                                        {specialPrice && sellingPrice ? (
+                                            <span className="text-gray-400">Listed Price: NPR {sellingPrice}</span>
+                                        ) : null}
+                                        {suggestedInfo ? (
+                                            suggestedInfo.isLoading ? (
+                                                <span className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
+                                                    <Loader2 size={10} className="animate-spin" />
+                                                    Suggested Price...
+                                                </span>
+                                            ) : (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        let nextSales = suggestedInfo.suggestedPrice
+                                                        if (mrpPrice && nextSales > mrpPrice) {
+                                                            alert(`Sales price cannot be greater than MRP price (NPR ${mrpPrice})`)
+                                                            nextSales = mrpPrice
+                                                        }
+                                                        const nextListed = (!sellingPrice || sellingPrice <= nextSales)
+                                                            ? nextSales + 200
+                                                            : sellingPrice
+                                                        setSpecialPrice(nextSales)
+                                                        if (nextListed !== sellingPrice) {
+                                                            setSellingPrice(nextListed)
+                                                        }
+                                                        patchDraft({
+                                                            special_price: nextSales,
+                                                            ...(nextListed !== sellingPrice ? { price: nextListed } : {})
+                                                        })
+                                                    }}
+                                                    title={`${suggestedInfo.salesProfitPercent}% Net Profit Suggested Price: ((NPR ${wholesalePrice} × (1 + ${suggestedInfo.salesProfitPercent}%))${suggestedInfo.totalFixedFeesAmount > 0 ? ` + NPR ${suggestedInfo.totalFixedFeesAmount} handling/fixed fees` : ''}) / (1 - ${suggestedInfo.totalCommRate.toFixed(2)}%) = NPR ${suggestedInfo.exactPrice} → Rounded up to 5 = NPR ${suggestedInfo.suggestedPrice}. Click to apply as Sales Price.`}
+                                                    className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-950/60 border border-amber-200 dark:border-amber-800/60 px-1.5 py-0.5 rounded transition-colors cursor-pointer"
+                                                >
+                                                    Suggested Price: NPR {suggestedInfo.suggestedPrice}
+                                                </button>
+                                            )
+                                        ) : null}
+                                    </div>
                                 ) : null}
 
                                 {/* Real-time Profit / Receivable Calculation */}
@@ -5995,16 +7432,21 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                     return (
                                         <div className="pt-0.5">
                                             {profitInfo.hasWholesale ? (
-                                                <div className={`text-[11px] font-bold flex items-center gap-1 ${
+                                                <div className={`text-[11px] font-bold flex flex-wrap items-center gap-x-1 gap-y-0.5 ${
                                                     profitInfo.isPositive ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
                                                 }`}>
                                                     <span>{profitInfo.isPositive ? 'Profit:' : 'Loss:'}</span>
-                                                    <span>{profitInfo.isPositive ? '+' : ''}NPR {profitInfo.profit}</span>
+                                                    <span>{profitInfo.isPositive ? '+' : '-'}NPR {Math.abs(profitInfo.profit ?? 0).toFixed(2)}</span>
+                                                    {profitInfo.profitPercent !== null && (
+                                                        <span className="text-[10px] font-semibold">
+                                                            ({profitInfo.profitPercent >= 0 ? '+' : ''}{profitInfo.profitPercent}%)
+                                                        </span>
+                                                    )}
                                                     <span
                                                         className="text-[10px] text-gray-400 font-normal"
-                                                        title={`Raw Category Comm: ${profitInfo.commRate.toFixed(2)}% (+13% VAT: ${(profitInfo.commRate * 1.13).toFixed(2)}%) + Other Active Fees = ${profitInfo.totalCommRate.toFixed(2)}% Total Comm`}
+                                                        title={`Raw Category Comm: ${profitInfo.commRate.toFixed(2)}% (+13% VAT: ${(profitInfo.commRate * 1.13).toFixed(2)}%) + Active % Fees = ${profitInfo.totalCommRate.toFixed(2)}%${profitInfo.totalFixedFees > 0 ? ` + NPR ${profitInfo.totalFixedFees} Handling/Fixed Fees` : ''}. Net Payout: NPR ${profitInfo.receivableAmount}`}
                                                     >
-                                                        ({profitInfo.totalCommRate.toFixed(2)}% comm)
+                                                        ({profitInfo.totalCommRate.toFixed(2)}%{profitInfo.totalFixedFees > 0 ? ` + Rs.${profitInfo.totalFixedFees}` : ' comm'})
                                                     </span>
                                                 </div>
                                             ) : (
@@ -6031,10 +7473,33 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                     onChange={(e) => {
                                         const val = e.target.value ? Number(e.target.value) : undefined
                                         setCampaignPrice(val)
-                                        patchDraft({ campaign_price: val })
+                                        patchDraft({ campaign_price: (val ?? null) as any })
                                     }}
                                     className="w-full h-9 px-3 border border-gray-300 dark:border-zinc-700 rounded-md text-xs text-gray-800 dark:text-zinc-100 placeholder:text-gray-400 bg-white dark:bg-zinc-850 focus:outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-colors font-medium"
                                 />
+                                {suggestedInfo ? (
+                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px]">
+                                        {suggestedInfo.isLoading ? (
+                                            <span className="inline-flex items-center gap-1 font-medium text-purple-600 dark:text-purple-400">
+                                                <Loader2 size={10} className="animate-spin" />
+                                                Suggested Price...
+                                            </span>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const nextCamp = suggestedInfo.suggestedCampaignPrice
+                                                    setCampaignPrice(nextCamp)
+                                                    patchDraft({ campaign_price: nextCamp })
+                                                }}
+                                                title={`Campaign Suggested Price (-${suggestedInfo.campaignDiscountPercent}% off Suggested Sales NPR ${suggestedInfo.suggestedPrice}): NPR ${suggestedInfo.exactCampaignPrice} → Rounded to 5 = NPR ${suggestedInfo.suggestedCampaignPrice}. Click to apply.`}
+                                                className="inline-flex items-center gap-1 font-semibold text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/40 hover:bg-purple-100 dark:hover:bg-purple-950/60 border border-purple-200 dark:border-purple-800/60 px-1.5 py-0.5 rounded transition-colors cursor-pointer"
+                                            >
+                                                Suggested Price: NPR {suggestedInfo.suggestedCampaignPrice}
+                                            </button>
+                                        )}
+                                    </div>
+                                ) : null}
 
                                 {/* Real-time Profit / Receivable for Campaign */}
                                 {(() => {
@@ -6043,16 +7508,97 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                     return (
                                         <div className="pt-0.5">
                                             {campProfitInfo.hasWholesale ? (
-                                                <div className={`text-[11px] font-bold flex items-center gap-1 ${
-                                                    campProfitInfo.isPositive ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
-                                                }`}>
+                                                <div
+                                                    className={`text-[11px] font-bold flex flex-wrap items-center gap-x-1 gap-y-0.5 ${
+                                                        campProfitInfo.isPositive ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                                                    }`}
+                                                    title={`Net Payout: NPR ${campProfitInfo.receivableAmount} after ${campProfitInfo.totalCommRate.toFixed(2)}%${campProfitInfo.totalFixedFees > 0 ? ` + NPR ${campProfitInfo.totalFixedFees} handling/fixed fees` : ''}`}
+                                                >
                                                     <span>{campProfitInfo.isPositive ? 'Campaign Profit:' : 'Campaign Loss:'}</span>
-                                                    <span>{campProfitInfo.isPositive ? '+' : ''}NPR {campProfitInfo.profit}</span>
+                                                    <span>{campProfitInfo.isPositive ? '+' : '-'}NPR {Math.abs(campProfitInfo.profit ?? 0).toFixed(2)}</span>
+                                                    {campProfitInfo.profitPercent !== null && (
+                                                        <span className="text-[10px] font-semibold">
+                                                            ({campProfitInfo.profitPercent >= 0 ? '+' : ''}{campProfitInfo.profitPercent}%)
+                                                        </span>
+                                                    )}
                                                 </div>
                                             ) : (
                                                 <div className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 flex items-center gap-1">
                                                     <span>Receivable:</span>
                                                     <span>NPR {campProfitInfo.receivableAmount}</span>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )
+                                })()}
+                            </div>
+
+                            {/* M Campaign Price Input */}
+                            <div className="space-y-1.5">
+                                <label className="text-xs font-medium text-gray-700 dark:text-zinc-300 block">
+                                    M Campaign Price (NPR)
+                                    <span className="text-[10px] text-rose-600 font-semibold ml-1">(Optional)</span>
+                                </label>
+                                <input
+                                    type="number"
+                                    placeholder="e.g. 420"
+                                    value={megaCampaignPrice !== undefined && megaCampaignPrice !== null ? megaCampaignPrice : ''}
+                                    onChange={(e) => {
+                                        const val = e.target.value ? Number(e.target.value) : undefined
+                                        setMegaCampaignPrice(val)
+                                        patchDraft({ mega_campaign_price: (val ?? null) as any })
+                                    }}
+                                    className="w-full h-9 px-3 border border-gray-300 dark:border-zinc-700 rounded-md text-xs text-gray-800 dark:text-zinc-100 placeholder:text-gray-400 bg-white dark:bg-zinc-850 focus:outline-none focus:border-orange-500 focus:ring-1 focus:ring-orange-500 transition-colors font-medium"
+                                />
+                                {suggestedInfo ? (
+                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px]">
+                                        {suggestedInfo.isLoading ? (
+                                            <span className="inline-flex items-center gap-1 font-medium text-rose-600 dark:text-rose-400">
+                                                <Loader2 size={10} className="animate-spin" />
+                                                Suggested Price...
+                                            </span>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const nextMega = suggestedInfo.suggestedMegaCampaignPrice
+                                                    setMegaCampaignPrice(nextMega)
+                                                    patchDraft({ mega_campaign_price: nextMega })
+                                                }}
+                                                title={`M Campaign Suggested Price (-${suggestedInfo.megaCampaignDiscountPercent}% off Suggested Campaign NPR ${suggestedInfo.suggestedCampaignPrice}): NPR ${suggestedInfo.exactMegaCampaignPrice} → Rounded to 5 = NPR ${suggestedInfo.suggestedMegaCampaignPrice}. Click to apply.`}
+                                                className="inline-flex items-center gap-1 font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-950/60 border border-rose-200 dark:border-rose-800/60 px-1.5 py-0.5 rounded transition-colors cursor-pointer"
+                                            >
+                                                Suggested Price: NPR {suggestedInfo.suggestedMegaCampaignPrice}
+                                            </button>
+                                        )}
+                                    </div>
+                                ) : null}
+
+                                {/* Real-time Profit / Receivable for M Campaign */}
+                                {(() => {
+                                    const mCampProfitInfo = computeProfitInfo(categoryPath, megaCampaignPrice, wholesalePrice)
+                                    if (!mCampProfitInfo) return null
+                                    return (
+                                        <div className="pt-0.5">
+                                            {mCampProfitInfo.hasWholesale ? (
+                                                <div
+                                                    className={`text-[11px] font-bold flex flex-wrap items-center gap-x-1 gap-y-0.5 ${
+                                                        mCampProfitInfo.isPositive ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                                                    }`}
+                                                    title={`Net Payout: NPR ${mCampProfitInfo.receivableAmount} after ${mCampProfitInfo.totalCommRate.toFixed(2)}%${mCampProfitInfo.totalFixedFees > 0 ? ` + NPR ${mCampProfitInfo.totalFixedFees} handling/fixed fees` : ''}`}
+                                                >
+                                                    <span>{mCampProfitInfo.isPositive ? 'M. Camp Profit:' : 'M. Camp Loss:'}</span>
+                                                    <span>{mCampProfitInfo.isPositive ? '+' : '-'}NPR {Math.abs(mCampProfitInfo.profit ?? 0).toFixed(2)}</span>
+                                                    {mCampProfitInfo.profitPercent !== null && (
+                                                        <span className="text-[10px] font-semibold">
+                                                            ({mCampProfitInfo.profitPercent >= 0 ? '+' : ''}{mCampProfitInfo.profitPercent}%)
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            ) : (
+                                                <div className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 flex items-center gap-1">
+                                                    <span>Receivable:</span>
+                                                    <span>NPR {mCampProfitInfo.receivableAmount}</span>
                                                 </div>
                                             )}
                                         </div>
@@ -6091,6 +7637,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                 ) : null}
                             </div>
                         </div>
+                            )
+                        })()}
                     </div>
 
                     {/* Section 1: Basic Information */}
@@ -6131,6 +7679,12 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                     </button>
                                 ))}
                             </div>
+                            {selectedStores.length === 0 && (
+                                <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium flex items-center gap-1">
+                                    <AlertTriangle size={12} className="shrink-0" />
+                                    No seller account selected yet — choose the target store before pushing to Daraz.
+                                </p>
+                            )}
                             {selectedStores.length > 1 && (
                                 <p className="text-xs text-orange-600 font-medium">
                                     ✦ AI will generate {selectedStores.length} unique SEO titles — one per store
@@ -6198,7 +7752,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                     Product Title (Name on Daraz) <span className="text-red-500 font-bold">*</span>
                                 </label>
                                 <span className="text-[11px] text-gray-400">
-                                    {((activeTitleStoreId || selectedStores[0]) ? (titlesPerStore[activeTitleStoreId || selectedStores[0]] || '') : '').length}/255
+                                    {((activeTitleStoreId || selectedStores[0]) ? (titlesPerStore[activeTitleStoreId || selectedStores[0]] || '') : (titlesPerStore['__manual__'] || Object.values(titlesPerStore)[0] || '')).length}/255
                                 </span>
                             </div>
 
@@ -6484,11 +8038,33 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                             <DynamicAttributesForm
                                 categoryId={categoryId}
                                 values={dynamicAttributes}
-                                onChange={(key, val) => {
+                                onChange={(key, val, aliasKeys) => {
                                     const next = { ...dynamicAttributes, [key]: val }
+                                    if (aliasKeys && aliasKeys.length > 0) {
+                                        aliasKeys.forEach(ak => { delete next[ak] })
+                                    }
                                     setDynamicAttributes(next)
+                                    setDeletedAttrKeys(prev => {
+                                        const withoutKey = prev.filter(x => x !== key)
+                                        return aliasKeys && aliasKeys.length > 0
+                                            ? Array.from(new Set([...withoutKey, ...aliasKeys]))
+                                            : withoutKey
+                                    })
                                     if (editingDraftId) {
-                                        patchDraft({ attributes: next })
+                                        patchDraft({
+                                            attributes: { [key]: val },
+                                            ...(aliasKeys && aliasKeys.length > 0 ? { deleted_attribute_keys: aliasKeys } : {})
+                                        })
+                                    }
+                                }}
+                                onDelete={(keys) => {
+                                    if (!keys || keys.length === 0) return
+                                    const next = { ...dynamicAttributes }
+                                    keys.forEach(k => { delete next[k] })
+                                    setDynamicAttributes(next)
+                                    setDeletedAttrKeys(prev => Array.from(new Set([...prev, ...keys])))
+                                    if (editingDraftId) {
+                                        patchDraft({ deleted_attribute_keys: keys })
                                     }
                                 }}
                                 onLoadSaleProps={(props) => setSaleProps(props)}
@@ -7586,6 +9162,9 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     <option key={color} value={color} />
                 ))}
             </datalist>
+
+            {/* ── New Listing Settings Modal (Price Set) ───────────────── */}
+            {renderPriceSettingsModal()}
         </div>
     )
 }

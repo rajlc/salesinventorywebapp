@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server'
 import axios from 'axios'
 import { getValidAccessToken, buildSignedParams, API_URL } from '@/lib/daraz/client'
-import { migrateImagesToDaraz } from '@/lib/daraz/image-migrate'
+import { migrateImagesToDaraz, isAlreadyDarazCdn } from '@/lib/daraz/image-migrate'
 import { buildProductCreateXml, DarazProductPayload, DarazSkuVariant } from '@/lib/daraz/xml-builder'
 import { createAdminClient } from '@/lib/supabase/server'
 import { getRequestListingScope, storesAllowed } from '@/lib/daraz/listing-access'
 import { linkPushedSkusToExistingInventory } from '@/lib/daraz/inventory-linker'
+import { syncPushedPricesToAvgSalesPrice } from '@/lib/daraz/sync-avg-prices'
+import { replaceUrlsInString } from '@/lib/supabase/storage-cleanup'
 
 // POST /api/daraz/products/create
 // Body: {
@@ -56,6 +58,8 @@ export async function POST(request: NextRequest) {
             salesPrice,
             campaign_price,
             campaignPrice,
+            mega_campaign_price,
+            megaCampaignPrice,
             mrp_price,
             mrpPrice
         } = body
@@ -410,7 +414,9 @@ export async function POST(request: NextRequest) {
                     success: true,
                     itemId: data.data?.item_id,
                     skus: data.data?.sku_list || [],
-                    pushedSellerSkus: enrichedSkus.map(s => s.sellerSku).filter(Boolean)
+                    pushedSellerSkus: enrichedSkus.map(s => s.sellerSku).filter(Boolean),
+                    migratedImages: darazMainImages,
+                    migratedDescription
                 })
 
             } catch (err: any) {
@@ -426,6 +432,25 @@ export async function POST(request: NextRequest) {
 
         // ── Auto-sync successful listing to main inventory list ──────────────────
         const successfulPushes = results.filter((r: any) => r.success)
+
+        // Build permanent Daraz CDN image URLs & replacement map from the first successful store push
+        const firstMigratedImages: string[] = Array.isArray(successfulPushes[0]?.migratedImages) && successfulPushes[0].migratedImages.length > 0
+            ? successfulPushes[0].migratedImages
+            : (Array.isArray(images) ? images : [])
+        const migratedImageMap: Record<string, string> = {}
+        if (Array.isArray(images)) {
+            (images as string[]).forEach((origUrl: string, idx: number) => {
+                const darazUrl = firstMigratedImages[idx]
+                if (origUrl && darazUrl && isAlreadyDarazCdn(darazUrl) && origUrl !== darazUrl) {
+                    migratedImageMap[origUrl] = darazUrl
+                }
+            })
+        }
+        const finalStoredImages: string[] = Array.isArray(images)
+            ? (images as string[]).map((u: string, idx: number) => migratedImageMap[u] || (firstMigratedImages[idx] && isAlreadyDarazCdn(firstMigratedImages[idx]) ? firstMigratedImages[idx] : u))
+            : firstMigratedImages
+        const finalStoredDescription = description ? replaceUrlsInString(description, migratedImageMap) : ''
+
         if (successfulPushes.length > 0) {
             try {
                 const supabase = await createAdminClient()
@@ -435,12 +460,16 @@ export async function POST(request: NextRequest) {
                 // If pushed from a cross-listed New Listing draft (has source_product_id), use smart slot / linked Combo linking
                 if (linkedSourceProductId) {
                     const effectiveSalesPrice = sales_price ?? salesPrice ?? skus[0]?.specialPrice ?? skus[0]?.special_price
-                    await linkPushedSkusToExistingInventory(
+                    const linkedOutcomes = await linkPushedSkusToExistingInventory(
                         supabase,
                         String(linkedSourceProductId),
                         successfulPushes.map((push: any) => {
                             const skuObj = push.skus?.[0]
                             const skuStr = skuObj?.seller_sku || skuObj?.sellerSku || push.pushedSellerSkus?.[0] || skus[0]?.sellerSku || ''
+                            const storeImgs = Array.isArray(push.migratedImages) && push.migratedImages.length > 0
+                                ? push.migratedImages
+                                : finalStoredImages
+                            const rawStoreDesc = resolvePerStoreValue(descriptionsPerStore, push.storeId, push.sellerAccount) || description || ''
                             return {
                                 storeId: push.storeId,
                                 sellerAccount: push.sellerAccount,
@@ -448,11 +477,11 @@ export async function POST(request: NextRequest) {
                                 itemId: push.itemId,
                                 skuId: skuObj?.sku_id || null,
                                 title: resolvePerStoreValue(titlesPerStore, push.storeId, push.sellerAccount) || name,
-                                description: resolvePerStoreValue(descriptionsPerStore, push.storeId, push.sellerAccount) || description || '',
+                                description: push.migratedDescription || replaceUrlsInString(rawStoreDesc, migratedImageMap),
                                 highlights: Array.isArray(resolvePerStoreValue(highlightsPerStore, push.storeId, push.sellerAccount))
                                     ? (resolvePerStoreValue(highlightsPerStore, push.storeId, push.sellerAccount) as string[]).join('\n')
                                     : (shortDescription || ''),
-                                images: Array.isArray(images) ? images : [],
+                                images: storeImgs,
                                 price: skus[0]?.price ? Number(skus[0].price) : null,
                                 specialPrice: effectiveSalesPrice !== undefined && effectiveSalesPrice !== null ? Number(effectiveSalesPrice) : null,
                                 primaryCategoryId: primaryCategory,
@@ -460,6 +489,26 @@ export async function POST(request: NextRequest) {
                             }
                         })
                     )
+
+                    const effectiveMarketPrice = effectiveSalesPrice ?? skus[0]?.price
+                    const effectiveCampPrice = campaign_price ?? campaignPrice ?? attributes?.campaign_price
+                    const effectiveMegaCampPrice = mega_campaign_price ?? megaCampaignPrice ?? attributes?.mega_campaign_price
+
+                    const slotsByProduct = new Map<string, Array<{ slot: number; sellerSku?: string | null }>>()
+                    for (const out of linkedOutcomes) {
+                        const list = slotsByProduct.get(out.linkedProductId) || []
+                        list.push({ slot: out.linkedSlot, sellerSku: out.sellerSku })
+                        slotsByProduct.set(out.linkedProductId, list)
+                    }
+                    for (const [prodId, slots] of slotsByProduct.entries()) {
+                        await syncPushedPricesToAvgSalesPrice(supabase, {
+                            productId: prodId,
+                            slots,
+                            marketPrice: effectiveMarketPrice,
+                            campaignPrice: effectiveCampPrice,
+                            megaCampaignPrice: effectiveMegaCampPrice
+                        })
+                    }
                 } else if (rawProductName) {
                     // Check if product already exists in products table by raw name
                     const { data: existing } = await supabase
@@ -480,6 +529,7 @@ export async function POST(request: NextRequest) {
                     })
 
                     let targetProductId = existing?.id
+                    const pushedSlots: Array<{ slot: number; sellerSku?: string | null }> = []
 
                     if (existing) {
                         console.log(`[DarazCreate] Product already exists in inventory: "${rawProductName}". Merging new store accounts...`)
@@ -491,11 +541,12 @@ export async function POST(request: NextRequest) {
                             const targetSku = payload[`seller_sku${i}`]
                             if (!targetAccount) continue
 
-                            // If this account is already listed in any slot, skip it
+                            // If this account is already listed in any slot, track its slot for price sync
                             let alreadyExists = false
                             for (let j = 1; j <= 4; j++) {
                                 if (existing[`seller_account${j}`] === targetAccount) {
                                     alreadyExists = true
+                                    pushedSlots.push({ slot: j, sellerSku: existing[`seller_sku${j}`] || targetSku })
                                     break
                                 }
                             }
@@ -507,6 +558,7 @@ export async function POST(request: NextRequest) {
                                     updatePayload[`seller_account${j}`] = targetAccount
                                     updatePayload[`seller_sku${j}`] = targetSku
                                     existing[`seller_account${j}`] = targetAccount // mark filled locally
+                                    pushedSlots.push({ slot: j, sellerSku: targetSku })
                                     break
                                 }
                             }
@@ -524,6 +576,11 @@ export async function POST(request: NextRequest) {
                         }
                         if (skus[0]?.price) {
                             baseUpdate.regular_price = Number(skus[0].price)
+                        }
+                        if (existing.image_url && migratedImageMap[existing.image_url]) {
+                            baseUpdate.image_url = migratedImageMap[existing.image_url]
+                        } else if (!existing.image_url && finalStoredImages[0]) {
+                            baseUpdate.image_url = finalStoredImages[0]
                         }
 
                         if (Object.keys(updatePayload).length > 0) {
@@ -548,7 +605,7 @@ export async function POST(request: NextRequest) {
                             .from('products')
                             .insert({
                                 product_name: rawProductName,
-                                image_url: images[0] || null,
+                                image_url: finalStoredImages[0] || null,
                                 product_type: 'single',
                                 status: 'Active',
                                 seller_account1: payload.seller_account1 || null,
@@ -565,7 +622,7 @@ export async function POST(request: NextRequest) {
                                 marketplace_sync_status: 'Done',
                                 website_sync_status: 'Pending',
                                 product_title: name,
-                                description: description || '',
+                                description: finalStoredDescription,
                                 highlights: shortDescription || '',
                                 regular_price: skus[0]?.price || 0,
                                 special_price: effectiveSalesPrice !== undefined && effectiveSalesPrice !== null ? Number(effectiveSalesPrice) : (skus[0]?.specialPrice || null),
@@ -577,6 +634,11 @@ export async function POST(request: NextRequest) {
 
                         if (newProd) {
                             targetProductId = newProd.id
+                        }
+                        for (let i = 1; i <= 4; i++) {
+                            if (payload[`seller_account${i}`] || payload[`seller_sku${i}`]) {
+                                pushedSlots.push({ slot: i, sellerSku: payload[`seller_sku${i}`] || null })
+                            }
                         }
                     }
 
@@ -595,33 +657,21 @@ export async function POST(request: NextRequest) {
                             })
                     }
 
-                    // Auto-upsert sales price (market_price) & campaign price into daraz_avg_prices
-                    const effectiveMarketPrice = sales_price ?? salesPrice ?? skus[0]?.specialPrice ?? skus[0]?.special_price
-                    const effectiveCampPrice = campaign_price ?? campaignPrice
+                    // Auto-upsert Daraz Price (Sales Price -> market_price), Campaign Price & M Campaign Price
+                    // into both daraz_avg_prices and daraz_sku_prices for /dashboard/sales/daraz/average-sales-price
+                    const effectiveMarketPrice = sales_price ?? salesPrice ?? skus[0]?.specialPrice ?? skus[0]?.special_price ?? skus[0]?.price
+                    const effectiveCampPrice = campaign_price ?? campaignPrice ?? attributes?.campaign_price
+                    const effectiveMegaCampPrice = mega_campaign_price ?? megaCampaignPrice ?? attributes?.mega_campaign_price
 
-                    const marketPriceNum = (effectiveMarketPrice !== undefined && effectiveMarketPrice !== null && String(effectiveMarketPrice).trim() !== '' && !isNaN(Number(effectiveMarketPrice)))
-                        ? Number(effectiveMarketPrice)
-                        : null
-                    const campaignPriceNum = (effectiveCampPrice !== undefined && effectiveCampPrice !== null && String(effectiveCampPrice).trim() !== '' && !isNaN(Number(effectiveCampPrice)))
-                        ? Number(effectiveCampPrice)
-                        : null
-
-                    if (targetProductId && (marketPriceNum !== null || campaignPriceNum !== null)) {
-                        console.log(`[DarazCreate] Syncing to daraz_avg_prices for ${targetProductId}: market_price=${marketPriceNum}, campaign_price=${campaignPriceNum}`)
-                        const avgPayload: Record<string, any> = {
-                            product_id: targetProductId,
-                            updated_at: new Date().toISOString()
-                        }
-                        if (marketPriceNum !== null) avgPayload.market_price = marketPriceNum
-                        if (campaignPriceNum !== null) avgPayload.campaign_price = campaignPriceNum
-
-                        const { error: avgErr } = await supabase
-                            .from('daraz_avg_prices')
-                            .upsert(avgPayload, { onConflict: 'product_id' })
-
-                        if (avgErr) {
-                            console.error('[DarazCreate] Failed to upsert daraz_avg_prices:', avgErr.message)
-                        }
+                    if (targetProductId) {
+                        console.log(`[DarazCreate] Syncing avg/SKU prices for ${targetProductId}: market_price=${effectiveMarketPrice}, campaign_price=${effectiveCampPrice}, mega_campaign_price=${effectiveMegaCampPrice}`)
+                        await syncPushedPricesToAvgSalesPrice(supabase, {
+                            productId: String(targetProductId),
+                            slots: pushedSlots,
+                            marketPrice: effectiveMarketPrice,
+                            campaignPrice: effectiveCampPrice,
+                            megaCampaignPrice: effectiveMegaCampPrice
+                        })
                     }
 
                     // Auto-insert MRP price into mrp_prices if provided
@@ -663,7 +713,9 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({
             success: true,
             partialFailure: anyFailed,
-            results
+            results,
+            migratedImages: !anyFailed ? finalStoredImages : undefined,
+            migratedImageMap: !anyFailed ? migratedImageMap : undefined
         })
 
     } catch (error: any) {
