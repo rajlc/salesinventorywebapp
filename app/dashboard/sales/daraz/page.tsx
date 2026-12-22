@@ -46,6 +46,14 @@ const ALL_DARAZ_MODULES = [
             hasPermission('Daraz', 'Average Sales Price'),
     },
     {
+        name: 'Daily Analysis Report',
+        icon: RefreshCw,
+        href: '/dashboard/sales/daraz/daily-analysis',
+        color: 'bg-rose-500',
+        check: (hasPermission: (m: string, s?: string) => boolean) =>
+            hasPermission('Daraz', 'Average Sales Price') || hasPermission('Daraz Listing'),
+    },
+    {
         name: 'Daraz Order Report',
         icon: FileText,
         href: '/dashboard/sales/daraz/order-report',

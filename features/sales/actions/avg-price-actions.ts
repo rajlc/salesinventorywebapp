@@ -21,6 +21,7 @@ export interface LivePriceDetail {
     quantity: number
     store_id: string
     status?: string | null
+    updated_at?: string | null
 }
 
 import { CompetitorItem, getCompetitorDataForProducts } from './competitor-actions'
@@ -105,88 +106,106 @@ export interface DarazAvgPriceItem {
 async function getSoldQuantitiesMap(days: number) {
     const supabase = await createAdminClient()
 
+    const safeDays = Number.isFinite(Number(days)) && Number(days) > 0 ? Number(days) : 60
     const startDate = new Date()
-    startDate.setDate(startDate.getDate() - days)
+    startDate.setDate(startDate.getDate() - safeDays)
     const startDateStr = startDate.toISOString().split('T')[0]
 
     const FETCH_SIZE = 1000
-    const NON_SOLD_STATUSES = [
-        'Returned Delivered', 'returned delivered',
-        'Customer Return Delivered', 'customer return delivered',
-        'Cancelled', 'cancelled', 'Cancel', 'cancel',
-        'unpaid', 'Unpaid',
-    ]
+    const NON_SOLD_STATUSES = new Set([
+        'returned delivered',
+        'customer return delivered',
+        'cancelled',
+        'cancel',
+        'unpaid',
+    ])
 
-    // 1. Get the total count first using a light head query
-    const { count, error: countError } = await supabase
-        .from('daraz_order_items')
-        .select('product_id, daraz_orders!inner(order_date)', { count: 'exact', head: true })
-        .not('product_id', 'is', null)
-        .gte('daraz_orders.order_date', startDateStr)
+    // 1. Fetch order IDs in the date window directly (avoids inner-join count timeouts on 90/120+ days)
+    const orderInfoMap = new Map<string, { order_status: string; deleted: boolean }>()
+    for (let from = 0; ; from += FETCH_SIZE) {
+        const { data: orders, error: ordersErr } = await supabase
+            .from('daraz_orders')
+            .select('id, order_status, deleted')
+            .gte('order_date', startDateStr)
+            .order('id', { ascending: true })
+            .range(from, from + FETCH_SIZE - 1)
 
-    if (countError || count === null || count === 0) {
-        if (countError) console.error('[getSoldQuantitiesMap] count error:', countError)
+        if (ordersErr) {
+            console.error('[getSoldQuantitiesMap] orders fetch error:', ordersErr.message)
+            break
+        }
+        if (!orders || orders.length === 0) break
+
+        for (const o of orders) {
+            if (!o.deleted) {
+                orderInfoMap.set(String(o.id), {
+                    order_status: String(o.order_status || ''),
+                    deleted: Boolean(o.deleted),
+                })
+            }
+        }
+        if (orders.length < FETCH_SIZE) break
+    }
+
+    const validOrderIds = Array.from(orderInfoMap.keys())
+    if (validOrderIds.length === 0) {
         return new Map<string, { total: number; accounts: Record<string, number> }>()
     }
 
-    // 2. Fetch pages concurrently
-    const totalPages = Math.ceil(count / FETCH_SIZE)
-    const pageQueries = []
-    for (let page = 0; page < totalPages; page++) {
-        const from = page * FETCH_SIZE
-        const to = from + FETCH_SIZE - 1
-        pageQueries.push(
-            supabase
-                .from('daraz_order_items')
-                .select(`
-                    product_id,
-                    quantity,
-                    item_status,
-                    seller_account,
-                    daraz_orders!inner(
-                        order_date,
-                        order_status,
-                        deleted
-                    )
-                `)
-                .not('product_id', 'is', null)
-                .gte('daraz_orders.order_date', startDateStr)
-                .range(from, to)
-        )
-    }
-
-    const pageResults = await Promise.all(pageQueries)
-    let rawItems: any[] = []
-    for (const res of pageResults) {
-        if (res.error) {
-            console.error('[getSoldQuantitiesMap] fetch page error:', res.error)
-            continue
-        }
-        if (res.data) {
-            rawItems = rawItems.concat(res.data)
-        }
+    // 2. Fetch order items for those order IDs in parallel chunks of 250
+    const CHUNK_SIZE = 250
+    const chunks: string[][] = []
+    for (let i = 0; i < validOrderIds.length; i += CHUNK_SIZE) {
+        chunks.push(validOrderIds.slice(i, i + CHUNK_SIZE))
     }
 
     const soldQtyMap = new Map<string, { total: number; accounts: Record<string, number> }>()
-    rawItems.forEach((item: any) => {
-        if (item.daraz_orders?.deleted) return
+    const CONCURRENCY = 6
+    for (let c = 0; c < chunks.length; c += CONCURRENCY) {
+        const batch = chunks.slice(c, c + CONCURRENCY)
+        const results = await Promise.all(
+            batch.map(async (orderIds) => {
+                const collected: any[] = []
+                for (let from = 0; ; from += FETCH_SIZE) {
+                    const { data, error } = await supabase
+                        .from('daraz_order_items')
+                        .select('order_id, product_id, quantity, item_status, seller_account')
+                        .in('order_id', orderIds)
+                        .not('product_id', 'is', null)
+                        .range(from, from + FETCH_SIZE - 1)
+                    if (error) {
+                        console.error('[getSoldQuantitiesMap] items chunk error:', error.message)
+                        break
+                    }
+                    if (!data || data.length === 0) break
+                    collected.push(...data)
+                    if (data.length < FETCH_SIZE) break
+                }
+                return collected
+            })
+        )
 
-        const status = (item.item_status || item.daraz_orders?.order_status || '').trim().toLowerCase()
-        const isNonSold = NON_SOLD_STATUSES.some(s => s.toLowerCase() === status)
-        if (isNonSold) return
+        for (const rows of results) {
+            for (const item of rows) {
+                const orderInfo = orderInfoMap.get(String(item.order_id))
+                if (!orderInfo || orderInfo.deleted) continue
+                const status = String(item.item_status || orderInfo.order_status || '').trim().toLowerCase()
+                if (NON_SOLD_STATUSES.has(status)) continue
 
-        const qty = item.quantity || 1
-        const pid = item.product_id
-        const sellerAccount = item.seller_account || 'Unknown'
-        if (pid) {
-            if (!soldQtyMap.has(pid)) {
-                soldQtyMap.set(pid, { total: 0, accounts: {} })
+                const qty = Number(item.quantity) || 1
+                const pid = item.product_id
+                const sellerAccount = item.seller_account || 'Unknown'
+                if (pid) {
+                    if (!soldQtyMap.has(pid)) {
+                        soldQtyMap.set(pid, { total: 0, accounts: {} })
+                    }
+                    const entry = soldQtyMap.get(pid)!
+                    entry.total += qty
+                    entry.accounts[sellerAccount] = (entry.accounts[sellerAccount] || 0) + qty
+                }
             }
-            const entry = soldQtyMap.get(pid)!
-            entry.total += qty
-            entry.accounts[sellerAccount] = (entry.accounts[sellerAccount] || 0) + qty
         }
-    })
+    }
 
     return soldQtyMap
 }
@@ -198,53 +217,30 @@ async function fetchAllRows(
     orderOptions?: { column: string; ascending?: boolean }[]
 ) {
     const BATCH_SIZE = 1000
+    const MAX_PAGES = 40 // safety ceiling: 40,000 rows
+    const allData: any[] = []
+
     try {
-        const { count, error: countErr } = await client
-            .from(table)
-            .select(selectQuery, { count: 'exact', head: true })
-
-        if (countErr || count === null || count === 0) {
-            const { data } = await client.from(table).select(selectQuery)
-            return data || []
-        }
-
-        const totalPages = Math.ceil(count / BATCH_SIZE)
-        if (totalPages <= 1) {
+        for (let page = 0; page < MAX_PAGES; page++) {
             let q = client.from(table).select(selectQuery)
-            if (orderOptions) {
+            if (orderOptions && orderOptions.length > 0) {
                 orderOptions.forEach(o => {
                     q = q.order(o.column, { ascending: o.ascending ?? true })
                 })
             }
-            const { data } = await q
-            return data || []
-        }
-
-        const pagePromises = []
-        for (let page = 0; page < totalPages; page++) {
-            let q = client.from(table).select(selectQuery)
-            if (orderOptions) {
-                orderOptions.forEach(o => {
-                    q = q.order(o.column, { ascending: o.ascending ?? true })
-                })
+            const { data, error } = await q.range(page * BATCH_SIZE, (page + 1) * BATCH_SIZE - 1)
+            if (error) {
+                console.error(`fetchAllRows page ${page} error for table ${table}:`, error.message)
+                break
             }
-            pagePromises.push(
-                q.range(page * BATCH_SIZE, (page + 1) * BATCH_SIZE - 1)
-            )
-        }
-
-        const pageResults = await Promise.all(pagePromises)
-        const allData: any[] = []
-        for (const res of pageResults) {
-            if (res.data) {
-                allData.push(...res.data)
-            }
+            if (!data || data.length === 0) break
+            allData.push(...data)
+            if (data.length < BATCH_SIZE) break
         }
         return allData
     } catch (err) {
         console.error(`fetchAllRows error for table ${table}:`, err)
-        const { data } = await client.from(table).select(selectQuery)
-        return data || []
+        return allData
     }
 }
 
@@ -605,7 +601,8 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
                         store_name: String(sp.store_name || 'Unknown'),
                         quantity: Number(sp.quantity || 0),
                         store_id: String(sp.store_id || ''),
-                        status: sp.status || 'active'
+                        status: sp.status || 'active',
+                        updated_at: sp.updated_at || null
                     }
 
                     // Key by slot index (sku_slot_N) and by raw SKU name
@@ -1200,9 +1197,35 @@ export async function pullDarazAvgPricesFromGoogleSheets() {
     }
 }
 
-export async function syncLiveSellerPrices() {
+export interface StoreSyncStatusEntry {
+    store_id: string
+    store_name: string
+    last_synced_at: string | null
+    synced_count: number
+    sync_error: string | null
+}
+
+export async function getDarazStoreSyncStatus(): Promise<Record<string, StoreSyncStatusEntry>> {
     try {
-        const supabase = await createClient()
+        const supabase = await createAdminClient()
+        const { data } = await supabase
+            .from('app_settings')
+            .select('value')
+            .eq('key', 'daraz_store_sync_status')
+            .maybeSingle()
+        if (data?.value && typeof data.value === 'object') {
+            return data.value as Record<string, StoreSyncStatusEntry>
+        }
+    } catch {
+        // ignore
+    }
+    return {}
+}
+
+export async function syncLiveSellerPrices(opts?: { storeId?: string; useAdminClient?: boolean }) {
+    try {
+        const supabase = opts?.useAdminClient ? await createAdminClient() : await createClient()
+        const adminSupabase = await createAdminClient()
         const appKey = process.env.NEXT_PUBLIC_DARAZ_APP_KEY
         const appSecret = process.env.DARAZ_APP_SECRET
         const apiUrl = process.env.DARAZ_API_URL || 'https://api.daraz.com.np/rest'
@@ -1211,21 +1234,38 @@ export async function syncLiveSellerPrices() {
             throw new Error('Missing Daraz API credentials')
         }
 
-        const { data: tokens, error: tokensErr } = await supabase.from('daraz_api_tokens').select('*').eq('app_type', 'order')
-        if (tokensErr || !tokens || tokens.length === 0) {
-            throw new Error('No connected seller stores found')
+        let tokenQuery = supabase.from('daraz_api_tokens').select('*').eq('app_type', 'order')
+        if (opts?.storeId) {
+            tokenQuery = tokenQuery.eq('store_id', opts.storeId)
         }
+        const { data: tokens, error: tokensErr } = await tokenQuery
+        if (tokensErr || !tokens || tokens.length === 0) {
+            throw new Error(opts?.storeId ? 'No Daraz API token found for the selected store' : 'No connected seller stores found')
+        }
+
+        // Load store display names from online_stores as fallback
+        const { data: onlineStores } = await adminSupabase
+            .from('online_stores')
+            .select('id, seller_account')
+        const onlineStoreNameById = new Map<string, string>(
+            (onlineStores || []).map((s: any) => [String(s.id), String(s.seller_account || '')])
+        )
 
         const allLivePricesToUpsert: any[] = []
         const activeSkusPerStore = new Map<string, Set<string>>()
         const failedStores = new Map<string, string>() // store_id -> reason (skip cleanup so live prices are not wiped)
+        const syncedCountPerStore = new Map<string, number>()
 
         for (const token of tokens) {
-            const storeName = STORE_NAME_MAP[token.account] || (token.account ? token.account.split('@')[0] : 'Unknown Store')
+            const storeName =
+                onlineStoreNameById.get(String(token.store_id)) ||
+                STORE_NAME_MAP[token.account] ||
+                (token.account ? token.account.split('@')[0] : 'Unknown Store')
             const limit = 50
             let offset = 0
             let hasMore = true
             activeSkusPerStore.set(token.store_id, new Set<string>())
+            syncedCountPerStore.set(token.store_id, 0)
 
             while (hasMore) {
                 const params: Record<string, any> = {
@@ -1287,6 +1327,7 @@ export async function syncLiveSellerPrices() {
                                         if (!isNaN(q)) stockQty = q
                                     }
 
+                                    syncedCountPerStore.set(token.store_id, (syncedCountPerStore.get(token.store_id) || 0) + 1)
                                     allLivePricesToUpsert.push({
                                         store_id: token.store_id,
                                         store_name: storeName,
@@ -1368,6 +1409,38 @@ export async function syncLiveSellerPrices() {
             }
         }
 
+        // Persist per-store last_synced_at & sync_error for Daily Analysis & Average Sales visibility
+        const syncedAtIso = new Date().toISOString()
+        const existingSyncStatus = await getDarazStoreSyncStatus()
+        const nextSyncStatus: Record<string, StoreSyncStatusEntry> = { ...existingSyncStatus }
+        for (const token of tokens) {
+            const sid = String(token.store_id)
+            const sName =
+                onlineStoreNameById.get(sid) ||
+                STORE_NAME_MAP[token.account] ||
+                (token.account ? token.account.split('@')[0] : 'Unknown Store')
+            const errMsg = failedStores.get(token.store_id) || null
+            nextSyncStatus[sid] = {
+                store_id: sid,
+                store_name: sName,
+                last_synced_at: errMsg ? (existingSyncStatus[sid]?.last_synced_at || null) : syncedAtIso,
+                synced_count: syncedCountPerStore.get(token.store_id) || 0,
+                sync_error: errMsg,
+            }
+        }
+        try {
+            await adminSupabase.from('app_settings').upsert(
+                {
+                    key: 'daraz_store_sync_status',
+                    value: nextSyncStatus,
+                    updated_at: syncedAtIso,
+                },
+                { onConflict: 'key' }
+            )
+        } catch (syncStatusErr: any) {
+            console.warn('[syncLiveSellerPrices] Failed to persist daraz_store_sync_status:', syncStatusErr?.message)
+        }
+
         // Trigger automatic website price push if discount settings are active
         try {
             await autoUpdateWebsitePrices()
@@ -1375,10 +1448,21 @@ export async function syncLiveSellerPrices() {
             console.error('[AUTO-PRICE] Auto update website prices error:', err.message)
         }
 
-        revalidatePath('/dashboard/sales/daraz/average-sales-price')
+        try {
+            revalidatePath('/dashboard/sales/daraz/average-sales-price')
+            revalidatePath('/dashboard/sales/daraz/daily-analysis')
+        } catch {
+            // ignore when called outside request context
+        }
         inMemoryAvgPricesCache.clear()
         const failedMsg = failedStores.size > 0 ? ` | FAILED stores (token may be expired, reconnect): ${Array.from(failedStores.values()).join('; ')}` : ''
-        return { success: true, count: allLivePricesToUpsert.length, message: `Successfully synced Live Prices & Live Stock for ${allLivePricesToUpsert.length} SKUs across all stores${failedMsg}` }
+        return {
+            success: true,
+            count: allLivePricesToUpsert.length,
+            synced_at: syncedAtIso,
+            store_status: nextSyncStatus,
+            message: `Successfully synced Live Prices & Live Stock for ${allLivePricesToUpsert.length} SKUs${opts?.storeId ? '' : ' across all stores'}${failedMsg}`
+        }
     } catch (error: any) {
         console.error('syncLiveSellerPrices Error:', error)
         return { success: false, message: error.message || 'Unknown error occurred during live price sync' }

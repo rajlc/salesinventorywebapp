@@ -63,10 +63,14 @@ async function loadInventorySlots(supabase: any): Promise<{ byKey: Map<string, I
  *  - Daraz SKUs that are not in Inventory are stored in `daraz_unmatched_skus`.
  *  - Stock is NOT synced. Local drafts are never overwritten.
  */
-export async function syncDarazListingsAction(opts?: { storeId?: string }): Promise<DarazListingsSyncResult> {
-    const scope = await getRequestListingScope()
-    if (!scope.userId) throw new Error('Not authenticated')
-    if (!scope.canEdit) throw new Error('You have view-only access to Daraz Listing')
+export async function syncDarazListingsAction(opts?: { storeId?: string; skipAuthCheck?: boolean }): Promise<DarazListingsSyncResult> {
+    let scope = { restricted: false, allowedStoreIds: [] as string[], userId: '__cron__' as string | null, canEdit: true }
+    if (!opts?.skipAuthCheck) {
+        const reqScope = await getRequestListingScope()
+        if (!reqScope.userId) throw new Error('Not authenticated')
+        if (!reqScope.canEdit) throw new Error('You have view-only access to Daraz Listing')
+        scope = reqScope
+    }
 
     const appKey = process.env.NEXT_PUBLIC_DARAZ_APP_KEY?.trim()
     const appSecret = process.env.DARAZ_APP_SECRET?.trim()

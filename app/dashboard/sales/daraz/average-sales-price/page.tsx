@@ -79,6 +79,7 @@ export default function DarazAverageSalesPricePage() {
 
     const [isUpdatingStock, setIsUpdatingStock] = useState(false)
     const [stockFilter, setStockFilter] = useState<'all' | 'stock_out' | 'low_stock' | 'final_stock'>('all')
+    const [marginFilter, setMarginFilter] = useState<'all' | 'negative' | 'low' | 'healthy' | 'high'>('all')
     const [showPriorityOnly, setShowPriorityOnly] = useState<boolean>(false)
     const [filterAccount, setFilterAccount] = useState<string>('')
     const [livePriceFilter, setLivePriceFilter] = useState<'' | 'daraz' | 'website' | 'mrp'>('')
@@ -135,11 +136,12 @@ export default function DarazAverageSalesPricePage() {
     const [search, setSearch] = useState('')
     const [debouncedSearch, setDebouncedSearch] = useState('')
 
-    const hasFilters = search || filterAccount || stockFilter !== 'all' || livePriceFilter || filterHasPurchasing || showPriorityOnly;
+    const hasFilters = search || filterAccount || stockFilter !== 'all' || marginFilter !== 'all' || livePriceFilter || filterHasPurchasing || showPriorityOnly;
     const clearFilters = () => {
         setSearch('')
         setFilterAccount('')
         setStockFilter('all')
+        setMarginFilter('all')
         setLivePriceFilter('')
         setFilterHasPurchasing(false)
         setShowPriorityOnly(false)
@@ -1648,7 +1650,33 @@ export default function DarazAverageSalesPricePage() {
         })
     }
 
-    const allSellerAccounts = Array.from(new Set(data.flatMap(d => d.seller_accounts || []))).filter(Boolean).sort()
+    // Deduplicate seller account labels case-insensitively (prevents duplicate "Balaju" / "Balaju Shop" noise)
+    const allSellerAccounts = (() => {
+        const canonicalMap = new Map<string, string>()
+        for (const d of data) {
+            for (const rawAcc of d.seller_accounts || []) {
+                const clean = String(rawAcc || '').trim()
+                if (!clean) continue
+                const key = clean.toLowerCase().replace(/\s+/g, ' ')
+                if (!canonicalMap.has(key)) {
+                    canonicalMap.set(key, clean)
+                }
+            }
+        }
+        return Array.from(canonicalMap.values()).sort((a, b) => a.localeCompare(b))
+    })()
+
+    const latestLiveSyncedAt = (() => {
+        let maxIso: string | null = null
+        for (const d of data) {
+            for (const lp of Object.values(d.live_prices || {})) {
+                if (lp?.updated_at && (!maxIso || lp.updated_at > maxIso)) {
+                    maxIso = lp.updated_at
+                }
+            }
+        }
+        return maxIso
+    })()
 
     const filteredData = data.filter(item => {
         let matches = true;
@@ -1658,7 +1686,8 @@ export default function DarazAverageSalesPricePage() {
         }
 
         if (filterAccount && matches) {
-            matches = item.seller_accounts?.includes(filterAccount) || false;
+            const targetAccLower = filterAccount.trim().toLowerCase()
+            matches = (item.seller_accounts || []).some(acc => String(acc || '').trim().toLowerCase() === targetAccLower)
         }
 
         if (livePriceFilter === 'daraz' && matches) {
@@ -1739,6 +1768,41 @@ export default function DarazAverageSalesPricePage() {
             matches = !!item.has_price_alert;
         } else if (competitorFilter === 'has_competitors' && matches) {
             matches = (item.competitors?.length ?? 0) > 0;
+        }
+
+        if (marginFilter !== 'all' && matches) {
+            const purchasing = Number(item.purchasing_price || 0)
+            if (purchasing <= 0) {
+                matches = false
+            } else {
+                const liveEntries = Object.values(item.live_prices || {}).filter(lp => (lp.special_price || lp.price || 0) > 0)
+                const refSelling = liveEntries.length > 0
+                    ? Number(liveEntries[0].special_price || liveEntries[0].price || 0)
+                    : Number(item.market_price || 0)
+                if (refSelling <= 0) {
+                    matches = false
+                } else {
+                    const commRate = item.exact_category_commission ?? item.commission_percent ?? 12
+                    const profitRes = calculateExactProductProfit({
+                        sellingPrice: refSelling,
+                        purchasingPrice: purchasing,
+                        categoryCommissionRate: commRate,
+                        otherFees
+                    })
+                    const marginPct = profitRes.profit !== null ? (profitRes.profit / purchasing) * 100 : null
+                    if (marginPct === null) {
+                        matches = false
+                    } else if (marginFilter === 'negative') {
+                        matches = marginPct < 0
+                    } else if (marginFilter === 'low') {
+                        matches = marginPct >= 0 && marginPct < 10
+                    } else if (marginFilter === 'healthy') {
+                        matches = marginPct >= 10 && marginPct < 20
+                    } else if (marginFilter === 'high') {
+                        matches = marginPct >= 20
+                    }
+                }
+            }
         }
 
         return matches;
@@ -2034,13 +2098,28 @@ export default function DarazAverageSalesPricePage() {
         <div className="flex flex-col h-[calc(100vh-64px)] overflow-hidden bg-gray-50 dark:bg-zinc-900">
             {/* Header */}
             <div className="bg-white dark:bg-zinc-900 px-[24px] py-[18px] flex flex-col gap-4 z-20 shadow-sm">
-                <div>
-                    <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100 flex items-center gap-2">
-                        <Link href="/dashboard/sales/daraz" className="p-1 hover:bg-gray-100 rounded md:hidden">
-                            <ArrowLeft size={20} />
-                        </Link>
-                        Average Sales Price
-                    </h1>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                        <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100 flex items-center gap-2">
+                            <Link href="/dashboard/sales/daraz" className="p-1 hover:bg-gray-100 rounded md:hidden">
+                                <ArrowLeft size={20} />
+                            </Link>
+                            Average Sales Price
+                        </h1>
+                        <span
+                            className="text-xs text-gray-500 dark:text-gray-400 bg-gray-100 dark:bg-zinc-800 px-2.5 py-1 rounded-full font-medium"
+                            title="Exact timestamp of the most recent Daraz Live Prices & Stock sync"
+                        >
+                            Last Synced: {latestLiveSyncedAt ? new Date(latestLiveSyncedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }) : 'Not synced yet'}
+                        </span>
+                    </div>
+                    <Link
+                        href="/dashboard/sales/daraz/daily-analysis"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-xs transition-colors"
+                    >
+                        <TrendingUp size={14} />
+                        Open Daily Analysis Report
+                    </Link>
                 </div>
 
                 <div className="flex items-center gap-[12px] w-full overflow-x-auto hide-scrollbar">
@@ -2130,6 +2209,22 @@ export default function DarazAverageSalesPricePage() {
                         <option value="final_stock">🔒 Final Stock (Locked)</option>
                         <option value="stock_out">Stock Out</option>
                         <option value="low_stock">Low Stock (&lt;15)</option>
+                    </select>
+
+                    <select
+                        value={marginFilter}
+                        onChange={(e) => {
+                            setMarginFilter(e.target.value as any);
+                            setCurrentPage(1);
+                        }}
+                        className={`h-[42px] min-w-[160px] px-[12px] rounded-[12px] transition-all border text-[13px] font-semibold outline-none focus:ring-4 focus:ring-indigo-500/10 cursor-pointer ${marginFilter !== 'all' ? 'bg-[#FEF2F2] text-[#B91C1C] border-[#FECACA]' : 'bg-white text-gray-700 border-[#E5E7EB] hover:bg-gray-50'}`}
+                        title="Filter products by net profit margin % on purchasing cost"
+                    >
+                        <option value="all">All Margin %</option>
+                        <option value="negative">Negative (&lt;0%)</option>
+                        <option value="low">Low Margin (0–10%)</option>
+                        <option value="healthy">Healthy (10–20%)</option>
+                        <option value="high">High Margin (20%+)</option>
                     </select>
 
                     <select
