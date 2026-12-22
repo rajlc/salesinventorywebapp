@@ -55,6 +55,40 @@ function formatDateTime(iso?: string | null): string {
     })
 }
 
+function highlightsToEditableLines(raw: string | string[] | null | undefined): string {
+    if (!raw) return ''
+    if (Array.isArray(raw)) {
+        return raw
+            .flatMap((item) => highlightsToEditableLines(item).split('\n'))
+            .filter(Boolean)
+            .join('\n')
+    }
+    const str = String(raw).trim()
+    if (!str) return ''
+    if (/<li[\s>]/i.test(str)) {
+        const items: string[] = []
+        const re = /<li[^>]*>([\s\S]*?)<\/li>/gi
+        let m: RegExpExecArray | null
+        while ((m = re.exec(str)) !== null) {
+            const text = m[1]
+                .replace(/<[^>]+>/g, '')
+                .replace(/&nbsp;/gi, ' ')
+                .replace(/&amp;/gi, '&')
+                .replace(/&lt;/gi, '<')
+                .replace(/&gt;/gi, '>')
+                .trim()
+            if (text) items.push(text)
+        }
+        if (items.length > 0) return items.join('\n')
+    }
+    return str
+        .replace(/<[^>]+>/g, '\n')
+        .split(/\r?\n/)
+        .map((l) => l.replace(/^[•\-\*\s]+/, '').trim())
+        .filter(Boolean)
+        .join('\n')
+}
+
 function DailyAnalysisContent() {
     const searchParams = useSearchParams()
     const initialDate = searchParams.get('date') || ''
@@ -106,6 +140,8 @@ function DailyAnalysisContent() {
     const [seoEditTitle, setSeoEditTitle] = useState<string>('')
     const [seoEditDesc, setSeoEditDesc] = useState<string>('')
     const [seoEditHighlights, setSeoEditHighlights] = useState<string>('')
+    const [seoDescViewMode, setSeoDescViewMode] = useState<'edit' | 'preview'>('edit')
+    const [seoPushError, setSeoPushError] = useState<string | null>(null)
     const [pushingSeo, setPushingSeo] = useState<boolean>(false)
 
     // Link SKU modal (for Unmatched active SKUs)
@@ -312,8 +348,11 @@ function DailyAnalysisContent() {
         setTimeout(() => URL.revokeObjectURL(url), 1000)
     }
 
-    const submitRows = async (rowsPayload: any[], successLabel: string) => {
-        if (!report || rowsPayload.length === 0) return
+    const submitRows = async (
+        rowsPayload: any[],
+        successLabel: string
+    ): Promise<{ ok: boolean; succeeded: number; failed: number; errors: string[] } | null> => {
+        if (!report || rowsPayload.length === 0) return null
         setSubmitting(true)
         setBannerMessage(null)
         try {
@@ -332,24 +371,40 @@ function DailyAnalysisContent() {
 
             const resultData = json.data
             const nextResults: Record<string, RowResultBanner> = { ...rowResults }
+            const errors: string[] = []
             for (const item of resultData.results || []) {
                 const k = item.listing_id || rowKey(item.store_id || report.store?.id || '', item.seller_sku || '')
+                const errText = item.error || 'Failed'
+                if (!item.success) {
+                    errors.push(`${item.seller_sku || item.listing_id || 'Item'}: ${errText}`)
+                }
                 nextResults[k] = {
                     success: Boolean(item.success),
                     verified: item.verified,
                     message: item.success
                         ? item.verification_note || (item.verified ? 'Applied & Verified on Daraz' : 'Applied')
-                        : item.error || 'Failed',
+                        : errText,
                 }
             }
             setRowResults(nextResults)
             setBannerMessage({
                 type: resultData.failed === 0 ? 'success' : 'error',
-                text: `${successLabel}: ${resultData.succeeded} succeeded, ${resultData.failed} failed.`,
+                text:
+                    errors.length > 0
+                        ? `${successLabel}: ${resultData.succeeded} succeeded, ${resultData.failed} failed — ${errors.slice(0, 3).join(' | ')}`
+                        : `${successLabel}: ${resultData.succeeded} succeeded, ${resultData.failed} failed.`,
             })
             await fetchReport({ fresh: true })
+            return {
+                ok: resultData.failed === 0 && resultData.succeeded > 0,
+                succeeded: Number(resultData.succeeded || 0),
+                failed: Number(resultData.failed || 0),
+                errors,
+            }
         } catch (err: any) {
-            setBannerMessage({ type: 'error', text: err?.message || 'Submission failed' })
+            const msg = err?.message || 'Submission failed'
+            setBannerMessage({ type: 'error', text: msg })
+            return { ok: false, succeeded: 0, failed: rowsPayload.length, errors: [msg] }
         } finally {
             setSubmitting(false)
         }
@@ -454,20 +509,41 @@ function DailyAnalysisContent() {
 
     const openSeoPreviewModal = (row: any) => {
         setSeoPreviewRow(row)
-        setSeoEditTitle(row.preview_title || row.title || '')
-        setSeoEditDesc(row.preview_description || row.description || '')
-        const hl = Array.isArray(row.preview_highlights)
-            ? row.preview_highlights.join('\n')
-            : row.highlights || ''
+        setSeoPushError(null)
+        setSeoDescViewMode('edit')
+        setSeoEditTitle((row.preview_title || row.title || '').trim())
+        setSeoEditDesc((row.preview_description || row.description || '').trim())
+        const hl = highlightsToEditableLines(row.preview_highlights || row.highlights)
         setSeoEditHighlights(hl)
     }
 
     const handleApprovePushSeo = async () => {
         if (!seoPreviewRow) return
-        if (!window.confirm(`Approve and push this SEO update live to Daraz for SKU "${seoPreviewRow.seller_sku}"?`)) return
+        setSeoPushError(null)
+        const trimmedTitle = seoEditTitle.trim()
+        const trimmedDesc = seoEditDesc.trim()
+        if (!trimmedTitle) {
+            setSeoPushError('Product Title is required before pushing to Daraz.')
+            return
+        }
+        if (trimmedTitle.length > 255) {
+            setSeoPushError('Product Title cannot exceed 255 characters.')
+            return
+        }
+        if (!trimmedDesc) {
+            setSeoPushError('Product Description is required before pushing to Daraz.')
+            return
+        }
+        if (
+            !window.confirm(
+                `Push updated Title, Description & Highlights live to Daraz for SKU "${seoPreviewRow.seller_sku}" (${seoPreviewRow.store_name})?`
+            )
+        ) {
+            return
+        }
         setPushingSeo(true)
         try {
-            await submitRows(
+            const res = await submitRows(
                 [
                     {
                         seller_sku: seoPreviewRow.seller_sku,
@@ -476,14 +552,21 @@ function DailyAnalysisContent() {
                         product_id: seoPreviewRow.product_id,
                         listing_id: seoPreviewRow.listing_id,
                         action: 'seo_approve_push',
-                        title: seoEditTitle,
-                        description: seoEditDesc,
-                        highlights: seoEditHighlights,
+                        title: trimmedTitle,
+                        description: trimmedDesc,
+                        highlights: seoEditHighlights.trim(),
                     },
                 ],
-                'Approved SEO Push'
+                'Push to Daraz (SEO)'
             )
-            setSeoPreviewRow(null)
+            if (res && res.ok) {
+                setSeoPreviewRow(null)
+            } else {
+                setSeoPushError(
+                    res?.errors?.[0] ||
+                        'Push to Daraz failed. Check your Title, Description, Highlights, or Daraz API token.'
+                )
+            }
         } finally {
             setPushingSeo(false)
         }
@@ -1412,37 +1495,69 @@ function DailyAnalysisContent() {
                                                     )}
                                                 </td>
                                                 <td className="p-3 text-right">
-                                                    {r.seo_status === 'preview_ready' ? (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => openSeoPreviewModal(r)}
-                                                            className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                                                    <div className="inline-flex items-center justify-end gap-1.5">
+                                                        {r.seo_status === 'preview_ready' ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => openSeoPreviewModal(r)}
+                                                                className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 shadow-2xs"
+                                                            >
+                                                                <Eye size={12} />
+                                                                Review &amp; Approve
+                                                            </button>
+                                                        ) : (
+                                                            <>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => openSeoPreviewModal(r)}
+                                                                    className="px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-[11px] font-semibold inline-flex items-center gap-1"
+                                                                    title="Edit & push Title, Description, Highlights to Daraz"
+                                                                >
+                                                                    <Send size={11} />
+                                                                    Edit &amp; Push
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() =>
+                                                                        submitRows(
+                                                                            [
+                                                                                {
+                                                                                    seller_sku: r.seller_sku,
+                                                                                    store_id: r.store_id,
+                                                                                    store: r.store_name,
+                                                                                    product_id: r.product_id,
+                                                                                    listing_id: r.listing_id,
+                                                                                    action: 'seo_fix',
+                                                                                },
+                                                                            ],
+                                                                            'Queued for Muse AI'
+                                                                        )
+                                                                    }
+                                                                    className="px-2.5 py-1 rounded-md border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 text-[11px] font-semibold"
+                                                                >
+                                                                    Queue SEO Fix
+                                                                </button>
+                                                            </>
+                                                        )}
+                                                    </div>
+                                                    {rowResults[r.listing_id] && (
+                                                        <div
+                                                            className={`mt-1 text-[10px] font-semibold flex items-center justify-end gap-1 ${
+                                                                rowResults[r.listing_id].success
+                                                                    ? 'text-emerald-600'
+                                                                    : 'text-rose-600'
+                                                            }`}
+                                                            title={rowResults[r.listing_id].message}
                                                         >
-                                                            <Eye size={12} />
-                                                            Review &amp; Approve
-                                                        </button>
-                                                    ) : (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() =>
-                                                                submitRows(
-                                                                    [
-                                                                        {
-                                                                            seller_sku: r.seller_sku,
-                                                                            store_id: r.store_id,
-                                                                            store: r.store_name,
-                                                                            product_id: r.product_id,
-                                                                            listing_id: r.listing_id,
-                                                                            action: 'seo_fix',
-                                                                        },
-                                                                    ],
-                                                                    'Queued for Muse AI'
-                                                                )
-                                                            }
-                                                            className="px-2.5 py-1 rounded-md border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 text-[11px] font-semibold"
-                                                        >
-                                                            Queue SEO Fix
-                                                        </button>
+                                                            {rowResults[r.listing_id].success ? (
+                                                                <CheckCircle2 size={11} />
+                                                            ) : (
+                                                                <XCircle size={11} />
+                                                            )}
+                                                            <span className="max-w-[180px] truncate">
+                                                                {rowResults[r.listing_id].message}
+                                                            </span>
+                                                        </div>
                                                     )}
                                                 </td>
                                             </tr>
@@ -2065,23 +2180,43 @@ function DailyAnalysisContent() {
                                     Review &amp; Approve SEO Update — {seoPreviewRow.seller_sku}
                                 </h3>
                                 <p className="text-[11px] text-slate-500">
-                                    Store: {seoPreviewRow.store_name} • Edit below if needed, then click Approve &amp; Push to update live on Daraz.
+                                    Store: <strong className="text-slate-700 dark:text-zinc-300">{seoPreviewRow.store_name}</strong>
+                                    {seoPreviewRow.daraz_item_id ? ` • Item #${seoPreviewRow.daraz_item_id}` : ''} • Review or edit Title, Highlights &amp; Description below, then click <strong>Push to Daraz</strong>.
                                 </p>
                             </div>
-                            <button type="button" onClick={() => setSeoPreviewRow(null)}>
+                            <button type="button" disabled={pushingSeo} onClick={() => setSeoPreviewRow(null)}>
                                 <X size={16} className="text-slate-400" />
                             </button>
                         </div>
 
                         <div className="p-5 overflow-y-auto space-y-4 text-xs">
+                            {seoPushError && (
+                                <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-200 flex items-start gap-2">
+                                    <AlertTriangle size={15} className="shrink-0 mt-0.5 text-rose-600" />
+                                    <div className="min-w-0">
+                                        <div className="font-bold">Push to Daraz Failed</div>
+                                        <div className="text-[11px] break-words mt-0.5">{seoPushError}</div>
+                                    </div>
+                                </div>
+                            )}
+
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700">
                                     <div className="text-[10px] font-bold uppercase text-slate-400 mb-1">Current Live Title</div>
                                     <div className="text-slate-700 dark:text-zinc-300">{seoPreviewRow.title || '(Empty)'}</div>
                                 </div>
                                 <div className="p-3 rounded-lg bg-emerald-50/50 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900/50">
-                                    <div className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300 mb-1">
-                                        Approved New Title (Editable)
+                                    <div className="flex items-center justify-between mb-1">
+                                        <span className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300">
+                                            Product Title to Push *
+                                        </span>
+                                        <span
+                                            className={`text-[10px] font-mono ${
+                                                seoEditTitle.length > 255 ? 'text-rose-600 font-bold' : 'text-slate-400'
+                                            }`}
+                                        >
+                                            {seoEditTitle.length}/255
+                                        </span>
                                     </div>
                                     <input
                                         type="text"
@@ -2093,48 +2228,95 @@ function DailyAnalysisContent() {
                             </div>
 
                             <div>
-                                <label className="block text-[11px] font-bold text-slate-700 dark:text-zinc-300 mb-1">
-                                    Highlights (one bullet per line)
-                                </label>
+                                <div className="flex items-center justify-between mb-1">
+                                    <label className="block text-[11px] font-bold text-slate-700 dark:text-zinc-300">
+                                        Highlights to Push (one bullet per line — auto-formatted as Daraz bullet list)
+                                    </label>
+                                    <span className="text-[10px] text-slate-400">
+                                        {seoEditHighlights.split(/\r?\n/).filter((l) => l.trim()).length} bullets
+                                    </span>
+                                </div>
                                 <textarea
-                                    rows={4}
+                                    rows={5}
                                     value={seoEditHighlights}
                                     onChange={(e) => setSeoEditHighlights(e.target.value)}
+                                    placeholder="Enter product highlights, one bullet per line..."
                                     className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs font-mono"
                                 />
                             </div>
 
                             <div>
-                                <label className="block text-[11px] font-bold text-slate-700 dark:text-zinc-300 mb-1">
-                                    Description (HTML)
-                                </label>
-                                <textarea
-                                    rows={6}
-                                    value={seoEditDesc}
-                                    onChange={(e) => setSeoEditDesc(e.target.value)}
-                                    className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs font-mono"
-                                />
+                                <div className="flex items-center justify-between mb-1">
+                                    <label className="block text-[11px] font-bold text-slate-700 dark:text-zinc-300">
+                                        Description to Push (HTML or Plain Text) *
+                                    </label>
+                                    <div className="inline-flex rounded-md border border-slate-200 dark:border-zinc-700 overflow-hidden text-[10px] font-semibold">
+                                        <button
+                                            type="button"
+                                            onClick={() => setSeoDescViewMode('edit')}
+                                            className={`px-2 py-0.5 ${
+                                                seoDescViewMode === 'edit'
+                                                    ? 'bg-slate-800 text-white'
+                                                    : 'bg-white dark:bg-zinc-800 text-slate-500'
+                                            }`}
+                                        >
+                                            Edit HTML
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setSeoDescViewMode('preview')}
+                                            className={`px-2 py-0.5 ${
+                                                seoDescViewMode === 'preview'
+                                                    ? 'bg-slate-800 text-white'
+                                                    : 'bg-white dark:bg-zinc-800 text-slate-500'
+                                            }`}
+                                        >
+                                            Visual Preview
+                                        </button>
+                                    </div>
+                                </div>
+                                {seoDescViewMode === 'edit' ? (
+                                    <textarea
+                                        rows={7}
+                                        value={seoEditDesc}
+                                        onChange={(e) => setSeoEditDesc(e.target.value)}
+                                        placeholder="Enter detailed product description..."
+                                        className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs font-mono"
+                                    />
+                                ) : (
+                                    <div
+                                        className="w-full min-h-[150px] max-h-[260px] overflow-y-auto p-3 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50/70 dark:bg-zinc-950 prose prose-xs max-w-none"
+                                        dangerouslySetInnerHTML={{
+                                            __html: seoEditDesc || '<p class="text-slate-400 italic">(Empty description)</p>',
+                                        }}
+                                    />
+                                )}
                             </div>
                         </div>
 
-                        <div className="px-5 py-3 border-t border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 flex justify-end gap-2">
-                            <button
-                                type="button"
-                                disabled={pushingSeo}
-                                onClick={() => setSeoPreviewRow(null)}
-                                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-200"
-                            >
-                                Cancel
-                            </button>
-                            <button
-                                type="button"
-                                disabled={pushingSeo}
-                                onClick={handleApprovePushSeo}
-                                className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                            >
-                                {pushingSeo ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
-                                Approve &amp; Push to Daraz
-                            </button>
+                        <div className="px-5 py-3 border-t border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-slate-500">
+                                Updates <strong>Title</strong>, <strong>Description</strong> &amp; <strong>Highlights</strong> live on Daraz.
+                            </span>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    disabled={pushingSeo}
+                                    onClick={() => setSeoPreviewRow(null)}
+                                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-200 dark:hover:bg-zinc-800"
+                                >
+                                    Cancel
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={pushingSeo}
+                                    onClick={handleApprovePushSeo}
+                                    className="px-4 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 shadow-xs"
+                                >
+                                    {pushingSeo ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
+                                    {pushingSeo ? 'Pushing to Daraz...' : 'Push to Daraz'}
+                                </button>
+                            </div>
                         </div>
                     </div>
                 </div>

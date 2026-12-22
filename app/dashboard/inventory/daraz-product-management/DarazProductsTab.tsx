@@ -580,6 +580,84 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                                                 Shared Daraz item with {(l.shared_with || []).join(', ') || 'other SKUs'}: title/description/highlights apply to ALL SKUs of this item.
                                             </div>
                                         )}
+                                        {/* Compact mobile-only Daraz Sales Price & Stock summary */}
+                                        <div className="flex md:hidden flex-wrap items-center gap-2 pt-0.5 text-[11px] tabular-nums">
+                                            <span className="font-bold text-gray-900 dark:text-gray-100">
+                                                {l.current_sales_price != null && Number(l.current_sales_price) > 0
+                                                    ? `NPR ${Number(l.current_sales_price).toLocaleString()}`
+                                                    : 'Price: N/A'}
+                                            </span>
+                                            <span
+                                                className={`px-1.5 py-0.5 rounded-full font-semibold border ${
+                                                    l.live_stock == null
+                                                        ? 'bg-gray-100 text-gray-500 border-gray-200'
+                                                        : Number(l.live_stock) === 0
+                                                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                                            : Number(l.live_stock) < 15
+                                                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                                                : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                                }`}
+                                            >
+                                                Stock: {l.live_stock != null ? Number(l.live_stock).toLocaleString() : '—'}
+                                            </span>
+                                        </div>
+                                    </div>
+
+                                    {/* Middle column: Current Daraz Sales Price & Stock Quantity */}
+                                    <div className="hidden md:flex flex-col items-end justify-center gap-1.5 px-4 border-l border-r border-gray-100 dark:border-zinc-800/80 min-w-[175px] shrink-0">
+                                        <div className="text-right tabular-nums">
+                                            <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+                                                Daraz Sales Price
+                                            </div>
+                                            {l.current_sales_price != null && Number(l.current_sales_price) > 0 ? (
+                                                <div className="flex items-baseline justify-end gap-1.5">
+                                                    <span className="text-sm font-bold text-gray-900 dark:text-gray-100">
+                                                        NPR {Number(l.current_sales_price).toLocaleString()}
+                                                    </span>
+                                                    {l.live_mrp_price != null &&
+                                                        Number(l.live_mrp_price) > Number(l.current_sales_price) && (
+                                                            <span className="text-[11px] text-gray-400 line-through">
+                                                                {Number(l.live_mrp_price).toLocaleString()}
+                                                            </span>
+                                                        )}
+                                                </div>
+                                            ) : (
+                                                <span className="text-xs text-gray-400 italic">Price: N/A</span>
+                                            )}
+                                        </div>
+
+                                        <div className="flex items-center justify-end gap-1.5">
+                                            {l.live_stock !== null && l.live_stock !== undefined ? (
+                                                <span
+                                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums border ${
+                                                        Number(l.live_stock) === 0
+                                                            ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800'
+                                                            : Number(l.live_stock) < 15
+                                                                ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
+                                                                : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                                                    }`}
+                                                    title={
+                                                        l.live_synced_at
+                                                            ? `Live Daraz stock synced ${timeAgo(l.live_synced_at)}`
+                                                            : 'Live Daraz stock quantity'
+                                                    }
+                                                >
+                                                    Stock: {Number(l.live_stock).toLocaleString()}
+                                                    {Number(l.live_stock) === 0
+                                                        ? ' (Out)'
+                                                        : Number(l.live_stock) < 15
+                                                            ? ' (Low)'
+                                                            : ''}
+                                                </span>
+                                            ) : (
+                                                <span
+                                                    className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-gray-100 dark:bg-zinc-800 text-gray-500 border border-gray-200 dark:border-zinc-700"
+                                                    title='Click "Sync Products from Daraz" to load live stock quantity'
+                                                >
+                                                    Stock: —
+                                                </span>
+                                            )}
+                                        </div>
                                     </div>
 
                                     <div className="flex flex-col items-end gap-1.5 shrink-0">

@@ -4,8 +4,37 @@ import { createAdminClient } from '@/lib/supabase/server'
 import { signRequest } from '@/features/sales/actions/daraz-sync-order'
 import { getRequestListingScope } from '@/lib/daraz/listing-access'
 import { computeContentScore, normSku, normAccount } from '@/lib/daraz/listings'
+import { getValidAccessToken } from '@/lib/daraz/client'
+import {
+    getDarazStoreSyncStatus,
+    revalidateDarazAvgPricesCache,
+    type StoreSyncStatusEntry,
+} from '@/features/sales/actions/avg-price-actions'
 import axios from 'axios'
 import { revalidatePath } from 'next/cache'
+
+function extractDarazSkuStockQty(sku: any): number {
+    if (Array.isArray(sku?.multiWarehouseInventories) && sku.multiWarehouseInventories.length > 0) {
+        const mwSum = sku.multiWarehouseInventories.reduce((acc: number, item: any) => {
+            const q = parseInt(item.totalQuantity ?? item.quantity ?? item.sellableQuantity ?? item.multiWarehouseQuantity ?? 0, 10)
+            return acc + (Number.isNaN(q) ? 0 : q)
+        }, 0)
+        if (mwSum > 0) return mwSum
+    }
+    if (sku?.Available !== undefined && sku?.Available !== null) {
+        const avail = parseInt(String(sku.Available), 10)
+        if (!Number.isNaN(avail) && avail > 0) return avail
+    }
+    if (sku?.available !== undefined && sku?.available !== null) {
+        const avail = parseInt(String(sku.available), 10)
+        if (!Number.isNaN(avail) && avail > 0) return avail
+    }
+    if (sku?.quantity !== undefined && sku?.quantity !== null) {
+        const q = parseInt(String(sku.quantity), 10)
+        if (!Number.isNaN(q)) return q
+    }
+    return 0
+}
 
 export interface DarazListingsSyncStoreResult {
     storeId: string
@@ -102,6 +131,8 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
     const results: DarazListingsSyncStoreResult[] = []
     const nowIso = new Date().toISOString()
     const categoryPathMap = new Map<string, string>()
+    const existingSyncStatus = await getDarazStoreSyncStatus()
+    const nextSyncStatus: Record<string, StoreSyncStatusEntry> = { ...existingSyncStatus }
 
     for (const store of stores) {
         const storeResult: DarazListingsSyncStoreResult = {
@@ -109,15 +140,28 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
         }
         results.push(storeResult)
 
-        const { data: tokenData } = await supabase
-            .from('daraz_api_tokens')
-            .select('access_token')
-            .eq('store_id', store.id)
-            .eq('app_type', 'order')
-            .maybeSingle()
+        let accessToken: string | null = null
+        try {
+            accessToken = await getValidAccessToken(store.id, 'order')
+        } catch {
+            const { data: tokenData } = await supabase
+                .from('daraz_api_tokens')
+                .select('access_token')
+                .eq('store_id', store.id)
+                .eq('app_type', 'order')
+                .maybeSingle()
+            accessToken = tokenData?.access_token || null
+        }
 
-        if (!tokenData?.access_token) {
+        if (!accessToken) {
             storeResult.error = 'No Daraz token (reconnect this store)'
+            nextSyncStatus[String(store.id)] = {
+                store_id: String(store.id),
+                store_name: store.seller_account,
+                last_synced_at: existingSyncStatus[String(store.id)]?.last_synced_at || null,
+                synced_count: existingSyncStatus[String(store.id)]?.synced_count || 0,
+                sync_error: storeResult.error,
+            }
             continue
         }
 
@@ -126,7 +170,7 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
             try {
                 const catParams: Record<string, any> = {
                     app_key: appKey,
-                    access_token: tokenData.access_token,
+                    access_token: accessToken,
                     timestamp: Date.now().toString(),
                     sign_method: 'sha256'
                 }
@@ -149,6 +193,7 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
 
         const matchedRows = new Map<string, any>()       // key product_id|slot
         const unmatchedRows = new Map<string, any>()     // key sku
+        const livePriceRows = new Map<string, any>()     // key normSku(sellerSku) for active SKUs
         let fetchComplete = false
 
         try {
@@ -156,7 +201,7 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
             for (let pageIndex = 0; pageIndex < 200; pageIndex++) {
                 const params: Record<string, any> = {
                     app_key: appKey,
-                    access_token: tokenData.access_token,
+                    access_token: accessToken,
                     timestamp: Date.now().toString(),
                     sign_method: 'sha256',
                     filter: 'all',
@@ -189,6 +234,32 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
                         const sellerSku = (sku.SellerSku || '').trim()
                         if (!sellerSku) continue
                         const images: string[] = (sku.Images && sku.Images.length > 0) ? sku.Images : (item.images || [])
+                        const skuStatusVal = String(sku.Status || sku.status || item.primary_status || item.status || 'active').toLowerCase()
+                        const isSkuInactive =
+                            skuStatusVal === 'inactive' ||
+                            skuStatusVal === 'deleted' ||
+                            skuStatusVal === 'suspended' ||
+                            skuStatusVal === 'deactivated'
+                        const stockQty = extractDarazSkuStockQty(sku)
+                        const parsedPrice = sku.price != null ? parseFloat(String(sku.price)) : 0
+                        const parsedSpecial =
+                            sku.special_price != null && parseFloat(String(sku.special_price)) > 0
+                                ? parseFloat(String(sku.special_price))
+                                : null
+
+                        if (!isSkuInactive) {
+                            livePriceRows.set(normSku(sellerSku), {
+                                store_id: store.id,
+                                store_name: store.seller_account,
+                                seller_sku: sellerSku,
+                                sku_id: sku.SkuId ? String(sku.SkuId) : null,
+                                price: Number.isFinite(parsedPrice) ? parsedPrice : 0,
+                                special_price: parsedSpecial !== null && Number.isFinite(parsedSpecial) ? parsedSpecial : null,
+                                quantity: stockQty,
+                                updated_at: nowIso,
+                            })
+                        }
+
                         const slot = resolveSlot(store.seller_account, sellerSku)
 
                         if (!slot) {
@@ -261,9 +332,30 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
         }
         storeResult.unmatched = unmatchedRows.size
 
+        // Also persist live prices & stock quantities into daraz_live_prices so Daraz Products,
+        // Average Sales Price, and Daily Analysis stay 100% in sync from a single click!
+        for (const part of chunk([...livePriceRows.values()], 300)) {
+            const { error } = await supabase.from('daraz_live_prices').upsert(part, { onConflict: 'store_id,seller_sku' })
+            if (error) console.error('[DarazListingsSync] daraz_live_prices upsert error:', error.message)
+        }
+
         // Only clean up when we saw the COMPLETE store catalogue
         if (fetchComplete && !storeResult.error) {
             await supabase.from('daraz_unmatched_skus').delete().eq('store_id', store.id).lt('last_seen_at', nowIso)
+
+            // Clean up inactive/removed SKUs from daraz_live_prices for this store
+            if (livePriceRows.size > 0) {
+                const { data: existingLive } = await supabase
+                    .from('daraz_live_prices')
+                    .select('seller_sku')
+                    .eq('store_id', store.id)
+                const staleLiveSkus = (existingLive || [])
+                    .map((r: any) => r.seller_sku)
+                    .filter((s: string) => s && !livePriceRows.has(normSku(s)))
+                for (const part of chunk(staleLiveSkus, 100)) {
+                    await supabase.from('daraz_live_prices').delete().eq('store_id', store.id).in('seller_sku', part)
+                }
+            }
 
             const { data: existing } = await supabase
                 .from('daraz_listings')
@@ -278,6 +370,27 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
             }
             storeResult.removed = goneIds.length
         }
+
+        nextSyncStatus[String(store.id)] = {
+            store_id: String(store.id),
+            store_name: store.seller_account,
+            last_synced_at: storeResult.error ? (existingSyncStatus[String(store.id)]?.last_synced_at || null) : nowIso,
+            synced_count: livePriceRows.size,
+            sync_error: storeResult.error || null,
+        }
+    }
+
+    try {
+        await supabase.from('app_settings').upsert(
+            {
+                key: 'daraz_store_sync_status',
+                value: nextSyncStatus,
+                updated_at: nowIso,
+            },
+            { onConflict: 'key' }
+        )
+    } catch {
+        // ignore
     }
 
     // Inventory changed (SKU/account removed or re-assigned) -> drop listing rows that no longer map to an inventory slot
@@ -294,7 +407,14 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
         console.warn('[DarazListingsSync] stale cleanup warning:', e.message)
     }
 
-    revalidatePath('/dashboard/inventory/daraz-product-management')
+    await revalidateDarazAvgPricesCache()
+    try {
+        revalidatePath('/dashboard/inventory/daraz-product-management')
+        revalidatePath('/dashboard/sales/daraz/average-sales-price')
+        revalidatePath('/dashboard/sales/daraz/daily-analysis')
+    } catch {
+        // ignore outside request context
+    }
 
     const totalMatched = results.reduce((a, r) => a + r.matched, 0)
     const totalUnmatched = results.reduce((a, r) => a + r.unmatched, 0)

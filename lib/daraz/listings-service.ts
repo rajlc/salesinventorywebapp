@@ -2,6 +2,7 @@ import axios from 'axios'
 import { createAdminClient } from '@/lib/supabase/server'
 import { getValidAccessToken, buildSignedParams, API_URL } from '@/lib/daraz/client'
 import { buildProductUpdateXml } from '@/lib/daraz/xml-builder'
+import { migrateImagesToDaraz } from '@/lib/daraz/image-migrate'
 import { generateDarazListingContent } from '@/lib/daraz/ai-generate-service'
 import type { ListingScope } from '@/lib/daraz/listing-access'
 import {
@@ -235,11 +236,57 @@ export async function queryListings(scope: ListingScope, params: ListingQueryPar
         for (const p of prods || []) productMap.set(String(p.id), p)
     }
 
+    // Batch-load live Daraz stock & current sales price from daraz_live_prices for this page's SKUs
+    const pageSkus = Array.from(
+        new Set(
+            (rows || [])
+                .flatMap((r: any) => {
+                    const prod = productMap.get(r.product_id)
+                    const invSku = prod?.[`seller_sku${r.slot}`]?.trim()
+                    return [r.seller_sku, invSku].filter(Boolean)
+                })
+                .map((s: any) => String(s).trim())
+                .filter(Boolean)
+        )
+    )
+    const livePriceByStoreSku = new Map<string, any>()
+    const livePriceBySkuOnly = new Map<string, any>()
+    if (pageSkus.length > 0) {
+        const { data: liveRows } = await supabase
+            .from('daraz_live_prices')
+            .select('store_id, seller_sku, price, special_price, quantity, updated_at')
+            .in('seller_sku', pageSkus)
+        for (const lr of liveRows || []) {
+            const skuLow = String(lr.seller_sku || '').trim().toLowerCase()
+            if (!skuLow) continue
+            if (lr.store_id) {
+                livePriceByStoreSku.set(`${lr.store_id}|${skuLow}`, lr)
+            }
+            if (!livePriceBySkuOnly.has(skuLow)) {
+                livePriceBySkuOnly.set(skuLow, lr)
+            }
+        }
+    }
+
     // Sibling count per product (to hint when a product has multiple listings)
     const listings = (rows || []).map((r: any) => {
         const prod = productMap.get(r.product_id)
         const invSku = prod?.[`seller_sku${r.slot}`]?.trim() || null
         const invAccount = prod?.[`seller_account${r.slot}`]?.trim() || null
+        const effectiveSku = invSku || r.seller_sku
+        const skuLow = String(effectiveSku || '').trim().toLowerCase()
+        const liveRow =
+            (r.store_id ? livePriceByStoreSku.get(`${r.store_id}|${skuLow}`) : null) ||
+            (r.store_id && r.seller_sku ? livePriceByStoreSku.get(`${r.store_id}|${String(r.seller_sku).trim().toLowerCase()}`) : null) ||
+            livePriceBySkuOnly.get(skuLow) ||
+            null
+        const liveMrp = liveRow?.price != null ? Number(liveRow.price) : (r.price != null ? Number(r.price) : null)
+        const liveSpecial =
+            liveRow?.special_price != null && Number(liveRow.special_price) > 0
+                ? Number(liveRow.special_price)
+                : (r.special_price != null && Number(r.special_price) > 0 ? Number(r.special_price) : null)
+        const currentSalesPrice = liveSpecial ?? liveMrp
+        const liveStock = liveRow && liveRow.quantity !== undefined && liveRow.quantity !== null ? Number(liveRow.quantity) : null
         const inventoryChanged = !!prod && (
             (invSku || '').toLowerCase() !== (r.seller_sku || '').toLowerCase() ||
             (invAccount && (invAccount.toLowerCase() !== (r.seller_account || '').toLowerCase()))
@@ -264,8 +311,13 @@ export async function queryListings(scope: ListingScope, params: ListingQueryPar
         return {
             ...r,
             product_name: prod?.product_name || r.title || '',
-            seller_sku: invSku || r.seller_sku,
+            seller_sku: effectiveSku,
             seller_account: invAccount || r.seller_account,
+            live_stock: liveStock,
+            current_sales_price: currentSalesPrice,
+            live_mrp_price: liveMrp,
+            live_special_price: liveSpecial,
+            live_synced_at: liveRow?.updated_at || r.last_synced_at || null,
             inventory_changed: inventoryChanged,
             inventory_slots: { used: slotsUsed, free: Math.max(0, 4 - slotsUsed), full: slotsUsed >= 4 },
             inventory_product_code: prod?.product_id ?? null,
@@ -511,22 +563,85 @@ export async function pushListing(scope: ListingScope, id: string, text?: Listin
     const supabase = await createAdminClient()
     const listing = await loadListing(supabase, scope, id)
 
-    const title = (text?.title ?? listing.draft_title ?? '').trim()
-    const descRaw = text?.description ?? listing.draft_description ?? ''
-    const hlRaw = text?.highlights ?? listing.draft_highlights ?? ''
+    const title = (text?.title ?? listing.draft_title ?? listing.title ?? '').trim()
+    const descRaw = (text?.description ?? listing.draft_description ?? listing.description ?? '').trim()
+    const hlRaw = (text?.highlights ?? listing.draft_highlights ?? listing.highlights ?? '').trim()
     if (!title) throw new ListingError('Nothing to push: save a draft (or provide a title) first')
     if (title.length > 255) throw new ListingError('Title is too long (max 255 characters)')
-    if (!descRaw.trim()) throw new ListingError('Description is required')
+    if (!descRaw) throw new ListingError('Description is required to push to Daraz')
     if (!listing.daraz_item_id) throw new ListingError('This listing has no Daraz Item ID. Run Sync Products from Daraz first.')
     if (listing.removed_from_daraz) throw new ListingError('This listing no longer exists on Daraz')
     if (!listing.store_id) throw new ListingError('No Daraz store linked to this listing')
 
-    const description = formatDescriptionHtml(descRaw)
-    const highlights = formatHighlightsHtml(hlRaw)
-
     const accessToken = await getValidAccessToken(listing.store_id, 'order')
 
+    // Auto-migrate any non-Daraz external <img src="..."> URLs in description HTML to Daraz CDN
+    let descForDaraz = descRaw
+    const imgSrcRegex = /<img[^>]+src=["']([^"']+)["']/gi
+    const externalImgUrls: string[] = []
+    let imgMatch: RegExpExecArray | null
+    while ((imgMatch = imgSrcRegex.exec(descRaw)) !== null) {
+        const u = imgMatch[1]
+        if (u && /^https?:\/\//i.test(u) && !/(slatic\.net|alicdn\.com|daraz\.com)/i.test(u)) {
+            if (!externalImgUrls.includes(u)) externalImgUrls.push(u)
+        }
+    }
+    if (externalImgUrls.length > 0) {
+        try {
+            const migrated = await migrateImagesToDaraz(externalImgUrls, accessToken)
+            externalImgUrls.forEach((orig, idx) => {
+                if (migrated[idx] && migrated[idx] !== orig) {
+                    descForDaraz = descForDaraz.split(orig).join(migrated[idx])
+                }
+            })
+        } catch (migErr: any) {
+            console.warn('[DarazListingsPush] Description image migration warning:', migErr?.message)
+        }
+    }
+
+    const description = formatDescriptionHtml(descForDaraz)
+    const highlights = formatHighlightsHtml(hlRaw)
+
+    // Resolve safe live SKU price/id for fallback attempts that require a <Skus> block
+    let resolvedSkuId = listing.daraz_sku_id || undefined
+    let resolvedPrice = listing.price != null ? Number(listing.price) : 0
+    let resolvedSpecial = listing.special_price != null ? Number(listing.special_price) : 0
+
+    const ensureLiveSkuInfo = async () => {
+        if (resolvedSkuId && resolvedPrice > 0) return
+        try {
+            const itemParams = buildSignedParams('/product/item/get', accessToken, {
+                item_id: String(listing.daraz_item_id)
+            })
+            const itemRes = await axios.get(`${API_URL}/product/item/get`, { params: itemParams, timeout: 15_000 })
+            if (itemRes.data?.code === '0' || itemRes.data?.code === 0) {
+                const liveSkus: any[] = itemRes.data?.data?.skus || []
+                const target =
+                    liveSkus.find((s: any) => String(s.SellerSku || '').trim().toLowerCase() === String(listing.seller_sku || '').trim().toLowerCase()) ||
+                    liveSkus[0]
+                if (target) {
+                    if (target.SkuId) resolvedSkuId = String(target.SkuId)
+                    if (target.price) resolvedPrice = parseFloat(String(target.price)) || resolvedPrice
+                    if (target.special_price) resolvedSpecial = parseFloat(String(target.special_price)) || resolvedSpecial
+                }
+            }
+        } catch {
+            // best-effort fallback
+        }
+    }
+
     const post = async (withSku: boolean, withEnglish: boolean) => {
+        const skuEntry =
+            withSku && resolvedPrice > 0
+                ? [{
+                    skuId: resolvedSkuId,
+                    sellerSku: listing.seller_sku,
+                    price: resolvedPrice,
+                    // Daraz strictly rejects special_price >= price
+                    specialPrice: resolvedSpecial > 0 && resolvedSpecial < resolvedPrice ? resolvedSpecial : undefined
+                } as any]
+                : []
+
         const xml = buildProductUpdateXml({
             itemId: listing.daraz_item_id,
             name: title,
@@ -539,14 +654,7 @@ export async function pushListing(scope: ListingScope, id: string, text?: Listin
                     description_en: description
                 }
                 : {},
-            skus: withSku && listing.price
-                ? [{
-                    skuId: listing.daraz_sku_id || undefined,
-                    sellerSku: listing.seller_sku,
-                    price: Number(listing.price),
-                    specialPrice: listing.special_price ? Number(listing.special_price) : undefined
-                } as any]
-                : []
+            skus: skuEntry
         })
         const params = buildSignedParams('/product/update', accessToken, { payload: xml })
         const body = new URLSearchParams()
@@ -554,22 +662,29 @@ export async function pushListing(scope: ListingScope, id: string, text?: Listin
             if (v !== undefined && v !== null) body.append(k, String(v))
         }
         const res = await axios.post(`${API_URL}/product/update`, body.toString(), {
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            timeout: 25_000
         })
         return res.data
     }
 
+    // 4-step resilient Daraz /product/update fallback chain
     let resData = await post(false, true)
     let ok = resData?.code === '0' || resData?.code === 0
     if (!ok) {
-        // Some Daraz accounts require a Sku block on update: retry once with the current SKU values
-        const retry = await post(true, true)
-        if (retry?.code === '0' || retry?.code === 0) { resData = retry; ok = true } else { resData = retry }
+        // Retry without *_en attributes (categories that don't support multi-language keys)
+        const r2 = await post(false, false)
+        if (r2?.code === '0' || r2?.code === 0) { resData = r2; ok = true } else { resData = r2 }
     }
-    if (!ok && /_en|attribute/i.test(formatPushError(resData))) {
-        // Fallback for categories that do not define *_en multi-language attributes
-        const fallback = await post(true, false)
-        if (fallback?.code === '0' || fallback?.code === 0) { resData = fallback; ok = true }
+    if (!ok) {
+        // Some Daraz accounts require a <Skus> block on /product/update
+        await ensureLiveSkuInfo()
+        const r3 = await post(true, true)
+        if (r3?.code === '0' || r3?.code === 0) { resData = r3; ok = true } else { resData = r3 }
+    }
+    if (!ok) {
+        const r4 = await post(true, false)
+        if (r4?.code === '0' || r4?.code === 0) { resData = r4; ok = true } else { resData = r4 }
     }
 
     const now = new Date().toISOString()

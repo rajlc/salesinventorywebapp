@@ -1259,47 +1259,106 @@ export async function executeDailyAnalysisSubmission(
                 if (!listing) throw new Error('Daraz listing not found')
 
                 const queueEntry = seoQueueCache[row.listing_id]
-                const titleToPush = row.title ?? queueEntry?.preview_title ?? listing.draft_title
-                const descToPush = row.description ?? queueEntry?.preview_description ?? listing.draft_description
-                const hlRaw = row.highlights ?? queueEntry?.preview_highlights ?? listing.draft_highlights
-                const hlToPush = Array.isArray(hlRaw) ? hlRaw.join('\n') : hlRaw
-
-                if (!titleToPush && !descToPush && !hlToPush) {
-                    throw new Error('No preview or draft content available to push')
+                const pickText = (...vals: Array<string | null | undefined>) => {
+                    for (const v of vals) {
+                        if (typeof v === 'string' && v.trim().length > 0) return v.trim()
+                    }
+                    return ''
+                }
+                const normalizeHl = (val: string | string[] | null | undefined): string => {
+                    if (Array.isArray(val)) return val.map((x) => String(x || '').trim()).filter(Boolean).join('\n')
+                    return typeof val === 'string' ? val.trim() : ''
                 }
 
-                // Save edits to draft first, then push via Daraz API
-                await saveListingDraft(
-                    opts.scope,
-                    row.listing_id,
-                    {
-                        title: titleToPush || undefined,
-                        description: descToPush || undefined,
-                        highlights: hlToPush || undefined,
-                    },
-                    'ui'
+                const titleToPush = pickText(
+                    row.title,
+                    queueEntry?.preview_title,
+                    listing.draft_title,
+                    listing.title
                 )
-                const pushRes = await pushListing(
-                    opts.scope,
-                    row.listing_id,
-                    {
-                        title: titleToPush || undefined,
-                        description: descToPush || undefined,
-                        highlights: hlToPush || undefined,
-                    },
-                    'ui'
+                const descToPush = pickText(
+                    row.description,
+                    queueEntry?.preview_description,
+                    listing.draft_description,
+                    listing.description
                 )
+                const hlToPush = pickText(
+                    normalizeHl(row.highlights),
+                    normalizeHl(queueEntry?.preview_highlights),
+                    listing.draft_highlights,
+                    listing.highlights
+                )
+
+                if (!titleToPush) {
+                    throw new Error('Title is required to push to Daraz')
+                }
+                if (!descToPush) {
+                    throw new Error('Description is required to push to Daraz')
+                }
+
+                let pushRes: any
+                try {
+                    // Save edits to draft first, then push Title, Description & Highlights via Daraz API
+                    await saveListingDraft(
+                        opts.scope,
+                        row.listing_id,
+                        {
+                            title: titleToPush,
+                            description: descToPush,
+                            highlights: hlToPush || undefined,
+                        },
+                        'ui'
+                    )
+                    pushRes = await pushListing(
+                        opts.scope,
+                        row.listing_id,
+                        {
+                            title: titleToPush,
+                            description: descToPush,
+                            highlights: hlToPush || undefined,
+                        },
+                        'ui'
+                    )
+                } catch (pushErr: any) {
+                    const errMsg = pushErr?.message || 'Daraz SEO push failed'
+                    await appendDailyAuditEntry(supabase, {
+                        actor_id: opts.actorId,
+                        actor_name: opts.actorName,
+                        source: 'erp_ui',
+                        action: 'seo_push',
+                        store_id: listing.store_id,
+                        store_name: listing.seller_account || storeName,
+                        seller_sku: listing.seller_sku,
+                        product_id: listing.product_id,
+                        listing_id: listing.id,
+                        before: { title: listing.title },
+                        after: { title: titleToPush },
+                        verified: false,
+                        success: false,
+                        error: errMsg,
+                        report_id: opts.reportId,
+                    })
+                    throw new Error(errMsg)
+                }
 
                 const pushedAt = new Date().toISOString()
-                if (seoQueueCache[row.listing_id]) {
-                    seoQueueCache[row.listing_id] = {
-                        ...seoQueueCache[row.listing_id],
-                        status: 'pushed',
-                        pushed_at: pushedAt,
-                        pushed_by: opts.actorName,
-                    }
-                    await saveSeoQueueMap(supabase, seoQueueCache)
+                seoQueueCache[row.listing_id] = {
+                    ...(seoQueueCache[row.listing_id] || {
+                        listing_id: row.listing_id,
+                        seller_sku: listing.seller_sku,
+                        store_id: listing.store_id,
+                        store_name: listing.seller_account || storeName,
+                        requested_at: pushedAt,
+                        requested_by: opts.actorName,
+                    }),
+                    status: 'pushed',
+                    preview_title: titleToPush,
+                    preview_description: descToPush,
+                    preview_highlights: hlToPush ? hlToPush.split(/\r?\n/).filter(Boolean) : [],
+                    pushed_at: pushedAt,
+                    pushed_by: opts.actorName,
                 }
+                await saveSeoQueueMap(supabase, seoQueueCache)
 
                 const audit = await appendDailyAuditEntry(supabase, {
                     actor_id: opts.actorId,
@@ -1312,20 +1371,27 @@ export async function executeDailyAnalysisSubmission(
                     product_id: listing.product_id,
                     listing_id: listing.id,
                     before: { title: listing.title },
-                    after: { title: titleToPush, pushed_at: pushedAt },
+                    after: {
+                        title: titleToPush,
+                        highlights_updated: Boolean(hlToPush),
+                        description_length: descToPush.length,
+                        pushed_at: pushedAt,
+                    },
                     verified: true,
-                    verification_note: 'Approved by human & pushed to Daraz',
+                    verification_note: 'Title, Description & Highlights pushed to Daraz',
                     success: true,
                     report_id: opts.reportId,
                 })
 
                 results.push({
                     seller_sku: listing.seller_sku,
+                    store_id: listing.store_id,
                     store: listing.seller_account || storeName,
                     listing_id: listing.id,
                     action: row.action,
                     success: true,
                     verified: true,
+                    verification_note: 'Title, Description & Highlights pushed to Daraz',
                     push_result: pushRes,
                     audit_id: audit.id,
                 })
@@ -1472,7 +1538,9 @@ export async function executeDailyAnalysisSubmission(
         } catch (err: any) {
             results.push({
                 seller_sku: row.seller_sku,
+                store_id: storeId || undefined,
                 store: storeName,
+                listing_id: row.listing_id,
                 action: row.action,
                 success: false,
                 error: err?.message || 'Action failed',
