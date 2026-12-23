@@ -141,8 +141,11 @@ export const SUPPORT_COMMANDS = [
     { command: '/checkproduct', label: 'Check Product', description: 'Full product info, live prices across stores, profit & Daraz links', example: '/checkproduct Vacuum Flask' },
     { command: '/checkstock', label: 'Check Stock', description: 'Check ERP Stock Ledger + Daraz live stock per store', example: '/checkstock Hair Serum' },
     { command: '/stockout', label: 'Stock Out', description: 'Mark a product out of stock (0) on Daraz with live verification', example: '/stockout Garlic Chopper' },
-    { command: '/restock', label: 'Restock', description: 'Set Daraz stock quantity (e.g. /restock <product> 50)', example: '/restock Weighing Scale 50' },
+    { command: '/restock', label: 'Stock In / Restock', description: 'Set Daraz stock quantity (e.g. /restock <product> 50)', example: '/restock Weighing Scale 50' },
     { command: '/priceincrease', label: 'Price Increase', description: 'Recalculate 20% profit price after cost increase & push to Daraz', example: '/priceincrease Weighing Scale 480' },
+    { command: '/setprice', label: 'Set Daraz Price', description: 'Set a custom selling price directly on Daraz', example: '/setprice Weighing Scale 999' },
+    { command: '/lowstock', label: 'Out & Low Stock', description: 'Show out-of-stock and low-stock products from latest AI Analysis', example: '/lowstock' },
+    { command: '/variance', label: 'Price Variance', description: 'Show below-breakeven & >5% price variance alerts', example: '/variance' },
     { command: '/deadstock', label: 'Dead Stock', description: 'Top dead stock items from latest AI Analysis report', example: '/deadstock' },
     { command: '/summary', label: 'AI Summary', description: 'Latest AI Product Analysis health score & highlights', example: '/summary' },
 ]
@@ -192,9 +195,9 @@ export async function searchSupportProducts(
             .limit(safeLimit)
         products = data || []
     } else {
-        const clean = q.replace(/[%_,()]/g, ' ').trim()
-        const pattern = `%${clean}%`
-        const prefixPattern = `${clean}%`
+        const clean = q.replace(/[%_,()"]/g, ' ').replace(/\s+/g, ' ').trim()
+        const pattern = `"%${clean}%"`
+        const prefixPattern = `"${clean}%"`
 
         // 1. Prefix matches first (exact "@P" -> "@Pa" feel!)
         const { data: prefixRows } = await supabase
@@ -314,7 +317,27 @@ export async function searchSupportProducts(
 
 // ── Complete Product 360° Snapshot (fast single-product queries) ────────────
 
-export async function getProductSnapshot(supabase: any, productId: string): Promise<ProductSnapshot | null> {
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+    return new Promise((resolve) => {
+        const t = setTimeout(() => resolve(fallback), ms)
+        promise
+            .then((val) => {
+                clearTimeout(t)
+                resolve(val)
+            })
+            .catch(() => {
+                clearTimeout(t)
+                resolve(fallback)
+            })
+    })
+}
+
+export async function getProductSnapshot(
+    supabase: any,
+    productId: string,
+    opts?: { includeLedgerAndSales?: boolean }
+): Promise<ProductSnapshot | null> {
+    const includeSlow = opts?.includeLedgerAndSales !== false
     const { data: prod } = await supabase
         .from('products')
         .select('*')
@@ -370,21 +393,29 @@ export async function getProductSnapshot(supabase: any, productId: string): Prom
             .limit(1),
         getDarazOtherFees().catch(() => []),
         loadAllCategoryCommissions(supabase).catch(() => []),
-        supabase
-            .from('stock_ledger_view')
-            .select('total_stock')
-            .eq('id', productId)
-            .maybeSingle()
-            .then((r: any) => r)
-            .catch(() => ({ data: null })),
-        supabase
-            .from('daraz_order_items')
-            .select('quantity, item_status, daraz_orders!inner(order_date, order_status, deleted)')
-            .eq('product_id', productId)
-            .gte('daraz_orders.order_date', cutoff60)
-            .limit(500)
-            .then((r: any) => r)
-            .catch(() => ({ data: [] })),
+        includeSlow
+            ? withTimeout(
+                  Promise.resolve(
+                      supabase.from('stock_ledger_view').select('total_stock').eq('id', productId).maybeSingle()
+                  ),
+                  2500,
+                  { data: null }
+              )
+            : Promise.resolve({ data: null }),
+        includeSlow
+            ? withTimeout(
+                  Promise.resolve(
+                      supabase
+                          .from('daraz_order_items')
+                          .select('quantity, item_status, daraz_orders!inner(order_date, order_status, deleted)')
+                          .eq('product_id', productId)
+                          .gte('daraz_orders.order_date', cutoff60)
+                          .limit(500)
+                  ),
+                  2500,
+                  { data: [] }
+              )
+            : Promise.resolve({ data: [] }),
     ])
 
     const activeStores: Array<{ id: string; seller_account: string }> = storesRes.data || []
@@ -876,7 +907,7 @@ export async function executeSupportAction(
 // ── Natural Language Intent Parser (OpenAI / Gemini) ────────────────────────
 
 interface ParsedIntent {
-    intent: 'check_product' | 'check_stock' | 'stock_out' | 'restock' | 'price_increase' | 'set_price' | 'dead_stock' | 'summary' | 'help' | 'chat'
+    intent: 'check_product' | 'check_stock' | 'stock_out' | 'restock' | 'price_increase' | 'set_price' | 'dead_stock' | 'low_stock' | 'price_variance' | 'summary' | 'help' | 'chat'
     product_query?: string
     number_value?: number | null
     store_filter?: string | null
@@ -979,10 +1010,15 @@ function parseDirectCommand(raw: string): { cmd: string; rest: string } | null {
         stockout: 'stock_out',
         outofstock: 'stock_out',
         restock: 'restock',
+        stockin: 'restock',
         priceincrease: 'price_increase',
         price: 'price_increase',
         setprice: 'set_price',
         deadstock: 'dead_stock',
+        lowstock: 'low_stock',
+        outofstocklist: 'low_stock',
+        variance: 'price_variance',
+        pricevariance: 'price_variance',
         summary: 'summary',
         help: 'help',
         start: 'help',
@@ -1025,7 +1061,7 @@ export async function handleSupportMessage(
         recentMessages?: Array<{ role: string; text: string }>
     }
 ): Promise<SupportChatMessage> {
-    const rawText = (opts.message || '').trim()
+    const rawText = (opts.message || '').trim().replace(/^`+|`+$/g, '').trim()
     const msgId = randomBytes(6).toString('hex')
     const now = new Date().toISOString()
 
@@ -1036,21 +1072,38 @@ export async function handleSupportMessage(
         ...partial,
     })
 
-    // Detect explicit #uuid tag (used by Telegram inline selection & @ autocomplete)
+    // Detect explicit #val=<num> and #uuid tags (used by Telegram inline selection & quick buttons)
+    let explicitVal: number | null = null
+    let workingRaw = rawText
+    const valMatch = workingRaw.match(/#val=(\d+(?:\.\d+)?)\b/i)
+    if (valMatch) {
+        explicitVal = Number(valMatch[1])
+        workingRaw = workingRaw.replace(valMatch[0], '').trim()
+    }
+
     let explicitProductId = opts.productId || null
-    const uuidMatch = rawText.match(/#([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
-    const textWithoutUuid = uuidMatch ? rawText.replace(uuidMatch[0], '').trim() : rawText
+    const uuidMatch = workingRaw.match(/#([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+    const textWithoutUuid = uuidMatch ? workingRaw.replace(uuidMatch[0], '').trim() : workingRaw
     if (uuidMatch && !explicitProductId) explicitProductId = uuidMatch[1]
 
     // 1. Try fast deterministic slash/keyword command first
     let intent: ParsedIntent
     const direct = parseDirectCommand(textWithoutUuid)
     if (direct) {
+        // When an explicit #uuid is already attached (e.g. from Telegram inline autocomplete),
+        // don't accidentally parse numbers inside a product title like "Vacuum Flask 500" as a cost/qty.
         const parsed = extractTrailingNumberAndStore(direct.rest)
+        const onlyNumAndStore = Boolean(explicitProductId) && parsed.query === ''
+        const resolvedNum =
+            explicitVal !== null
+                ? explicitVal
+                : !explicitProductId || onlyNumAndStore
+                    ? parsed.num
+                    : null
         intent = {
             intent: direct.cmd as ParsedIntent['intent'],
             product_query: parsed.query,
-            number_value: parsed.num,
+            number_value: resolvedNum,
             store_filter: parsed.store,
         }
     } else {
@@ -1130,9 +1183,78 @@ export async function handleSupportMessage(
                 `${i + 1}. **${r.product_name}** — Qty: **${r.stock}** (Rs. ${Math.round(r.stock_value || 0).toLocaleString()}) · Sold 30/60/90d: ${r.sold_30}/${r.sold_60}/${r.sold_90}`
         )
         return reply({
-            text: `📦 **Top ${list.length} Dead Stock Products (highest quantity unsold 60d+ first):**\n${lines.join('\n')}`,
+            text: `💀 **Top ${list.length} Dead Stock Products (highest quantity unsold 60d+ first):**\n${lines.join('\n')}`,
             dead_stock_items: list,
         })
+    }
+
+    if (intent.intent === 'low_stock') {
+        const latest = await getLatestAiReport(supabase, 'all')
+        if (!latest) {
+            return reply({
+                text: 'No saved AI Product Analysis report yet. Open **AI Product Analysis** and click **AI Analysis** first.',
+            })
+        }
+        const outList: any[] = latest?.findings?.stock?.out || []
+        const lowList: any[] = latest?.findings?.stock?.low || []
+        const lines: string[] = [
+            `⚠️ **Stock Alerts — ${latest.store_name}** (Out of Stock: **${outList.length}** | Low Stock: **${lowList.length}**)`,
+        ]
+        if (outList.length > 0) {
+            lines.push('\n**🔴 Top Out of Stock (0 on Daraz):**')
+            for (const r of outList.slice(0, 8)) {
+                lines.push(
+                    `• **${r.product_name || r.title || r.seller_sku}** (${r.store_name || 'Store'} · \`${r.seller_sku}\`) — Sold 60d: **${r.sold_60d ?? 0}**`
+                )
+            }
+        }
+        if (lowList.length > 0) {
+            lines.push('\n**🟡 Top Low Stock:**')
+            for (const r of lowList.slice(0, 5)) {
+                lines.push(
+                    `• **${r.product_name || r.title || r.seller_sku}** (${r.store_name || 'Store'}) — Stock: **${r.current_stock ?? r.live_stock ?? '-'}** · Sold 60d: **${r.sold_60d ?? 0}**`
+                )
+            }
+        }
+        if (outList.length === 0 && lowList.length === 0) {
+            lines.push('\n✅ Great news! No out-of-stock or low-stock alerts in the latest report.')
+        }
+        return reply({ text: lines.join('\n') })
+    }
+
+    if (intent.intent === 'price_variance') {
+        const latest = await getLatestAiReport(supabase, 'all')
+        if (!latest) {
+            return reply({
+                text: 'No saved AI Product Analysis report yet. Open **AI Product Analysis** and click **AI Analysis** first.',
+            })
+        }
+        const belowList: any[] = latest?.findings?.price?.below_breakeven || []
+        const varList: any[] = latest?.findings?.price?.variance || []
+        const lines: string[] = [
+            `📉 **Price Variance Alerts — ${latest.store_name}** (Below Breakeven: **${belowList.length}** | >5% Variance: **${varList.length}**)`,
+        ]
+        if (belowList.length > 0) {
+            lines.push('\n**🔴 Selling Below Breakeven (Loss):**')
+            for (const r of belowList.slice(0, 6)) {
+                lines.push(
+                    `• **${r.product_name || r.seller_sku}** (${r.store_name || 'Store'}): Live **Rs. ${r.live_price ?? '-'}** vs Breakeven **Rs. ${r.breakeven_price ?? '-'}** → Suggest **Rs. ${r.regular_15_price || r.suggested_price || '-'}**`
+                )
+            }
+        }
+        if (varList.length > 0) {
+            lines.push('\n**🟠 Top >5% Price Variance (vs 20% Regular):**')
+            for (const r of varList.slice(0, 6)) {
+                const vp = r.variance_percent != null ? `${r.variance_percent > 0 ? '+' : ''}${Number(r.variance_percent).toFixed(1)}%` : ''
+                lines.push(
+                    `• **${r.product_name || r.seller_sku}** (${r.store_name || 'Store'}): Live **Rs. ${r.live_price ?? '-'}** vs Regular **Rs. ${r.regular_15_price ?? '-'}** (${vp})`
+                )
+            }
+        }
+        if (belowList.length === 0 && varList.length === 0) {
+            lines.push('\n✅ All active SKUs are within 5% of your 20% target price!')
+        }
+        return reply({ text: lines.join('\n') })
     }
 
     if (intent.intent === 'chat') {
@@ -1184,7 +1306,10 @@ export async function handleSupportMessage(
         }
     }
 
-    const snap = await getProductSnapshot(supabase, targetProductId)
+    const needsLedgerAndSales = intent.intent === 'check_product' || intent.intent === 'check_stock'
+    const snap = await getProductSnapshot(supabase, targetProductId, {
+        includeLedgerAndSales: needsLedgerAndSales,
+    })
     if (!snap) {
         return reply({ text: 'Sorry, that product could not be loaded from inventory.' })
     }
