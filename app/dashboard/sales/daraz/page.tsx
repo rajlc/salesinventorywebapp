@@ -1,6 +1,6 @@
 'use client'
 
-import { FileText, Package, BarChart2, TrendingUp, ArrowLeft, RefreshCw, ShoppingCart, User } from 'lucide-react'
+import { FileText, Package, BarChart2, ArrowLeft, RefreshCw, ShoppingCart, User } from 'lucide-react'
 import Link from 'next/link'
 import { Card } from '@/components/ui-shim'
 import { usePermissions } from '@/lib/permissions/PermissionContext'
@@ -36,14 +36,6 @@ const ALL_DARAZ_MODULES = [
         color: 'bg-blue-500',
         check: (hasPermission: (m: string, s?: string) => boolean) =>
             hasPermission('Daraz', 'Update Order Status'),
-    },
-    {
-        name: 'Average Sales Price',
-        icon: TrendingUp,
-        href: '/dashboard/sales/daraz/average-sales-price',
-        color: 'bg-purple-500',
-        check: (hasPermission: (m: string, s?: string) => boolean) =>
-            hasPermission('Daraz', 'Average Sales Price'),
     },
     {
         name: 'Daily Analysis Report',

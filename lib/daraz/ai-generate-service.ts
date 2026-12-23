@@ -259,6 +259,116 @@ export function resolveGeminiApiKeys(aiSettings: Record<string, unknown>): strin
     return Array.from(new Set(rawList))
 }
 
+const DEFAULT_FORBIDDEN_WORDS = [
+    'buy now',
+    'online shopping',
+    'cash on delivery',
+    'order now',
+    'free shipping',
+    'delivery charge',
+    'daraz',
+    'cod',
+    'buy',
+]
+
+/**
+ * Extracts quoted forbidden words/phrases from the user's saved AI Instruction
+ * (specifically from any "FORBIDDEN WORDS" section or "Never use:" lines).
+ */
+export function extractForbiddenWordsFromInstruction(instruction: string): string[] {
+    const found = new Map<string, string>()
+    for (const w of DEFAULT_FORBIDDEN_WORDS) found.set(w.toLowerCase(), w)
+    if (!instruction) return Array.from(found.values())
+
+    const lines = instruction.split(/\r?\n/)
+    let inForbiddenSection = false
+
+    for (const rawLine of lines) {
+        const line = rawLine.trim()
+        if (!line) continue
+
+        if (/forbidden\s*words|banned\s*words|restricted\s*words|do\s*not\s*use/i.test(line)) {
+            inForbiddenSection = true
+        } else if (inForbiddenSection && /^\d+\.\s+[A-Z]/.test(line)) {
+            inForbiddenSection = false
+        }
+
+        const relevantLine = inForbiddenSection || /never\s+use\s*:/i.test(line)
+        if (!relevantLine) continue
+
+        const quoteRegex = /["'“”]([^"'“”]{2,40})["'“”]/g
+        let m: RegExpExecArray | null
+        while ((m = quoteRegex.exec(line)) !== null) {
+            const phrase = m[1].trim()
+            if (phrase.length >= 2 && !found.has(phrase.toLowerCase())) {
+                found.set(phrase.toLowerCase(), phrase)
+            }
+        }
+    }
+
+    // Sort longest phrases first so multi-word phrases ("buy now") match before single words ("buy")
+    return Array.from(found.values()).sort((a, b) => b.length - a.length)
+}
+
+function escapeRegex(s: string): string {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function sanitizePlainText(text: string, forbiddenWords: string[]): string {
+    if (!text || forbiddenWords.length === 0) return text
+    const lowerSet = new Set(forbiddenWords.map((w) => w.toLowerCase()))
+    let out = text
+
+    // Context-aware safe replacements for common Daraz-restricted toy/tool keywords
+    if (lowerSet.has('police')) {
+        out = out.replace(/\bpolice\s+car\b/gi, 'Patrol Rescue Car')
+        out = out.replace(/\bpolice\b/gi, 'Patrol')
+    }
+    if (lowerSet.has('gun') || lowerSet.has('guns')) {
+        out = out.replace(/\bmassage\s+guns?\b/gi, 'Percussion Massager')
+        out = out.replace(/\bspray\s+guns?\b/gi, 'Spray Nozzle')
+        out = out.replace(/\bwater\s+guns?\b/gi, 'Water Blaster')
+        out = out.replace(/\bglue\s+guns?\b/gi, 'Glue Applicator')
+        out = out.replace(/\bguns\b/gi, 'Blasters')
+        out = out.replace(/\bgun\b/gi, 'Blaster')
+    }
+
+    // Strip any remaining forbidden words/phrases cleanly
+    for (const word of forbiddenWords) {
+        const re = new RegExp(`\\b${escapeRegex(word)}\\b`, 'gi')
+        out = out.replace(re, '')
+    }
+
+    // Clean up extra whitespace / dangling separators caused by removals
+    return out
+        .replace(/\s{2,}/g, ' ')
+        .replace(/\s+([,.;:!?|])/g, '$1')
+        .replace(/\|\s*\|/g, '|')
+        .replace(/^\s*\|\s*|\s*\|\s*$/g, '')
+        .trim()
+}
+
+/**
+ * Sanitizes HTML text nodes AND img alt="..." attributes while keeping HTML tags & image URLs untouched.
+ */
+function sanitizeHtmlText(html: string, forbiddenWords: string[]): string {
+    if (!html || forbiddenWords.length === 0) return html
+    // Split on HTML tags so we never corrupt URLs like slatic.net / daraz.com inside <img src="...">
+    const parts = html.split(/(<[^>]+>)/g)
+    return parts
+        .map((part) => {
+            if (!part) return part
+            if (part.startsWith('<') && part.endsWith('>')) {
+                // Also sanitize alt="..." inside <img> tags because Daraz MTEE scans alt attributes!
+                return part.replace(/\balt=(["'])([^"']*)\1/gi, (_m, quote, altVal) => {
+                    return `alt=${quote}${sanitizePlainText(altVal, forbiddenWords)}${quote}`
+                })
+            }
+            return sanitizePlainText(part, forbiddenWords)
+        })
+        .join('')
+}
+
 export async function generateDarazListingContent(
     input: GenerateDarazListingInput
 ): Promise<GenerateDarazListingResult> {
@@ -332,14 +442,18 @@ export async function generateDarazListingContent(
         )
     }
 
-    // ── Load editable prompt template from DB ────────────────────────────
-    const { data: promptRow } = await supabase
-        .from('app_settings')
-        .select('value')
-        .eq('key', 'daraz_listing_prompt')
-        .maybeSingle()
+    // ── Load editable prompt template AND custom AI Instruction ("AI Instruction" modal) from DB ──
+    const [{ data: promptRow }, { data: customInstrRow }] = await Promise.all([
+        supabase.from('app_settings').select('value').eq('key', 'daraz_listing_prompt').maybeSingle(),
+        supabase.from('app_settings').select('value').eq('key', 'daraz_connector_instruction').maybeSingle(),
+    ])
 
     const promptTemplate: string = promptRow?.value?.prompt || DEFAULT_PROMPT_TEMPLATE
+    const customAiInstruction: string =
+        typeof customInstrRow?.value?.instruction === 'string'
+            ? customInstrRow.value.instruction.trim()
+            : ''
+    const forbiddenWords = extractForbiddenWordsFromInstruction(`${promptTemplate}\n${customAiInstruction}`)
 
     // ── Build attributes schema string ───────────────────────────────────
     let attributesSchemaStr = 'No specific attributes required.'
@@ -378,6 +492,18 @@ Include these additional keys in your JSON response (using the exact store accou
 - "descriptions": { "${storeNames[0]}": "<p>...</p>", ... }
 - "highlights_per_store": { "${storeNames[0]}": ["Highlight 1.", ...], ... }
 Keep "description" and "highlights" populated with the first store's content as well.`
+    }
+
+    if (customAiInstruction) {
+        filledPrompt += `\n\nUSER'S SAVED AI INSTRUCTION (HIGHEST PRIORITY — FOLLOW EVERY RULE STRICTLY):
+${customAiInstruction}`
+    }
+
+    if (forbiddenWords.length > 0) {
+        filledPrompt += `\n\nFORBIDDEN WORDS — ZERO TOLERANCE (MANDATORY):
+You MUST NEVER include ANY of these forbidden words/phrases ANYWHERE in titles, highlights, description, or image alt text — EVEN IF the input product name contains them:
+${forbiddenWords.map((w) => `"${w}"`).join(', ')}
+If the input product name contains a forbidden word (such as "Police" or "Gun"), rewrite it naturally using safe, Daraz-compliant terms (for example: "Police Car" -> "Patrol Rescue Car" / "Emergency Patrol Vehicle", "Water Gun" -> "Water Blaster", "Spray Gun" -> "Spray Nozzle", "Massage Gun" -> "Percussion Massager").`
     }
 
     if (input.extraContext && input.extraContext.trim()) {
@@ -650,6 +776,41 @@ Keep "description" and "highlights" populated with the first store's content as 
     }
 
     parsed.highlights = normalizeHighlightList(parsed.highlights)
+
+    // ── Enforce forbidden words from the user's saved AI Instruction deterministically ──
+    if (forbiddenWords.length > 0) {
+        if (parsed.titles && typeof parsed.titles === 'object' && !Array.isArray(parsed.titles)) {
+            const cleanTitles: Record<string, string> = {}
+            for (const [k, v] of Object.entries(parsed.titles)) {
+                cleanTitles[k] = sanitizePlainText(String(v || ''), forbiddenWords)
+            }
+            parsed.titles = cleanTitles
+        }
+        if (typeof parsed.description === 'string') {
+            parsed.description = sanitizeHtmlText(parsed.description, forbiddenWords)
+        }
+        if (parsed.descriptions && typeof parsed.descriptions === 'object' && !Array.isArray(parsed.descriptions)) {
+            const cleanDescs: Record<string, string> = {}
+            for (const [k, v] of Object.entries(parsed.descriptions)) {
+                cleanDescs[k] = sanitizeHtmlText(String(v || ''), forbiddenWords)
+            }
+            parsed.descriptions = cleanDescs
+        }
+        if (Array.isArray(parsed.highlights)) {
+            parsed.highlights = parsed.highlights
+                .map((h: string) => sanitizePlainText(h, forbiddenWords))
+                .filter((h: string) => h.replace(/^•\s*/, '').trim().length > 0)
+        }
+        if (parsed.highlights_per_store && typeof parsed.highlights_per_store === 'object' && !Array.isArray(parsed.highlights_per_store)) {
+            const cleanPerStore: Record<string, string[]> = {}
+            for (const [k, v] of Object.entries(parsed.highlights_per_store)) {
+                cleanPerStore[k] = (Array.isArray(v) ? v : [])
+                    .map((h: any) => sanitizePlainText(String(h || ''), forbiddenWords))
+                    .filter((h: string) => h.replace(/^•\s*/, '').trim().length > 0)
+            }
+            parsed.highlights_per_store = cleanPerStore
+        }
+    }
 
     // ── Fetch actual category recommendation from Daraz & resolve mandatory attributes ──
     const primaryTitle = (Object.values(parsed.titles || {})[0] as string) || effectiveProductName

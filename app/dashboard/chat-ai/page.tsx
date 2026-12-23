@@ -404,7 +404,7 @@ function ChatAiDashboardContent() {
             const [{ data, error }, { data: modeRow }] = await Promise.all([
                 supabase
                     .from('online_stores')
-                    .select('id, company_name, seller_account, chat_review_enabled')
+                    .select('*')
                     .order('company_name'),
                 supabase
                     .from('app_settings')
@@ -640,7 +640,7 @@ function ChatAiDashboardContent() {
             setLoadingMessages(true)
             const { data, error } = await supabase
                 .from('daraz_chat_messages')
-                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
+                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags')
                 .eq('session_id', activeSessionId)
                 .order('send_time', { ascending: true })
 
@@ -660,7 +660,7 @@ function ChatAiDashboardContent() {
                         if (syncRes.success) {
                             const { data: refetched } = await supabase
                                 .from('daraz_chat_messages')
-                                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
+                                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags')
                                 .eq('session_id', activeSessionId)
                                 .order('send_time', { ascending: true })
                             setMessages(refetched || [])
@@ -798,7 +798,7 @@ function ChatAiDashboardContent() {
                 toast.success('Chat history synced!')
                 const { data } = await supabase
                     .from('daraz_chat_messages')
-                    .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
+                    .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags')
                     .eq('session_id', sessionIdToSync)
                     .order('send_time', { ascending: true })
                 if (data) {
@@ -1519,7 +1519,7 @@ function ChatAiDashboardContent() {
             // Refresh messages locally
             const { data } = await supabase
                 .from('daraz_chat_messages')
-                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
+                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags')
                 .eq('session_id', sessionSentTo)
                 .order('send_time', { ascending: true })
             if (data && activeSessionRef.current === sessionSentTo) {
@@ -1552,7 +1552,7 @@ function ChatAiDashboardContent() {
             // Refresh messages locally
             const { data } = await supabase
                 .from('daraz_chat_messages')
-                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
+                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags')
                 .eq('session_id', sessionSentTo)
                 .order('send_time', { ascending: true })
             if (data && activeSessionRef.current === sessionSentTo) {
@@ -1584,7 +1584,7 @@ function ChatAiDashboardContent() {
             // Refresh messages locally
             const { data } = await supabase
                 .from('daraz_chat_messages')
-                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags, status')
+                .select('message_id, session_id, from_account_id, from_account_type, to_account_id, to_account_type, content, template_id, send_time, auto_reply, tags')
                 .eq('session_id', sessionSentTo)
                 .order('send_time', { ascending: true })
             if (data && activeSessionRef.current === sessionSentTo) {

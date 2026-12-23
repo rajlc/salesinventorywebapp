@@ -4,6 +4,7 @@ import { createAdminClient } from '@/lib/supabase/server'
 import { signRequest } from '@/features/sales/actions/daraz-sync-order'
 import { getRequestListingScope } from '@/lib/daraz/listing-access'
 import { computeContentScore, normSku, normAccount } from '@/lib/daraz/listings'
+import { findMissingSpecsFromAttrs, getCategoryMandatorySpecs, type MissingRequiredSpec } from '@/lib/daraz/listings-service'
 import { getValidAccessToken } from '@/lib/daraz/client'
 import {
     getDarazStoreSyncStatus,
@@ -192,6 +193,7 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
         }
 
         const matchedRows = new Map<string, any>()       // key product_id|slot
+        const matchedItemAttrs = new Map<string, Record<string, any>>() // key product_id|slot -> live item.attributes
         const unmatchedRows = new Map<string, any>()     // key sku
         const livePriceRows = new Map<string, any>()     // key normSku(sellerSku) for active SKUs
         let fetchComplete = false
@@ -277,7 +279,11 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
                         }
 
                         const score = computeContentScore({ imagesCount: images.length, highlights, description })
-                        matchedRows.set(`${slot.productId}|${slot.slot}`, {
+                        const rowMapKey = `${slot.productId}|${slot.slot}`
+                        if (item.attributes && typeof item.attributes === 'object') {
+                            matchedItemAttrs.set(rowMapKey, item.attributes)
+                        }
+                        matchedRows.set(rowMapKey, {
                             product_id: slot.productId,
                             slot: slot.slot,
                             store_id: store.id,
@@ -312,6 +318,46 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
         } catch (err: any) {
             storeResult.error = err.message || 'Request failed'
             console.error(`[DarazListingsSync] ${store.seller_account}:`, err.message)
+        }
+
+        // Check required Daraz category specifications against each active matched product's live attributes
+        try {
+            const uniqueCatIds = Array.from(
+                new Set(
+                    [...matchedRows.values()]
+                        .filter((r) => r.primary_category_id && /active|live/i.test(String(r.status || '')))
+                        .map((r) => String(r.primary_category_id))
+                )
+            )
+            const catSpecsMap = new Map<string, MissingRequiredSpec[]>()
+            const CAT_CONCURRENCY = 5
+            for (let i = 0; i < uniqueCatIds.length; i += CAT_CONCURRENCY) {
+                const batch = uniqueCatIds.slice(i, i + CAT_CONCURRENCY)
+                const resList = await Promise.all(
+                    batch.map(async (catId) => ({
+                        catId,
+                        specs: await getCategoryMandatorySpecs(catId, accessToken),
+                    }))
+                )
+                for (const entry of resList) catSpecsMap.set(entry.catId, entry.specs)
+            }
+            for (const [rowKey, row] of matchedRows.entries()) {
+                if (!row.primary_category_id) continue
+                const mandatory = catSpecsMap.get(String(row.primary_category_id))
+                if (!mandatory || mandatory.length === 0) continue
+                const liveAttrs = matchedItemAttrs.get(rowKey)
+                if (!liveAttrs) continue
+                const missingSpecs = findMissingSpecsFromAttrs(mandatory, liveAttrs)
+                if (missingSpecs.length > 0) {
+                    const baseMissing: string[] = Array.isArray(row.content_missing) ? row.content_missing : []
+                    row.content_missing = [
+                        ...baseMissing,
+                        ...missingSpecs.map((s) => `Missing spec: ${s.label}`),
+                    ]
+                }
+            }
+        } catch (specErr: any) {
+            console.warn(`[DarazListingsSync] Mandatory spec scan warning (${store.seller_account}):`, specErr?.message)
         }
 
         // Persist whatever we collected (batched upserts)

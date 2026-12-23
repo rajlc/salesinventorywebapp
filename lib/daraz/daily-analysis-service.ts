@@ -24,7 +24,11 @@ import {
     updateAndVerifyDarazStock,
     type DailyAuditEntry,
 } from '@/lib/daraz/daraz-live-updater'
-import { pushListing, saveListingDraft } from '@/lib/daraz/listings-service'
+import {
+    extractMissingSpecLabelsFromPushError,
+    pushListing,
+    saveListingDraft,
+} from '@/lib/daraz/listings-service'
 import {
     computeContentScore,
     DARAZ_OUTDATED_DAYS,
@@ -33,6 +37,7 @@ import {
 } from '@/lib/daraz/listings'
 import type { ListingScope } from '@/lib/daraz/listing-access'
 import { ceilToFive, roundToFive } from '@/lib/connector-v1/serializer'
+import { REGULAR_PRICE_MARKUP } from '@/lib/daraz/pricing-constants'
 
 const ROTATION_SETTINGS_KEY = 'daraz_daily_rotation_config'
 const SEO_QUEUE_SETTINGS_KEY = 'daraz_seo_fix_queue'
@@ -411,6 +416,7 @@ export interface BuildDailyAnalysisOptions {
     lowStockThreshold?: number // default 15
     scope?: ListingScope
     forceFresh?: boolean
+    preloadedAvgPrices?: DarazAvgPriceItem[]
 }
 
 export async function buildDailyAnalysisReport(
@@ -457,7 +463,7 @@ export async function buildDailyAnalysisReport(
     const targetStoreIdSet = new Set(targetStoreIds)
     const storeNameById = new Map(allActiveStores.map((s) => [s.id, s.name]))
 
-    // Load all required datasets concurrently
+    // Load all required datasets concurrently (reusing preloadedAvgPrices when provided to avoid duplicate heavy view scans)
     const [
         avgPrices,
         otherFeesRaw,
@@ -469,7 +475,9 @@ export async function buildDailyAnalysisReport(
         ignoredKeys,
         auditEntries,
     ] = await Promise.all([
-        getDarazAvgPrices(60, Boolean(opts.forceFresh)),
+        opts.preloadedAvgPrices
+            ? Promise.resolve(opts.preloadedAvgPrices)
+            : getDarazAvgPrices(60, Boolean(opts.forceFresh)),
         getDarazOtherFees(),
         loadAllCategoryCommissions(supabase),
         getDarazStoreSyncStatus(),
@@ -658,7 +666,7 @@ export async function buildDailyAnalysisReport(
                       )
                     : 0
 
-            const regular15Price = breakeven > 0 ? Math.ceil((breakeven * 1.15) / 5) * 5 : 0
+            const regular15Price = breakeven > 0 ? Math.ceil((breakeven * REGULAR_PRICE_MARKUP) / 5) * 5 : 0
             const erpRegularPrice = savedDarazPrice ?? (regular15Price > 0 ? regular15Price : null)
 
             const liveBreakdown =
@@ -948,6 +956,21 @@ export async function buildDailyAnalysisReport(
         if (images.length < 3) issues.push(`Low images (${images.length})`)
         if (!images[0] || !String(images[0]).startsWith('http')) issues.push('Broken/missing thumbnail')
 
+        // Required Daraz category specs missing (from sync content_missing or last_push_error)
+        const storedMissingSpecs = (Array.isArray(listing.content_missing) ? listing.content_missing : [])
+            .filter((m: any) => typeof m === 'string' && m.startsWith('Missing spec:'))
+            .map((m: string) => m.replace(/^Missing spec:\s*/i, '').trim())
+            .filter(Boolean)
+        const errorMissingSpecs = extractMissingSpecLabelsFromPushError(listing.last_push_error)
+        const missingSpecsSet = new Map<string, string>()
+        for (const lbl of [...storedMissingSpecs, ...errorMissingSpecs]) {
+            if (!missingSpecsSet.has(lbl.toLowerCase())) missingSpecsSet.set(lbl.toLowerCase(), lbl)
+        }
+        const missing_specs = Array.from(missingSpecsSet.values())
+        for (const lbl of missing_specs) {
+            issues.push(`Missing spec: ${lbl}`)
+        }
+
         const queueEntry = seoQueueMap[listing.id] || null
         if (issues.length > 0 || queueEntry) {
             seo_issues.push({
@@ -958,6 +981,7 @@ export async function buildDailyAnalysisReport(
                 store_id: listing.store_id,
                 store_name: listing.seller_account || storeNameById.get(listing.store_id) || 'Unknown',
                 daraz_item_id: listing.daraz_item_id || null,
+                primary_category_id: listing.primary_category_id || null,
                 title: title || null,
                 description: listing.description || null,
                 highlights: listing.highlights || null,
@@ -965,6 +989,8 @@ export async function buildDailyAnalysisReport(
                 image_count: images.length,
                 content_score: score.status,
                 content_missing: score.missing,
+                missing_specs,
+                last_push_error: listing.last_push_error || null,
                 days_since_update: daysSinceUpdate,
                 is_outdated: outdated,
                 issues,
@@ -1093,6 +1119,7 @@ export interface DailyAnalysisSubmitRow {
     title?: string | null
     description?: string | null
     highlights?: string[] | string | null
+    attributes?: Record<string, string> | null
     idempotency_key?: string | null
 }
 
@@ -1316,6 +1343,10 @@ export async function executeDailyAnalysisSubmission(
                             title: titleToPush,
                             description: descToPush,
                             highlights: hlToPush || undefined,
+                            attributes:
+                                row.attributes && typeof row.attributes === 'object'
+                                    ? row.attributes
+                                    : undefined,
                         },
                         'ui'
                     )

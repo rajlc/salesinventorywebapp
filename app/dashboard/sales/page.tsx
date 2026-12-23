@@ -10,7 +10,7 @@ import { usePermissions } from '@/lib/permissions/PermissionContext'
 const DARAZ_SUB_ROLES = [
     'Order Entry', 'Order List', 'Daily Sales Report', 'Account Summary',
     'Order Status Sync', 'Order Sync', 'Profit Tracker', 'Sales Report',
-    'Update Order Status', 'Average Sales Price'
+    'Update Order Status'
 ]
 
 const ALL_SALES_MODULES = [

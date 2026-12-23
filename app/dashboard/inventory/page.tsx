@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { Package, FileText, History, AlertTriangle, Menu, Camera, Tag, Sparkles } from 'lucide-react'
+import { Package, FileText, History, AlertTriangle, Menu, Camera, Tag } from 'lucide-react'
 import { Card } from '@/components/ui-shim'
 import { useDashboard } from '../context'
 import { usePermissions } from '@/lib/permissions/PermissionContext'
@@ -57,14 +57,6 @@ const ALL_INVENTORY_MODULES = [
         mainRole: 'Inventory',
         subRole: 'Field Data Entry',
     },
-    {
-        name: 'Daraz Product Management',
-        icon: Sparkles,
-        href: '/dashboard/inventory/daraz-product-management',
-        color: 'bg-orange-500',
-        mainRole: 'Inventory',
-        subRole: 'Inventory List', // Shared permission with product list
-    },
 ]
 
 import { useRouter } from 'next/navigation'
@@ -77,9 +69,6 @@ export default function InventoryPage() {
     // Admin sees everything; restricted users see only permitted modules
     const visibleModules = ALL_INVENTORY_MODULES.filter((module) => {
         if (userRole === 'admin') return true
-        if (module.href === '/dashboard/inventory/daraz-product-management' && hasPermission('Daraz Listing')) {
-            return true
-        }
         const primary = hasPermission(module.mainRole, module.subRole)
         const alternate = module.altSubRole ? hasPermission(module.mainRole, module.altSubRole) : false
         return primary || alternate

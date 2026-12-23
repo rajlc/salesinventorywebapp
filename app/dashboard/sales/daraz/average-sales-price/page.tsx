@@ -931,7 +931,7 @@ export default function DarazAverageSalesPricePage() {
     const getColLabel = (colKey: string) => {
         switch (colKey) {
             case 'breakeven': return 'Breakeven';
-            case 'regular15': return 'Regular 15%';
+            case 'regular15': return 'Regular 20%';
             case 'campaign': return 'Campaign Price';
             case 'required': return 'Required Price';
             case 'custom': return 'Custom Price (Formula)';
@@ -982,7 +982,7 @@ export default function DarazAverageSalesPricePage() {
                     'Purchase Price': row.purchasing_price || 0,
                     'Breakeven': row.breakeven_price || 0,
                     'Commission %': row.commission_percent !== undefined ? Number(row.commission_percent.toFixed(2)) : 25,
-                    'Regular 15%': row.regular_15_price || 0,
+                    'Regular 20%': row.regular_15_price || 0,
                     'Campaign Price': row.campaign_price || 0,
                     'Required Price': row.required_price || 0,
                     'Custom Price (Formula)': custom,
@@ -1951,7 +1951,7 @@ export default function DarazAverageSalesPricePage() {
                                             className="text-xs bg-gray-50 dark:bg-zinc-800 border dark:border-zinc-700 rounded-lg p-2 font-bold cursor-pointer outline-none focus:ring-2 focus:ring-indigo-500/20"
                                         >
                                             <option value="breakeven">Breakeven</option>
-                                            <option value="regular15">Regular 15%</option>
+                                            <option value="regular15">Regular 20%</option>
                                             <option value="campaign">Campaign Price</option>
                                             <option value="required">Required Price</option>
                                             <option value="custom">Custom Price (Formula)</option>
@@ -1967,7 +1967,7 @@ export default function DarazAverageSalesPricePage() {
                                             className="text-xs bg-gray-50 dark:bg-zinc-800 border dark:border-zinc-700 rounded-lg p-2 font-bold cursor-pointer outline-none focus:ring-2 focus:ring-indigo-500/20"
                                         >
                                             <option value="breakeven">Breakeven</option>
-                                            <option value="regular15">Regular 15%</option>
+                                            <option value="regular15">Regular 20%</option>
                                             <option value="campaign">Campaign Price</option>
                                             <option value="required">Required Price</option>
                                             <option value="custom">Custom Price (Formula)</option>
@@ -2008,7 +2008,7 @@ export default function DarazAverageSalesPricePage() {
                                             <th className="p-3 text-right bg-[#F8FAFC] dark:bg-zinc-800 w-28">Purchase Price</th>
                                             <th className="p-3 text-right bg-[#F8FAFC] dark:bg-zinc-800 w-28">Breakeven</th>
                                             <th className="p-3 text-right bg-[#F8FAFC] dark:bg-zinc-800 w-28">Commission</th>
-                                            <th className="p-3 text-right bg-[#F8FAFC] dark:bg-zinc-800 w-28">Regular 15%</th>
+                                            <th className="p-3 text-right bg-[#F8FAFC] dark:bg-zinc-800 w-28">Regular 20%</th>
                                             <th className="p-3 text-right bg-[#F8FAFC] dark:bg-zinc-800 w-28">Campaign Price</th>
                                             <th className="p-3 text-right bg-[#F8FAFC] dark:bg-zinc-800 w-28">Required Price</th>
                                             <th className="p-3 text-right bg-[#F8FAFC] dark:bg-zinc-800 w-36">Custom Price (Formula)</th>
@@ -2101,7 +2101,7 @@ export default function DarazAverageSalesPricePage() {
                 <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-3">
                         <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100 flex items-center gap-2">
-                            <Link href="/dashboard/sales/daraz" className="p-1 hover:bg-gray-100 rounded md:hidden">
+                            <Link href="/dashboard/daraz-analysis" className="p-1 hover:bg-gray-100 rounded md:hidden">
                                 <ArrowLeft size={20} />
                             </Link>
                             Average Sales Price
@@ -2680,6 +2680,8 @@ export default function DarazAverageSalesPricePage() {
                                                     { icon: '⚡', label: 'M Campaign', color: 'text-[#E11D48]', v: item.sku_prices?.[idx + 1]?.mega_campaign_price }
                                                 ] as { icon: string, label: string, color: string, v: number | null | undefined }[]
 
+                                                const productUrl = liveDetails?.daraz_url || item.sku_urls?.[idx + 1] || null
+
                                                 return (
                                                     <div
                                                         key={idx}
@@ -2689,10 +2691,24 @@ export default function DarazAverageSalesPricePage() {
                                                         {/* Column 1: live price / sold / stock */}
                                                         <div className="w-[128px] shrink-0 p-2 flex flex-col justify-between">
                                                             <div className="flex items-center justify-between gap-1">
-                                                                <span className={`text-[11px] font-semibold uppercase tracking-[0.8px] ${hasLive ? 'text-[#6C4CF1]' : 'text-[#9CA3AF]'}`}>LIVE {idx + 1}</span>
-                                                                <span className={`inline-flex text-[10px] font-extrabold px-[6px] py-[1.5px] rounded-[6px] border truncate ${storeTheme.bg} ${storeTheme.text} ${storeTheme.border}`}>
-                                                                    {storeAlias}
-                                                                </span>
+                                                                <span className={`text-[11px] font-semibold uppercase tracking-[0.8px] shrink-0 ${hasLive ? 'text-[#6C4CF1]' : 'text-[#9CA3AF]'}`}>LIVE {idx + 1}</span>
+                                                                <div className="flex items-center gap-0.5 min-w-0">
+                                                                    <span className={`inline-flex text-[10px] font-extrabold px-[5px] py-[1.5px] rounded-[6px] border truncate ${storeTheme.bg} ${storeTheme.text} ${storeTheme.border}`}>
+                                                                        {storeAlias}
+                                                                    </span>
+                                                                    {productUrl && (
+                                                                        <a
+                                                                            href={productUrl}
+                                                                            target="_blank"
+                                                                            rel="noopener noreferrer"
+                                                                            onClick={(e) => e.stopPropagation()}
+                                                                            className="p-0.5 rounded text-[#6B7280] hover:text-[#4F46E5] hover:bg-[#EEF2FF] transition-colors shrink-0"
+                                                                            title={`Open ${sku} product page on Daraz`}
+                                                                        >
+                                                                            <ExternalLink size={11} />
+                                                                        </a>
+                                                                    )}
+                                                                </div>
                                                             </div>
 
                                                             {hasLive ? (

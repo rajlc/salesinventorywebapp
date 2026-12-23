@@ -28,6 +28,28 @@ export default function ListingEditDrawer({ listing, onClose, onChanged }: Props
     const [showPreview, setShowPreview] = useState(true)
     const [history, setHistory] = useState<any[] | null>(null)
     const [dirty, setDirty] = useState(false)
+    const [missingSpecs, setMissingSpecs] = useState<Array<{ name: string; label: string; input_type: string; options: string[] }>>([])
+    const [specValues, setSpecValues] = useState<Record<string, string>>({})
+    const [loadingSpecs, setLoadingSpecs] = useState(false)
+
+    // Load live missing required specifications from Daraz when opening the drawer
+    useEffect(() => {
+        let cancelled = false
+        setLoadingSpecs(true)
+        fetch(`/api/daraz/ai-analysis?listing=${encodeURIComponent(listing.id)}`, { cache: 'no-store' })
+            .then(r => r.json())
+            .then(data => {
+                if (cancelled) return
+                const specs = Array.isArray(data?.listing?.missing_required_specs) ? data.listing.missing_required_specs : []
+                setMissingSpecs(specs)
+                const seed: Record<string, string> = {}
+                for (const s of specs) seed[s.name] = s.name.toLowerCase() === 'brand' ? 'No Brand' : ''
+                setSpecValues(seed)
+            })
+            .catch(() => { /* non-fatal */ })
+            .finally(() => { if (!cancelled) setLoadingSpecs(false) })
+        return () => { cancelled = true }
+    }, [listing.id])
 
     // Pick up an AI result generated from the card's "Generate AI" button
     useEffect(() => {
@@ -81,11 +103,27 @@ export default function ListingEditDrawer({ listing, onClose, onChanged }: Props
 
     const push = async () => {
         if (!title.trim()) { setMsg({ type: 'err', text: 'Title is required' }); return }
+        const unfilledSpecs = missingSpecs.filter(s => !(specValues[s.name] || '').trim())
+        if (unfilledSpecs.length > 0) {
+            setMsg({ type: 'err', text: `Fill required Daraz specification(s) first: ${unfilledSpecs.map(s => s.label).join(', ')}` })
+            return
+        }
+        const filledAttrs: Record<string, string> = {}
+        for (const s of missingSpecs) {
+            const v = (specValues[s.name] || '').trim()
+            if (v) filledAttrs[s.name] = v
+        }
         const sharedNote = listing.shared_item ? `\n⚠ This Daraz item is shared with ${(listing.shared_with || []).join(', ')}. The change applies to all SKUs of the item.` : ''
-        if (!confirm(`Push to Daraz (${listing.seller_account} / ${listing.seller_sku})?${sharedNote}\nOnly title, description and highlights are changed. Daraz may re-run QC.`)) return
+        if (!confirm(`Push to Daraz (${listing.seller_account} / ${listing.seller_sku})?${sharedNote}\nTitle, description, highlights${Object.keys(filledAttrs).length > 0 ? ` and ${Object.keys(filledAttrs).length} required specification(s)` : ''} will be updated. Daraz may re-run QC.`)) return
         setBusy('push'); setMsg(null)
         try {
-            await call('/api/daraz/listings/push', { id: listing.id, title, description, highlights })
+            await call('/api/daraz/listings/push', {
+                id: listing.id,
+                title,
+                description,
+                highlights,
+                attributes: Object.keys(filledAttrs).length > 0 ? filledAttrs : undefined,
+            })
             setMsg({ type: 'ok', text: 'Pushed to Daraz successfully.' })
             onChanged()
             setTimeout(onClose, 900)
@@ -155,6 +193,69 @@ export default function ListingEditDrawer({ listing, onClose, onChanged }: Props
                     {listing.conflict && (
                         <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded p-2">
                             The text on Daraz changed after this draft was saved. Pushing will overwrite the newer Daraz text.
+                        </div>
+                    )}
+
+                    {loadingSpecs && (
+                        <div className="text-[11px] text-gray-500 flex items-center gap-1.5">
+                            <RefreshCw size={11} className="animate-spin" /> Checking required Daraz specifications...
+                        </div>
+                    )}
+
+                    {missingSpecs.length > 0 && (
+                        <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/25 border border-amber-300 dark:border-amber-800 space-y-2">
+                            <div className="text-xs font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                                <AlertTriangle size={14} className="text-amber-600 shrink-0" />
+                                Required Specifications Empty on Daraz ({missingSpecs.length})
+                            </div>
+                            <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                                Daraz requires these fields before accepting an update. Fill them below and click Push to Daraz.
+                            </p>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {missingSpecs.map(spec => {
+                                    const val = specValues[spec.name] || ''
+                                    const hasOptions = Array.isArray(spec.options) && spec.options.length > 0
+                                    const isStrictSelect = hasOptions && /select/i.test(spec.input_type || '') && !/enum/i.test(spec.input_type || '')
+                                    return (
+                                        <div key={spec.name} className="space-y-1">
+                                            <label className="block text-[11px] font-semibold text-gray-800 dark:text-zinc-200">
+                                                {spec.label} <span className="text-red-600">*</span>
+                                            </label>
+                                            {isStrictSelect ? (
+                                                <select
+                                                    value={val}
+                                                    onChange={e => { setSpecValues(p => ({ ...p, [spec.name]: e.target.value })); setDirty(true) }}
+                                                    className="w-full h-9 px-2 rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-zinc-900 text-xs"
+                                                >
+                                                    <option value="">-- Select {spec.label} --</option>
+                                                    {spec.options.map(opt => <option key={opt} value={opt}>{opt}</option>)}
+                                                </select>
+                                            ) : hasOptions ? (
+                                                <>
+                                                    <input
+                                                        list={`drawer-spec-opts-${spec.name}`}
+                                                        value={val}
+                                                        onChange={e => { setSpecValues(p => ({ ...p, [spec.name]: e.target.value })); setDirty(true) }}
+                                                        placeholder={`Select or enter ${spec.label}...`}
+                                                        className="w-full h-9 px-2 rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-zinc-900 text-xs"
+                                                    />
+                                                    <datalist id={`drawer-spec-opts-${spec.name}`}>
+                                                        {spec.options.map(opt => <option key={opt} value={opt} />)}
+                                                    </datalist>
+                                                </>
+                                            ) : (
+                                                <input
+                                                    type={spec.input_type === 'numeric' ? 'number' : 'text'}
+                                                    value={val}
+                                                    onChange={e => { setSpecValues(p => ({ ...p, [spec.name]: e.target.value })); setDirty(true) }}
+                                                    placeholder={`Enter ${spec.label}...`}
+                                                    className="w-full h-9 px-2 rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-zinc-900 text-xs"
+                                                />
+                                            )}
+                                        </div>
+                                    )
+                                })}
+                            </div>
                         </div>
                     )}
 

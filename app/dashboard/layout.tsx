@@ -64,8 +64,16 @@ function DashboardLayout({
 
         for (const p of permissions) {
             const main = (p.main_page_role || '').toLowerCase().trim()
+            const sub = (p.sub_page_role || '').toLowerCase().trim()
             // Exclude Chat & Review since it is managed by the dedicated Chat & AI sidebar group
             if (main.includes('chat') || main.includes('review')) {
+                continue
+            }
+            // Exclude Daraz Analysis pages since they are managed by the dedicated Daraz Analysis sidebar group
+            if (
+                main === 'daraz listing' ||
+                (main.includes('daraz') && (sub.includes('average') || sub.includes('price')))
+            ) {
                 continue
             }
             const item = resolvePermittedPage(p.main_page_role || '', p.sub_page_role, p.permission_type)
@@ -76,6 +84,28 @@ function DashboardLayout({
         }
         return list
     }, [isAdmin, permissions])
+
+    // Dynamically filter Daraz Analysis sub-items based on user role and permissions
+    const permittedDarazAnalysisSubItems = React.useMemo(() => {
+        if (isAdmin) {
+            return [
+                { label: 'AI Product Analysis', href: '/dashboard/daraz-analysis/ai-product-analysis' },
+                { label: 'Daraz Product Management', href: '/dashboard/inventory/daraz-product-management' },
+                { label: 'Average Sales Price', href: '/dashboard/sales/daraz/average-sales-price' },
+            ]
+        }
+        const items: { label: string; href: string }[] = []
+        if (hasPermission('Daraz Listing') || hasPermission('Daraz', 'Average Sales Price')) {
+            items.push({ label: 'AI Product Analysis', href: '/dashboard/daraz-analysis/ai-product-analysis' })
+        }
+        if (hasPermission('Daraz Listing') || hasPermission('Inventory', 'Inventory List')) {
+            items.push({ label: 'Daraz Product Management', href: '/dashboard/inventory/daraz-product-management' })
+        }
+        if (hasPermission('Daraz', 'Average Sales Price')) {
+            items.push({ label: 'Average Sales Price', href: '/dashboard/sales/daraz/average-sales-price' })
+        }
+        return items
+    }, [isAdmin, hasPermission])
 
     // Dynamically filter Chat & AI sub-items based on user role and permissions
     const permittedChatSubItems = React.useMemo(() => {
@@ -238,7 +268,12 @@ function DashboardLayout({
                                         {/* Inventory with Sub-menu */}
                                         <PermissionFilteredNav mainRole="Inventory">
                                             <div onClick={closeMobileMenu}>
-                                                <NavItem href="/dashboard/inventory" icon={<Calculator size={20} />} isCollapsed={isCollapsed}>
+                                                <NavItem
+                                                    href="/dashboard/inventory"
+                                                    icon={<Calculator size={20} />}
+                                                    isCollapsed={isCollapsed}
+                                                    excludePaths={['/dashboard/inventory/daraz-product-management']}
+                                                >
                                                     Inventory Management
                                                 </NavItem>
                                             </div>
@@ -247,12 +282,32 @@ function DashboardLayout({
                                         <PermissionFilteredNav mainRole="Daraz">
                                             <div className="space-y-1">
                                                 <div onClick={closeMobileMenu}>
-                                                    <NavItem href="/dashboard/sales" icon={<ShoppingCart size={20} />} isCollapsed={isCollapsed}>
+                                                    <NavItem
+                                                        href="/dashboard/sales"
+                                                        icon={<ShoppingCart size={20} />}
+                                                        isCollapsed={isCollapsed}
+                                                        excludePaths={['/dashboard/sales/daraz/average-sales-price']}
+                                                    >
                                                         Sales & Orders
                                                     </NavItem>
                                                 </div>
                                             </div>
                                         </PermissionFilteredNav>
+
+                                        {/* Daraz Analysis */}
+                                        <div onClick={closeMobileMenu}>
+                                            <NavItem
+                                                href="/dashboard/daraz-analysis"
+                                                icon={<BarChart2 size={20} />}
+                                                isCollapsed={isCollapsed}
+                                                activePaths={[
+                                                    '/dashboard/inventory/daraz-product-management',
+                                                    '/dashboard/sales/daraz/average-sales-price',
+                                                ]}
+                                            >
+                                                Daraz Analysis
+                                            </NavItem>
+                                        </div>
 
                                         <PermissionFilteredNav mainRole="Chat & Review">
                                             <div onClick={closeMobileMenu}>
@@ -325,6 +380,23 @@ function DashboardLayout({
                                             </div>
                                         ))}
 
+                                        {/* Daraz Analysis: only show if user has permission for at least one sub-item */}
+                                        {permittedDarazAnalysisSubItems.length > 0 && (
+                                            <div onClick={closeMobileMenu}>
+                                                <NavItem
+                                                    href="/dashboard/daraz-analysis"
+                                                    icon={<BarChart2 size={20} />}
+                                                    isCollapsed={isCollapsed}
+                                                    activePaths={[
+                                                        '/dashboard/inventory/daraz-product-management',
+                                                        '/dashboard/sales/daraz/average-sales-price',
+                                                    ]}
+                                                >
+                                                    Daraz Analysis
+                                                </NavItem>
+                                            </div>
+                                        )}
+
                                         {/* Chat & AI: only show if user has permission for at least one sub-item */}
                                         {permittedChatSubItems.length > 0 && (
                                             <div onClick={closeMobileMenu}>
@@ -389,8 +461,8 @@ function DashboardLayout({
                                             Bagmati Traders ERP
                                         </Link>
                                         <span className="text-slate-300 dark:text-zinc-700">/</span>
-                                        <Link href="/dashboard/inventory" className="hover:text-slate-900 dark:hover:text-zinc-100 transition-colors font-medium">
-                                            Inventory Management
+                                        <Link href="/dashboard/daraz-analysis" className="hover:text-slate-900 dark:hover:text-zinc-100 transition-colors font-medium">
+                                            Daraz Analysis
                                         </Link>
                                         <span className="text-slate-300 dark:text-zinc-700">/</span>
                                         <span className="text-slate-900 dark:text-zinc-100 font-semibold">Daraz Product Management</span>

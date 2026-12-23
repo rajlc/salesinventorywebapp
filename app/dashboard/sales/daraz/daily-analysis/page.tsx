@@ -1122,7 +1122,7 @@ function DailyAnalysisContent() {
                                                     <td className="p-3 text-right tabular-nums text-slate-600 dark:text-zinc-300">
                                                         <div>Rs. {r.regular_price}</div>
                                                         <div className="text-[10px] text-slate-400">
-                                                            {r.comparison_base === 'saved_daraz_price' ? 'Saved Daraz' : 'Regular 15%'}
+                                                            {r.comparison_base === 'saved_daraz_price' ? 'Saved Daraz' : 'Regular 20%'}
                                                         </div>
                                                     </td>
                                                     <td className="p-3 text-right tabular-nums">

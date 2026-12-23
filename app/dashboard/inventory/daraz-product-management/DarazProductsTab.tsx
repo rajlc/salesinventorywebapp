@@ -570,6 +570,26 @@ export default function DarazProductsTab({ onPushToAnotherAccount }: Props) {
                                                 <span className="px-2 py-0.5 rounded-full text-gray-500 bg-gray-100">Never updated</span>
                                             )}
                                             {l.outdated && <span className="px-2 py-0.5 rounded-full font-semibold text-orange-700 bg-orange-50 border border-orange-200">Outdated (90d+)</span>}
+                                            {(() => {
+                                                const specItems: string[] = (Array.isArray(l.content_missing) ? l.content_missing : [])
+                                                    .filter((m: any) => typeof m === 'string' && m.startsWith('Missing spec:'))
+                                                    .map((m: string) => m.replace(/^Missing spec:\s*/i, '').trim())
+                                                    .filter(Boolean)
+                                                if (specItems.length === 0 && l.last_push_error) {
+                                                    const m = String(l.last_push_error).match(/"([^"]{2,80})"\s*can'?t\s+be\s+empty/i)
+                                                    if (m?.[1]) specItems.push(m[1].trim())
+                                                }
+                                                if (specItems.length === 0) return null
+                                                return (
+                                                    <span
+                                                        className="px-2 py-0.5 rounded-full font-semibold flex items-center gap-1 text-rose-700 bg-rose-50 border border-rose-200"
+                                                        title={`Empty required Daraz specification(s): ${specItems.join(', ')}`}
+                                                    >
+                                                        <AlertTriangle size={11} /> Missing Spec: {specItems.slice(0, 2).join(', ')}
+                                                        {specItems.length > 2 ? ` +${specItems.length - 2}` : ''}
+                                                    </span>
+                                                )
+                                            })()}
                                             {l.conflict && <span className="px-2 py-0.5 rounded-full font-semibold text-red-700 bg-red-50 border border-red-200" title="Daraz text changed after this draft was saved">Changed on Daraz</span>}
                                             {l.inventory_changed && <span className="px-2 py-0.5 rounded-full text-blue-700 bg-blue-50 border border-blue-200" title="Inventory SKU/account changed. Sync to refresh.">Inventory changed - sync</span>}
                                             {l.last_push_error && <span className="px-2 py-0.5 rounded-full text-red-700 bg-red-50 border border-red-200 max-w-[260px] truncate" title={l.last_push_error}>Push error: {l.last_push_error}</span>}

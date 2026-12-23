@@ -422,6 +422,217 @@ export interface ListingText {
     title?: string
     description?: string
     highlights?: string
+    attributes?: Record<string, string>
+}
+
+export interface MissingRequiredSpec {
+    name: string
+    label: string
+    input_type: string
+    options: string[]
+    current_value: string
+}
+
+const EXCLUDED_MANDATORY_SPEC_KEYS = new Set([
+    'name', 'name_en', 'title',
+    'short_description', 'short_description_en',
+    'description', 'description_en',
+    'price', 'special_price', 'special_from_date', 'special_to_date',
+    'quantity', 'sellersku', 'seller_sku', 'sku_id',
+    'package_weight', 'package_length', 'package_width', 'package_height',
+    'package_content', 'images', 'video', 'primary_category',
+    'warranty_type', 'hazmat', 'delivery_option_sof', 'delivery_option_express',
+    'delivery_option_economy', 'delivery_option_standard', 'delivery_option_instant'
+])
+
+const CATEGORY_MANDATORY_CACHE = new Map<string, { expiresAt: number; specs: MissingRequiredSpec[] }>()
+const CATEGORY_MANDATORY_TTL_MS = 6 * 60 * 60 * 1000 // 6 hours
+
+/**
+ * Parses Daraz push errors like:
+ *   CHK_CATPROP_CPV_REQUIRED:"Tent Capacity" can't be empty
+ */
+export function extractMissingSpecLabelsFromPushError(errMsg?: string | null): string[] {
+    if (!errMsg) return []
+    const found: string[] = []
+    const seen = new Set<string>()
+    const re = /"([^"]{2,80})"\s*can'?t\s+be\s+empty/gi
+    let m: RegExpExecArray | null
+    while ((m = re.exec(errMsg)) !== null) {
+        const label = m[1].trim()
+        if (label && !seen.has(label.toLowerCase())) {
+            seen.add(label.toLowerCase())
+            found.push(label)
+        }
+    }
+    return found
+}
+
+/**
+ * Fetches & caches mandatory product-level attributes for a Daraz category.
+ */
+export async function getCategoryMandatorySpecs(
+    categoryId: string | number,
+    accessToken: string
+): Promise<MissingRequiredSpec[]> {
+    const key = String(categoryId || '').trim()
+    if (!key) return []
+    const now = Date.now()
+    const cached = CATEGORY_MANDATORY_CACHE.get(key)
+    if (cached && cached.expiresAt > now) {
+        return cached.specs
+    }
+
+    try {
+        const params = buildSignedParams('/category/attributes/get', accessToken, {
+            primary_category_id: key,
+            language_code: 'en_US'
+        })
+        const res = await axios.get(`${API_URL}/category/attributes/get`, { params, timeout: 15_000 })
+        if (res.data?.code === '0' || res.data?.code === 0) {
+            const raw: any[] = Array.isArray(res.data?.data) ? res.data.data : []
+            const specs: MissingRequiredSpec[] = []
+            for (const a of raw) {
+                const isMandatory = a?.is_mandatory === 1 || a?.is_mandatory === '1' || a?.is_mandatory === true
+                if (!isMandatory) continue
+                const attrType = String(a?.attribute_type || '').toLowerCase()
+                if (attrType === 'sku') continue
+                const name = String(a?.name || '').trim()
+                if (!name || EXCLUDED_MANDATORY_SPEC_KEYS.has(name.toLowerCase())) continue
+                if (name.toLowerCase().startsWith('delivery_option')) continue
+                const label = String(a?.label || name).trim()
+                const inputType = String(a?.input_type || 'text').trim()
+                const options: string[] = Array.isArray(a?.options)
+                    ? a.options
+                          .map((o: any) => String(o?.name || o?.en_name || '').trim())
+                          .filter(Boolean)
+                          .slice(0, 80)
+                    : []
+                specs.push({
+                    name,
+                    label,
+                    input_type: inputType,
+                    options,
+                    current_value: ''
+                })
+            }
+            CATEGORY_MANDATORY_CACHE.set(key, { expiresAt: now + CATEGORY_MANDATORY_TTL_MS, specs })
+            return specs
+        }
+    } catch (err: any) {
+        console.warn(`[DarazListings] Failed to load mandatory specs for category ${key}:`, err?.message)
+    }
+    return cached?.specs || []
+}
+
+/**
+ * Compares mandatory category attributes against a Daraz item's live attributes object
+ * and returns only those that are currently empty/missing.
+ */
+export function findMissingSpecsFromAttrs(
+    mandatorySpecs: MissingRequiredSpec[],
+    attrs: Record<string, any> | null | undefined
+): MissingRequiredSpec[] {
+    if (!mandatorySpecs || mandatorySpecs.length === 0) return []
+    const src = attrs || {}
+    const lowerMap = new Map<string, any>()
+    for (const [k, v] of Object.entries(src)) {
+        lowerMap.set(k.toLowerCase(), v)
+    }
+
+    const missing: MissingRequiredSpec[] = []
+    for (const spec of mandatorySpecs) {
+        const val = src[spec.name] !== undefined ? src[spec.name] : lowerMap.get(spec.name.toLowerCase())
+        const isEmpty =
+            val === undefined ||
+            val === null ||
+            (typeof val === 'string' && val.trim() === '') ||
+            (Array.isArray(val) && val.length === 0)
+        if (isEmpty) {
+            missing.push({ ...spec, current_value: '' })
+        }
+    }
+    return missing
+}
+
+/**
+ * Fetches live Daraz item attributes + category mandatory specs for ONE listing,
+ * returning all empty required specifications (with dropdown options) and keeping
+ * daraz_listings.content_missing updated.
+ */
+export async function getListingMissingSpecsLive(
+    supabase: any,
+    scope: ListingScope,
+    listingId: string
+): Promise<{
+    category_id: string | null
+    missing_specs: MissingRequiredSpec[]
+    live_attributes: Record<string, any>
+}> {
+    const listing = await loadListing(supabase, scope, listingId)
+    if (!listing.store_id || !listing.daraz_item_id) {
+        return { category_id: listing.primary_category_id || null, missing_specs: [], live_attributes: {} }
+    }
+
+    try {
+        const accessToken = await getValidAccessToken(listing.store_id, 'order')
+        const itemParams = buildSignedParams('/product/item/get', accessToken, {
+            item_id: String(listing.daraz_item_id)
+        })
+        const itemRes = await axios.get(`${API_URL}/product/item/get`, { params: itemParams, timeout: 15_000 })
+        let categoryId = listing.primary_category_id ? String(listing.primary_category_id) : null
+        let liveAttrs: Record<string, any> = {}
+
+        if (itemRes.data?.code === '0' || itemRes.data?.code === 0) {
+            const d = itemRes.data?.data || {}
+            if (d.primary_category) categoryId = String(d.primary_category)
+            if (d.attributes && typeof d.attributes === 'object') liveAttrs = d.attributes
+        }
+
+        if (!categoryId) {
+            return { category_id: null, missing_specs: [], live_attributes: liveAttrs }
+        }
+
+        const mandatory = await getCategoryMandatorySpecs(categoryId, accessToken)
+        const missingSpecs = findMissingSpecsFromAttrs(mandatory, liveAttrs)
+
+        // Keep daraz_listings.content_missing synced with live missing spec markers
+        const existingMissing: string[] = Array.isArray(listing.content_missing)
+            ? listing.content_missing.filter((m: string) => !String(m).startsWith('Missing spec:'))
+            : []
+        const nextMissing = [
+            ...existingMissing,
+            ...missingSpecs.map((s) => `Missing spec: ${s.label}`)
+        ]
+        try {
+            await supabase
+                .from('daraz_listings')
+                .update({
+                    primary_category_id: categoryId,
+                    content_missing: nextMissing,
+                })
+                .eq('id', listing.id)
+        } catch {
+            // non-fatal cache update
+        }
+
+        return { category_id: categoryId, missing_specs: missingSpecs, live_attributes: liveAttrs }
+    } catch (err: any) {
+        console.warn('[DarazListings] Live missing specs check failed:', err?.message)
+        // Fallback: surface specs parsed from last_push_error if any
+        const parsedLabels = extractMissingSpecLabelsFromPushError(listing.last_push_error)
+        return {
+            category_id: listing.primary_category_id || null,
+            missing_specs: parsedLabels.map((label) => ({
+                name: label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, ''),
+                label,
+                input_type: 'text',
+                options: [],
+                current_value: ''
+            })),
+            live_attributes: {}
+        }
+    }
 }
 
 export async function saveListingDraft(scope: ListingScope, id: string, text: ListingText, source: ListingSource = 'ui') {
@@ -630,6 +841,22 @@ export async function pushListing(scope: ListingScope, id: string, text?: Listin
         }
     }
 
+    // Clean extra required specification attributes provided by the user (e.g., tent_capacity, brand, etc.)
+    const extraAttrs: Record<string, string> = {}
+    let extraBrand: string | undefined
+    if (text?.attributes && typeof text.attributes === 'object') {
+        for (const [k, v] of Object.entries(text.attributes)) {
+            const key = String(k || '').trim()
+            const val = String(v ?? '').trim()
+            if (!key || !val) continue
+            if (key.toLowerCase() === 'brand') {
+                extraBrand = val
+            } else {
+                extraAttrs[key] = val
+            }
+        }
+    }
+
     const post = async (withSku: boolean, withEnglish: boolean) => {
         const skuEntry =
             withSku && resolvedPrice > 0
@@ -647,13 +874,15 @@ export async function pushListing(scope: ListingScope, id: string, text?: Listin
             name: title,
             shortDescription: highlights,
             description,
+            brand: extraBrand,
             attributes: withEnglish
                 ? {
+                    ...extraAttrs,
                     name_en: title,
                     short_description_en: highlights,
                     description_en: description
                 }
-                : {},
+                : { ...extraAttrs },
             skus: skuEntry
         })
         const params = buildSignedParams('/product/update', accessToken, { payload: xml })
@@ -690,7 +919,19 @@ export async function pushListing(scope: ListingScope, id: string, text?: Listin
     const now = new Date().toISOString()
     if (!ok) {
         const errMsg = formatPushError(resData)
-        await supabase.from('daraz_listings').update({ last_push_error: errMsg, updated_at: now }).eq('id', id)
+        // If Daraz rejected due to empty mandatory spec(s), persist markers in content_missing so list views highlight it immediately
+        const missingSpecLabels = extractMissingSpecLabelsFromPushError(errMsg)
+        const updatePayload: Record<string, any> = { last_push_error: errMsg, updated_at: now }
+        if (missingSpecLabels.length > 0) {
+            const baseMissing: string[] = Array.isArray(listing.content_missing)
+                ? listing.content_missing.filter((m: string) => !String(m).startsWith('Missing spec:'))
+                : []
+            updatePayload.content_missing = [
+                ...baseMissing,
+                ...missingSpecLabels.map((lbl) => `Missing spec: ${lbl}`)
+            ]
+        }
+        await supabase.from('daraz_listings').update(updatePayload).eq('id', id)
         throw new ListingError(errMsg, 400)
     }
 

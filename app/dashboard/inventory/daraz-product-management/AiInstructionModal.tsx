@@ -71,7 +71,7 @@ export default function AiInstructionModal({ isOpen, onClose }: AiInstructionMod
             setInstruction(data.instruction)
             setUpdatedAt(data.updated_at || null)
             setIsDefault(Boolean(data.is_default))
-            toast.success('AI Instruction saved! ChatGPT, Claude & Gemini will use this automatically.')
+            toast.success('AI Instruction saved! Built-in AI Generate, ChatGPT, Claude & Gemini will all use this automatically.')
             onClose()
         } catch (err: any) {
             toast.error(err.message || 'Failed to save instruction')
@@ -120,10 +120,10 @@ export default function AiInstructionModal({ isOpen, onClose }: AiInstructionMod
                         </div>
                         <div>
                             <h2 className="text-base font-bold text-gray-900 dark:text-zinc-100">
-                                Product List Instruction (AI Connector)
+                                Product List Instruction (AI Generate &amp; AI Connector)
                             </h2>
                             <p className="text-xs text-gray-500 dark:text-zinc-400">
-                                Auto-injected into ChatGPT, Claude &amp; Gemini so every new chat follows your exact rules.
+                                Used automatically by built-in AI Generate (New Listing, Daraz Products, AI Product Analysis) and ChatGPT, Claude &amp; Gemini.
                             </p>
                         </div>
                     </div>

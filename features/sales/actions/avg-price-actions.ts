@@ -22,6 +22,8 @@ export interface LivePriceDetail {
     store_id: string
     status?: string | null
     updated_at?: string | null
+    daraz_url?: string | null
+    daraz_item_id?: string | null
 }
 
 import { CompetitorItem, getCompetitorDataForProducts } from './competitor-actions'
@@ -33,6 +35,7 @@ import {
     getDarazHandlingFee
 } from '@/features/sales/utils/daraz-fee-calculator'
 import type { OtherFeeItem } from '@/features/sales/utils/daraz-fee-calculator'
+import { REGULAR_PRICE_MARKUP } from '@/lib/daraz/pricing-constants'
 
 export interface SkuPriceSet {
     seller_sku: string | null
@@ -43,6 +46,7 @@ export interface SkuPriceSet {
 
 export interface DarazAvgPriceItem {
     sku_prices?: Record<number, SkuPriceSet> // key: slot 1..4 (Live 1..4)
+    sku_urls?: Record<number, string>        // key: slot 1..4 -> Daraz product page URL
     product_id: string
     product_name: string
     image_url: string | null
@@ -57,7 +61,7 @@ export interface DarazAvgPriceItem {
     commission_percent: number | null // Daraz fee % based on delivered orders
     is_default_commission: boolean
     breakeven_price: number // purchasing_price / (1 - commission_percent)
-    regular_sales_price: number // breakeven_price * 1.15
+    regular_sales_price: number // breakeven_price * REGULAR_PRICE_MARKUP (1.20)
     market_price: number | null
     market_price_profit: number | null // market_price - (market_price * commission) - purchasing_price
     campaign_price: number | null
@@ -120,14 +124,15 @@ async function getSoldQuantitiesMap(days: number) {
         'unpaid',
     ])
 
-    // 1. Fetch order IDs in the date window directly (avoids inner-join count timeouts on 90/120+ days)
+    // 1. Fetch order IDs in the date window directly using order_date index (avoids full-table scan/sort on id)
     const orderInfoMap = new Map<string, { order_status: string; deleted: boolean }>()
     for (let from = 0; ; from += FETCH_SIZE) {
         const { data: orders, error: ordersErr } = await supabase
             .from('daraz_orders')
             .select('id, order_status, deleted')
+            .eq('deleted', false)
             .gte('order_date', startDateStr)
-            .order('id', { ascending: true })
+            .order('order_date', { ascending: false })
             .range(from, from + FETCH_SIZE - 1)
 
         if (ordersErr) {
@@ -152,7 +157,7 @@ async function getSoldQuantitiesMap(days: number) {
         return new Map<string, { total: number; accounts: Record<string, number> }>()
     }
 
-    // 2. Fetch order items for those order IDs in parallel chunks of 250
+    // 2. Fetch order items for those order IDs in gentle chunks of 250 (low concurrency protects Supabase Disk IO)
     const CHUNK_SIZE = 250
     const chunks: string[][] = []
     for (let i = 0; i < validOrderIds.length; i += CHUNK_SIZE) {
@@ -160,7 +165,7 @@ async function getSoldQuantitiesMap(days: number) {
     }
 
     const soldQtyMap = new Map<string, { total: number; accounts: Record<string, number> }>()
-    const CONCURRENCY = 6
+    const CONCURRENCY = 3
     for (let c = 0; c < chunks.length; c += CONCURRENCY) {
         const batch = chunks.slice(c, c + CONCURRENCY)
         const results = await Promise.all(
@@ -222,15 +227,27 @@ async function fetchAllRows(
 
     try {
         for (let page = 0; page < MAX_PAGES; page++) {
-            let q = client.from(table).select(selectQuery)
-            if (orderOptions && orderOptions.length > 0) {
-                orderOptions.forEach(o => {
-                    q = q.order(o.column, { ascending: o.ascending ?? true })
-                })
+            let data: any[] | null = null
+            let lastError: any = null
+            for (let attempt = 0; attempt < 2; attempt++) {
+                let q = client.from(table).select(selectQuery)
+                if (orderOptions && orderOptions.length > 0) {
+                    orderOptions.forEach(o => {
+                        q = q.order(o.column, { ascending: o.ascending ?? true })
+                    })
+                }
+                const res = await q.range(page * BATCH_SIZE, (page + 1) * BATCH_SIZE - 1)
+                if (!res.error) {
+                    data = res.data || []
+                    lastError = null
+                    break
+                }
+                lastError = res.error
+                if (!/statement timeout/i.test(String(res.error.message || ''))) break
+                await new Promise(r => setTimeout(r, 1500))
             }
-            const { data, error } = await q.range(page * BATCH_SIZE, (page + 1) * BATCH_SIZE - 1)
-            if (error) {
-                console.error(`fetchAllRows page ${page} error for table ${table}:`, error.message)
+            if (lastError) {
+                console.error(`fetchAllRows page ${page} error for table ${table}:`, lastError.message)
                 break
             }
             if (!data || data.length === 0) break
@@ -244,8 +261,9 @@ async function fetchAllRows(
     }
 }
 
-// In-memory cache for Average Sales Price (bypasses Next.js 2MB unstable_cache hard limit)
+// In-memory cache & in-flight deduplication for Average Sales Price
 let inMemoryAvgPricesCache = new Map<string, { data: any[]; timestamp: number }>()
+const inFlightAvgPrices = new Map<string, Promise<any[]>>()
 const AVG_PRICES_CACHE_TTL = 90 * 1000 // 90 seconds
 
 export async function getDarazAvgPrices(days: number | string = 60, forceFresh: boolean = false) {
@@ -269,11 +287,22 @@ export async function getDarazAvgPrices(days: number | string = 60, forceFresh: 
         }
     }
 
-    const fresh = await _getDarazAvgPricesInner(days)
-    if (fresh && fresh.length > 0 && (days === 'new_listed' || fresh.some(item => (item.sold_qty || 0) > 0))) {
-        inMemoryAvgPricesCache.set(key, { data: fresh, timestamp: now })
+    if (!forceFresh && inFlightAvgPrices.has(key)) {
+        return inFlightAvgPrices.get(key)!
     }
-    return fresh
+
+    const promise = (async () => {
+        const fresh = await _getDarazAvgPricesInner(days)
+        if (fresh && fresh.length > 0 && (days === 'new_listed' || fresh.some(item => (item.sold_qty || 0) > 0))) {
+            inMemoryAvgPricesCache.set(key, { data: fresh, timestamp: Date.now() })
+        }
+        return fresh
+    })().finally(() => {
+        inFlightAvgPrices.delete(key)
+    })
+
+    inFlightAvgPrices.set(key, promise)
+    return promise
 }
 
 export async function revalidateDarazAvgPricesCache() {
@@ -355,6 +384,19 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
         }
     })()
 
+    // 13. Daraz listing URLs per (product_id, slot) and (store_id, seller_sku) for quick product-page links
+    const listingUrlsPromise: Promise<any[]> = (async () => {
+        try {
+            return await fetchAllRows(
+                supabase,
+                'daraz_listings',
+                'product_id, slot, store_id, seller_sku, daraz_url, daraz_item_id, daraz_sku_id'
+            )
+        } catch {
+            return []
+        }
+    })()
+
     // Await all independent calls concurrently!
     const [
         soldQtyMap,
@@ -368,7 +410,8 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
         liveCountRes,
         otherFeesList,
         skuPricesData,
-        commissionsData
+        commissionsData,
+        listingUrlsData
     ] = await Promise.all([
         soldQtyMapPromise,
         productsPromise,
@@ -381,8 +424,42 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
         liveCountPromise,
         otherFeesPromise,
         skuPricesPromise,
-        commissionsPromise
+        commissionsPromise,
+        listingUrlsPromise
     ])
+
+    const normalizeDarazProductUrl = (rawUrl?: string | null, itemId?: string | null, skuId?: string | null): string | null => {
+        const u = String(rawUrl || '').trim()
+        if (u) {
+            if (u.startsWith('//')) return `https:${u}`
+            if (/^https?:\/\//i.test(u)) return u
+            return `https://${u}`
+        }
+        const cleanItem = String(itemId || '').trim()
+        if (cleanItem) {
+            const cleanSku = String(skuId || '').trim()
+            return `https://www.daraz.com.np/products/-i${cleanItem}${cleanSku ? `-s${cleanSku}` : ''}.html`
+        }
+        return null
+    }
+
+    const listingUrlByProdSlot = new Map<string, { url: string; itemId: string | null }>()
+    const listingUrlByStoreSku = new Map<string, { url: string; itemId: string | null }>()
+    const listingUrlBySku = new Map<string, { url: string; itemId: string | null }>()
+
+    ;(listingUrlsData || []).forEach((r: any) => {
+        const url = normalizeDarazProductUrl(r.daraz_url, r.daraz_item_id, r.daraz_sku_id)
+        if (!url) return
+        const entry = { url, itemId: r.daraz_item_id ? String(r.daraz_item_id) : null }
+        if (r.product_id && r.slot != null) {
+            listingUrlByProdSlot.set(`${r.product_id}|${r.slot}`, entry)
+        }
+        const lowerSku = String(r.seller_sku || '').trim().toLowerCase()
+        if (lowerSku) {
+            if (r.store_id) listingUrlByStoreSku.set(`${r.store_id}|${lowerSku}`, entry)
+            if (!listingUrlBySku.has(lowerSku)) listingUrlBySku.set(lowerSku, entry)
+        }
+    })
 
     const skuPricesMap = new Map<string, Record<number, SkuPriceSet>>()
     ;(skuPricesData || []).forEach((r: any) => {
@@ -569,8 +646,9 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
         const purchasingPrice = isCombo ? comboData.price : baseData.price
         const purchasingRemark = isCombo ? comboData.remark : baseData.remark
 
-        // 1. Live Prices Mapping across 4 slots
+        // 1. Live Prices & Product URLs Mapping across 4 slots
         const productLivePrices: Record<string, LivePriceDetail> = {}
+        const productSkuUrls: Record<number, string> = {}
         const rawSkus = [prodSkus.seller_sku1, prodSkus.seller_sku2, prodSkus.seller_sku3, prodSkus.seller_sku4]
         const rawAccounts = [prodSkus.seller_account1, prodSkus.seller_account2, prodSkus.seller_account3, prodSkus.seller_account4]
 
@@ -579,6 +657,15 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
             const lowerSku = String(sku).toLowerCase().trim()
             const prices = livePricesMap.get(lowerSku)
             const targetAccount = rawAccounts[idx] ? String(rawAccounts[idx]).toLowerCase().trim() : null
+
+            const slotNum = idx + 1
+            const baseUrlEntry =
+                listingUrlByProdSlot.get(`${p.product_id}|${slotNum}`) ||
+                listingUrlBySku.get(lowerSku) ||
+                null
+            if (baseUrlEntry?.url) {
+                productSkuUrls[slotNum] = baseUrlEntry.url
+            }
 
             if (prices && prices.length > 0) {
                 // 1. Try to find store matching targetAccount for this slot
@@ -589,6 +676,13 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
                 // 2. Fallback to prices[idx] if available, else prices[0]
                 if (!sp) {
                     sp = prices[idx] || prices[0]
+                }
+
+                const resolvedUrlEntry =
+                    (sp.store_id ? listingUrlByStoreSku.get(`${sp.store_id}|${lowerSku}`) : null) ||
+                    baseUrlEntry
+                if (resolvedUrlEntry?.url) {
+                    productSkuUrls[slotNum] = resolvedUrlEntry.url
                 }
 
                 const statusStr = (sp.status || '').toLowerCase().trim()
@@ -602,7 +696,9 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
                         quantity: Number(sp.quantity || 0),
                         store_id: String(sp.store_id || ''),
                         status: sp.status || 'active',
-                        updated_at: sp.updated_at || null
+                        updated_at: sp.updated_at || null,
+                        daraz_url: resolvedUrlEntry?.url || null,
+                        daraz_item_id: resolvedUrlEntry?.itemId || null
                     }
 
                     // Key by slot index (sku_slot_N) and by raw SKU name
@@ -670,7 +766,7 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
             otherFees: otherFeesList
         })
 
-        const rawRegularSalesPrice = breakevenPrice * 1.15
+        const rawRegularSalesPrice = breakevenPrice * REGULAR_PRICE_MARKUP
         const regularSalesPrice = Math.ceil(rawRegularSalesPrice / 5) * 5
 
         const editableStats = pricesMap.get(p.product_id)
@@ -786,6 +882,7 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
 
         return {
             sku_prices: effectiveSkuPrices,
+            sku_urls: Object.keys(productSkuUrls).length > 0 ? productSkuUrls : undefined,
             product_id: p.product_id,
             product_name: p.product_name,
             image_url: p.image_url,
