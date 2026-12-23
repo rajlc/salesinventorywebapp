@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { BarChart2, BrainCircuit, Menu, Sparkles, TrendingUp } from 'lucide-react'
+import { BarChart2, Bot, BrainCircuit, Menu, Sparkles, TrendingUp } from 'lucide-react'
 import { Card } from '@/components/ui-shim'
 import { useDashboard } from '../context'
 import { usePermissions } from '@/lib/permissions/PermissionContext'
@@ -14,6 +14,15 @@ const ALL_DARAZ_ANALYSIS_MODULES = [
         icon: BrainCircuit,
         href: '/dashboard/daraz-analysis/ai-product-analysis',
         color: 'bg-gradient-to-br from-violet-600 to-fuchsia-600',
+        check: (hasPermission: (m: string, s?: string) => boolean) =>
+            hasPermission('Daraz Listing') || hasPermission('Daraz', 'Average Sales Price'),
+    },
+    {
+        name: 'AI Support',
+        description: 'Chat with your Daraz AI agent (Webapp + Telegram Bot) to check products, stock out, update 20% prices & verify live.',
+        icon: Bot,
+        href: '/dashboard/daraz-analysis/ai-support',
+        color: 'bg-gradient-to-br from-sky-500 to-indigo-600',
         check: (hasPermission: (m: string, s?: string) => boolean) =>
             hasPermission('Daraz Listing') || hasPermission('Daraz', 'Average Sales Price'),
     },

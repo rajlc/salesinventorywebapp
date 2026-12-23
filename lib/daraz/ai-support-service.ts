@@ -1,0 +1,1290 @@
+import { randomBytes } from 'crypto'
+import {
+    calculateExactBreakevenPrice,
+    calculateExactProductProfit,
+    DEFAULT_OTHER_FEES,
+    type OtherFeeItem,
+} from '@/features/sales/utils/daraz-fee-calculator'
+import { getDarazOtherFees } from '@/features/sales/actions/daraz-commission-actions'
+import { revalidateDarazAvgPricesCache } from '@/features/sales/actions/avg-price-actions'
+import {
+    loadAllCategoryCommissions,
+    matchExactCategoryCommission,
+} from '@/lib/daraz/category-commission-service'
+import {
+    updateAndVerifyDarazPrice,
+    updateAndVerifyDarazStock,
+} from '@/lib/daraz/daraz-live-updater'
+import { resolveGeminiApiKeys } from '@/lib/daraz/ai-generate-service'
+import { REGULAR_PRICE_MARKUP } from '@/lib/daraz/pricing-constants'
+import { roundToFive } from '@/lib/connector-v1/serializer'
+import { getLatestAiReport } from '@/lib/daraz/ai-product-analysis-service'
+
+// ── Types ───────────────────────────────────────────────────────────────────
+
+export interface SupportProductSlot {
+    slot: number
+    store_id: string
+    store_name: string
+    seller_sku: string
+    live_price: number | null
+    live_mrp: number | null
+    live_stock: number | null
+    live_status: string | null
+    daraz_url: string | null
+    daraz_item_id: string | null
+    saved_daraz_price: number | null
+    saved_campaign_price: number | null
+    saved_m_campaign_price: number | null
+    profit_rs: number | null
+    profit_pct: number | null
+    content_score: string | null
+}
+
+export interface SupportProductHit {
+    product_id: string
+    product_name: string
+    image_url: string | null
+    skus: Array<{
+        slot: number
+        store_name: string
+        seller_sku: string
+        live_price: number | null
+        live_stock: number | null
+        daraz_url: string | null
+    }>
+}
+
+export interface ProductSnapshot {
+    product_id: string
+    product_name: string
+    image_url: string | null
+    category_path: string | null
+    purchasing_price: number
+    purchasing_source: string
+    commission_percent: number
+    total_commission_percent: number | null
+    breakeven_price: number
+    regular_20_price: number
+    suggested_campaign_price: number
+    suggested_m_campaign_price: number
+    ledger_stock: number | null
+    sold_30d: number
+    sold_60d: number
+    slots: SupportProductSlot[]
+}
+
+export interface PendingActionTarget {
+    store_id: string
+    store_name: string
+    seller_sku: string
+    slot: number
+    current_price: number | null
+    current_stock: number | null
+    new_price?: number | null
+    new_campaign_price?: number | null
+    new_m_campaign_price?: number | null
+    new_stock?: number | null
+    daraz_url?: string | null
+    new_profit_rs?: number | null
+    new_profit_pct?: number | null
+}
+
+export interface VerificationResultItem {
+    store_id: string
+    store_name: string
+    seller_sku: string
+    success: boolean
+    verified: boolean
+    live_price?: number | null
+    live_stock?: number | null
+    daraz_url?: string | null
+    note?: string
+    error?: string
+}
+
+export interface PendingSupportAction {
+    id: string
+    type: 'stock_out' | 'restock' | 'price_update'
+    product_id: string
+    product_name: string
+    image_url: string | null
+    current_cost: number | null
+    new_cost: number | null
+    new_breakeven: number | null
+    new_regular_20: number | null
+    targets: PendingActionTarget[]
+    status: 'pending' | 'applied' | 'cancelled' | 'failed'
+    update_erp_cost?: boolean
+    created_at: string
+    applied_at?: string | null
+    verification_results?: VerificationResultItem[]
+}
+
+export interface SupportChatMessage {
+    id: string
+    role: 'user' | 'assistant'
+    text: string
+    created_at: string
+    product_snapshot?: ProductSnapshot | null
+    product_choices?: { command: string; extra_arg?: string; items: SupportProductHit[] } | null
+    pending_action?: PendingSupportAction | null
+    verification?: { action_id: string; type: string; product_name: string; erp_cost_updated?: number | null; results: VerificationResultItem[] } | null
+    summary_data?: any | null
+    dead_stock_items?: any[] | null
+}
+
+const PENDING_ACTIONS_KEY = 'daraz_ai_support_pending_actions'
+const HISTORY_PREFIX = 'daraz_ai_support_history:'
+
+export const SUPPORT_COMMANDS = [
+    { command: '/checkproduct', label: 'Check Product', description: 'Full product info, live prices across stores, profit & Daraz links', example: '/checkproduct Vacuum Flask' },
+    { command: '/checkstock', label: 'Check Stock', description: 'Check ERP Stock Ledger + Daraz live stock per store', example: '/checkstock Hair Serum' },
+    { command: '/stockout', label: 'Stock Out', description: 'Mark a product out of stock (0) on Daraz with live verification', example: '/stockout Garlic Chopper' },
+    { command: '/restock', label: 'Restock', description: 'Set Daraz stock quantity (e.g. /restock <product> 50)', example: '/restock Weighing Scale 50' },
+    { command: '/priceincrease', label: 'Price Increase', description: 'Recalculate 20% profit price after cost increase & push to Daraz', example: '/priceincrease Weighing Scale 480' },
+    { command: '/deadstock', label: 'Dead Stock', description: 'Top dead stock items from latest AI Analysis report', example: '/deadstock' },
+    { command: '/summary', label: 'AI Summary', description: 'Latest AI Product Analysis health score & highlights', example: '/summary' },
+]
+
+// ── URL normalization ───────────────────────────────────────────────────────
+
+function normalizeDarazUrl(rawUrl?: string | null, itemId?: string | null, skuId?: string | null): string | null {
+    const u = String(rawUrl || '').trim()
+    if (u) {
+        if (u.startsWith('//')) return `https:${u}`
+        if (/^https?:\/\//i.test(u)) return u
+        return `https://${u}`
+    }
+    const cleanItem = String(itemId || '').trim()
+    if (cleanItem) {
+        const cleanSku = String(skuId || '').trim()
+        return `https://www.daraz.com.np/products/-i${cleanItem}${cleanSku ? `-s${cleanSku}` : ''}.html`
+    }
+    return null
+}
+
+function storeNamesRoughMatch(a?: string | null, b?: string | null): boolean {
+    const x = String(a || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+    const y = String(b || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+    if (!x || !y) return false
+    return x === y || x.includes(y) || y.includes(x)
+}
+
+// ── Fast Product Search (powers @P -> @Pa autocomplete & Telegram Inline Mode) ─
+
+export async function searchSupportProducts(
+    supabase: any,
+    rawQuery: string,
+    limit = 12
+): Promise<SupportProductHit[]> {
+    const q = (rawQuery || '').trim()
+    const safeLimit = Math.max(1, Math.min(25, limit))
+
+    let products: any[] = []
+    if (!q) {
+        const { data } = await supabase
+            .from('products')
+            .select('id, product_name, image_url, seller_sku1, seller_account1, seller_sku2, seller_account2, seller_sku3, seller_account3, seller_sku4, seller_account4')
+            .eq('is_deleted', false)
+            .not('seller_sku1', 'is', null)
+            .order('product_name', { ascending: true })
+            .limit(safeLimit)
+        products = data || []
+    } else {
+        const clean = q.replace(/[%_,()]/g, ' ').trim()
+        const pattern = `%${clean}%`
+        const prefixPattern = `${clean}%`
+
+        // 1. Prefix matches first (exact "@P" -> "@Pa" feel!)
+        const { data: prefixRows } = await supabase
+            .from('products')
+            .select('id, product_name, image_url, seller_sku1, seller_account1, seller_sku2, seller_account2, seller_sku3, seller_account3, seller_sku4, seller_account4')
+            .eq('is_deleted', false)
+            .or(
+                `product_name.ilike.${prefixPattern},seller_sku1.ilike.${prefixPattern},seller_sku2.ilike.${prefixPattern},seller_sku3.ilike.${prefixPattern},seller_sku4.ilike.${prefixPattern}`
+            )
+            .order('product_name', { ascending: true })
+            .limit(safeLimit)
+
+        const seen = new Set<string>()
+        for (const r of prefixRows || []) {
+            seen.add(String(r.id))
+            products.push(r)
+        }
+
+        // 2. Contains matches (multi-word or middle-of-name)
+        if (products.length < safeLimit) {
+            const words = clean.split(/\s+/).filter((w) => w.length >= 2)
+            let queryBuilder = supabase
+                .from('products')
+                .select('id, product_name, image_url, seller_sku1, seller_account1, seller_sku2, seller_account2, seller_sku3, seller_account3, seller_sku4, seller_account4')
+                .eq('is_deleted', false)
+
+            if (words.length >= 2) {
+                for (const w of words.slice(0, 4)) {
+                    queryBuilder = queryBuilder.ilike('product_name', `%${w}%`)
+                }
+            } else {
+                queryBuilder = queryBuilder.or(
+                    `product_name.ilike.${pattern},seller_sku1.ilike.${pattern},seller_sku2.ilike.${pattern},seller_sku3.ilike.${pattern},seller_sku4.ilike.${pattern}`
+                )
+            }
+
+            const { data: containsRows } = await queryBuilder
+                .order('product_name', { ascending: true })
+                .limit(safeLimit * 2)
+
+            for (const r of containsRows || []) {
+                if (!seen.has(String(r.id)) && products.length < safeLimit) {
+                    seen.add(String(r.id))
+                    products.push(r)
+                }
+            }
+        }
+    }
+
+    if (products.length === 0) return []
+
+    const productIds = products.map((p) => String(p.id))
+    const allSkus = Array.from(
+        new Set(
+            products
+                .flatMap((p) => [p.seller_sku1, p.seller_sku2, p.seller_sku3, p.seller_sku4])
+                .map((s) => String(s || '').trim())
+                .filter(Boolean)
+        )
+    )
+
+    const [listingsRes, liveRes] = await Promise.all([
+        supabase
+            .from('daraz_listings')
+            .select('product_id, slot, store_id, seller_account, seller_sku, daraz_url, daraz_item_id, daraz_sku_id')
+            .in('product_id', productIds),
+        allSkus.length > 0
+            ? supabase
+                  .from('daraz_live_prices')
+                  .select('store_id, store_name, seller_sku, price, special_price, quantity, status')
+                  .in('seller_sku', allSkus)
+            : Promise.resolve({ data: [] }),
+    ])
+
+    const listingByProdSlot = new Map<string, any>()
+    for (const l of listingsRes.data || []) {
+        listingByProdSlot.set(`${l.product_id}|${l.slot}`, l)
+    }
+
+    const liveBySku = new Map<string, any[]>()
+    for (const lp of liveRes.data || []) {
+        const key = String(lp.seller_sku || '').trim().toLowerCase()
+        if (!liveBySku.has(key)) liveBySku.set(key, [])
+        liveBySku.get(key)!.push(lp)
+    }
+
+    return products.map((p) => {
+        const skus: SupportProductHit['skus'] = []
+        for (let i = 1; i <= 4; i++) {
+            const sku = String(p[`seller_sku${i}`] || '').trim()
+            if (!sku) continue
+            const acc = String(p[`seller_account${i}`] || '').trim()
+            const l = listingByProdSlot.get(`${p.id}|${i}`)
+            const lpList = liveBySku.get(sku.toLowerCase()) || []
+            const lp =
+                (acc ? lpList.find((x) => storeNamesRoughMatch(x.store_name, acc)) : null) ||
+                lpList[0] ||
+                null
+            const effectivePrice = lp ? Number(lp.special_price || lp.price || 0) || null : null
+            skus.push({
+                slot: i,
+                store_name: lp?.store_name || l?.seller_account || acc || 'Store',
+                seller_sku: sku,
+                live_price: effectivePrice,
+                live_stock: lp?.quantity != null ? Number(lp.quantity) : null,
+                daraz_url: normalizeDarazUrl(l?.daraz_url, l?.daraz_item_id, l?.daraz_sku_id),
+            })
+        }
+        return {
+            product_id: String(p.id),
+            product_name: String(p.product_name || ''),
+            image_url: p.image_url || null,
+            skus,
+        }
+    })
+}
+
+// ── Complete Product 360° Snapshot (fast single-product queries) ────────────
+
+export async function getProductSnapshot(supabase: any, productId: string): Promise<ProductSnapshot | null> {
+    const { data: prod } = await supabase
+        .from('products')
+        .select('*')
+        .eq('id', productId)
+        .maybeSingle()
+    if (!prod) return null
+
+    const rawSkus = [prod.seller_sku1, prod.seller_sku2, prod.seller_sku3, prod.seller_sku4]
+        .map((s) => String(s || '').trim())
+        .filter(Boolean)
+
+    const cutoff60 = new Date(Date.now() - 60 * 24 * 3600 * 1000).toISOString().split('T')[0]
+    const cutoff30 = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().split('T')[0]
+
+    const [
+        storesRes,
+        listingsRes,
+        liveRes,
+        skuPricesRes,
+        avgPriceRes,
+        purchRes,
+        wsRes,
+        otherFeesRaw,
+        commCache,
+        ledgerRes,
+        orderItemsRes,
+    ] = await Promise.all([
+        supabase.from('online_stores').select('id, seller_account').eq('is_active', true),
+        supabase
+            .from('daraz_listings')
+            .select('id, slot, store_id, seller_account, seller_sku, daraz_url, daraz_item_id, daraz_sku_id, content_score, category_path')
+            .eq('product_id', productId),
+        rawSkus.length > 0
+            ? supabase
+                  .from('daraz_live_prices')
+                  .select('store_id, store_name, seller_sku, price, special_price, quantity, status')
+                  .in('seller_sku', rawSkus)
+            : Promise.resolve({ data: [] }),
+        supabase.from('daraz_sku_prices').select('*').eq('product_id', productId),
+        supabase.from('daraz_avg_prices').select('*').eq('product_id', productId).maybeSingle(),
+        supabase
+            .from('purchases')
+            .select('price, purchase_date, created_at')
+            .eq('product_id', productId)
+            .order('purchase_date', { ascending: false })
+            .order('created_at', { ascending: false })
+            .limit(1),
+        supabase
+            .from('product_wholesale_prices')
+            .select('wholesale_price')
+            .eq('product_id', productId)
+            .order('wholesale_price', { ascending: true })
+            .limit(1),
+        getDarazOtherFees().catch(() => []),
+        loadAllCategoryCommissions(supabase).catch(() => []),
+        supabase
+            .from('stock_ledger_view')
+            .select('total_stock')
+            .eq('id', productId)
+            .maybeSingle()
+            .then((r: any) => r)
+            .catch(() => ({ data: null })),
+        supabase
+            .from('daraz_order_items')
+            .select('quantity, item_status, daraz_orders!inner(order_date, order_status, deleted)')
+            .eq('product_id', productId)
+            .gte('daraz_orders.order_date', cutoff60)
+            .limit(500)
+            .then((r: any) => r)
+            .catch(() => ({ data: [] })),
+    ])
+
+    const activeStores: Array<{ id: string; seller_account: string }> = storesRes.data || []
+    const otherFees: OtherFeeItem[] = otherFeesRaw && otherFeesRaw.length > 0 ? otherFeesRaw : DEFAULT_OTHER_FEES
+
+    // Determine purchasing price (same priority as Average Sales Price: latest purchase -> est_price -> wholesale)
+    const latestPurchase = Number(purchRes.data?.[0]?.price || 0)
+    const estPrice = Number(prod.est_price || 0)
+    const minWs = Number(wsRes.data?.[0]?.wholesale_price || 0)
+    let purchasing_price = 0
+    let purchasing_source = 'Not set'
+    if (latestPurchase > 0) {
+        purchasing_price = latestPurchase
+        purchasing_source = 'Latest Purchase'
+    } else if (estPrice > 0) {
+        purchasing_price = estPrice
+        purchasing_source = 'Est. Price'
+    } else if (minWs > 0) {
+        purchasing_price = minWs
+        purchasing_source = 'Wholesale Price'
+    }
+
+    const listings: any[] = listingsRes.data || []
+    const categoryPath =
+        prod.category_path ||
+        listings.find((l) => l.category_path)?.category_path ||
+        prod.category_name ||
+        prod.marketplace_category ||
+        null
+
+    const matchedComm = matchExactCategoryCommission(commCache as any, categoryPath)
+    const rawComm =
+        matchedComm !== null
+            ? matchedComm
+            : prod.commission_percent != null && Number.isFinite(Number(prod.commission_percent))
+                ? Number(prod.commission_percent)
+                : 12.0
+
+    const breakeven_price =
+        purchasing_price > 0
+            ? calculateExactBreakevenPrice({
+                  purchasingPrice: purchasing_price,
+                  categoryCommissionRate: rawComm,
+                  otherFees,
+              })
+            : 0
+    const regular_20_price = breakeven_price > 0 ? Math.ceil((breakeven_price * REGULAR_PRICE_MARKUP) / 5) * 5 : 0
+    const suggested_campaign_price = regular_20_price > 0 ? roundToFive(regular_20_price * 0.95) : 0
+    const suggested_m_campaign_price = suggested_campaign_price > 0 ? roundToFive(suggested_campaign_price * 0.97) : 0
+
+    // Sales 30d / 60d
+    const nonSold = new Set(['returned delivered', 'customer return delivered', 'cancelled', 'cancel', 'unpaid'])
+    let sold_30d = 0
+    let sold_60d = 0
+    for (const oi of orderItemsRes.data || []) {
+        const ord = oi.daraz_orders
+        if (!ord || ord.deleted) continue
+        const st = String(oi.item_status || ord.order_status || '').trim().toLowerCase()
+        if (nonSold.has(st)) continue
+        const q = Number(oi.quantity) || 1
+        sold_60d += q
+        const dt = String(ord.order_date || '').slice(0, 10)
+        if (dt >= cutoff30) sold_30d += q
+    }
+
+    const skuPricesBySlot = new Map<number, any>()
+    for (const sp of skuPricesRes.data || []) skuPricesBySlot.set(Number(sp.slot), sp)
+    const avgRow = avgPriceRes.data || null
+
+    const liveBySku = new Map<string, any[]>()
+    for (const lp of liveRes.data || []) {
+        const key = String(lp.seller_sku || '').trim().toLowerCase()
+        if (!liveBySku.has(key)) liveBySku.set(key, [])
+        liveBySku.get(key)!.push(lp)
+    }
+
+    const slots: SupportProductSlot[] = []
+    let sampleTotalCommPct: number | null = null
+
+    for (let slot = 1; slot <= 4; slot++) {
+        const sku = String(prod[`seller_sku${slot}`] || '').trim()
+        if (!sku) continue
+        const accName = String(prod[`seller_account${slot}`] || '').trim()
+        const l =
+            listings.find((x) => Number(x.slot) === slot) ||
+            listings.find((x) => String(x.seller_sku || '').trim().toLowerCase() === sku.toLowerCase()) ||
+            null
+        const lpList = liveBySku.get(sku.toLowerCase()) || []
+        const lp =
+            (l?.store_id ? lpList.find((x) => x.store_id === l.store_id) : null) ||
+            (accName ? lpList.find((x) => storeNamesRoughMatch(x.store_name, accName)) : null) ||
+            lpList[0] ||
+            null
+
+        const matchedStore =
+            (lp?.store_id ? activeStores.find((s) => s.id === lp.store_id) : null) ||
+            (l?.store_id ? activeStores.find((s) => s.id === l.store_id) : null) ||
+            (accName ? activeStores.find((s) => storeNamesRoughMatch(s.seller_account, accName)) : null) ||
+            null
+
+        const store_id = matchedStore?.id || lp?.store_id || l?.store_id || ''
+        const store_name = matchedStore?.seller_account || lp?.store_name || l?.seller_account || accName || 'Store'
+
+        const live_mrp = lp?.price != null ? Number(lp.price) : null
+        const live_special = lp?.special_price != null && Number(lp.special_price) > 0 ? Number(lp.special_price) : null
+        const live_price = live_special ?? live_mrp
+        const live_stock = lp?.quantity != null ? Number(lp.quantity) : null
+
+        let profit_rs: number | null = null
+        let profit_pct: number | null = null
+        if (live_price && live_price > 0 && purchasing_price > 0) {
+            const pr = calculateExactProductProfit({
+                sellingPrice: live_price,
+                purchasingPrice: purchasing_price,
+                categoryCommissionRate: rawComm,
+                otherFees,
+            })
+            if (pr.profit !== null) {
+                profit_rs = Number(pr.profit.toFixed(2))
+                profit_pct = Number(((pr.profit / purchasing_price) * 100).toFixed(1))
+            }
+            if (pr.breakdown && sampleTotalCommPct === null) {
+                sampleTotalCommPct = Number(pr.breakdown.totalEffectiveFeePercent.toFixed(2))
+            }
+        }
+
+        const spRow = skuPricesBySlot.get(slot)
+        slots.push({
+            slot,
+            store_id,
+            store_name,
+            seller_sku: sku,
+            live_price,
+            live_mrp,
+            live_stock,
+            live_status: lp?.status || null,
+            daraz_url: normalizeDarazUrl(l?.daraz_url, l?.daraz_item_id, l?.daraz_sku_id),
+            daraz_item_id: l?.daraz_item_id ? String(l.daraz_item_id) : null,
+            saved_daraz_price: spRow?.market_price != null ? Number(spRow.market_price) : (avgRow?.market_price != null ? Number(avgRow.market_price) : null),
+            saved_campaign_price: spRow?.campaign_price != null ? Number(spRow.campaign_price) : (avgRow?.campaign_price != null ? Number(avgRow.campaign_price) : null),
+            saved_m_campaign_price: spRow?.mega_campaign_price != null ? Number(spRow.mega_campaign_price) : (avgRow?.mega_campaign_price != null ? Number(avgRow.mega_campaign_price) : null),
+            profit_rs,
+            profit_pct,
+            content_score: l?.content_score || null,
+        })
+    }
+
+    return {
+        product_id: String(prod.id),
+        product_name: String(prod.product_name || ''),
+        image_url: prod.image_url || null,
+        category_path: categoryPath,
+        purchasing_price,
+        purchasing_source,
+        commission_percent: Number(rawComm.toFixed(2)),
+        total_commission_percent: sampleTotalCommPct,
+        breakeven_price,
+        regular_20_price,
+        suggested_campaign_price,
+        suggested_m_campaign_price,
+        ledger_stock: ledgerRes?.data?.total_stock != null ? Number(ledgerRes.data.total_stock) : null,
+        sold_30d,
+        sold_60d,
+        slots,
+    }
+}
+
+// ── Pending Confirmation Actions Persistence ────────────────────────────────
+
+async function loadPendingActionsMap(supabase: any): Promise<Record<string, PendingSupportAction>> {
+    const { data } = await supabase.from('app_settings').select('value').eq('key', PENDING_ACTIONS_KEY).maybeSingle()
+    const raw = data?.value?.actions
+    return raw && typeof raw === 'object' ? { ...raw } : {}
+}
+
+async function savePendingActionsMap(supabase: any, map: Record<string, PendingSupportAction>) {
+    // Keep only the most recent 150 actions so app_settings stays tiny
+    const entries = Object.entries(map)
+        .sort((a, b) => (b[1].created_at || '').localeCompare(a[1].created_at || ''))
+        .slice(0, 150)
+    await supabase.from('app_settings').upsert(
+        {
+            key: PENDING_ACTIONS_KEY,
+            value: { actions: Object.fromEntries(entries) },
+            updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'key' }
+    )
+}
+
+export async function createPendingAction(
+    supabase: any,
+    payload: Omit<PendingSupportAction, 'id' | 'status' | 'created_at'>
+): Promise<PendingSupportAction> {
+    const id = randomBytes(5).toString('hex')
+    const action: PendingSupportAction = {
+        id,
+        status: 'pending',
+        created_at: new Date().toISOString(),
+        ...payload,
+    }
+    const map = await loadPendingActionsMap(supabase)
+    map[id] = action
+    await savePendingActionsMap(supabase, map)
+    return action
+}
+
+export async function getPendingAction(supabase: any, actionId: string): Promise<PendingSupportAction | null> {
+    const map = await loadPendingActionsMap(supabase)
+    return map[actionId] || null
+}
+
+// ── Chat History (Webapp) ───────────────────────────────────────────────────
+
+export async function getSupportHistory(supabase: any, userId: string): Promise<SupportChatMessage[]> {
+    const { data } = await supabase
+        .from('app_settings')
+        .select('value')
+        .eq('key', `${HISTORY_PREFIX}${userId}`)
+        .maybeSingle()
+    return Array.isArray(data?.value?.messages) ? data.value.messages : []
+}
+
+export async function saveSupportHistory(supabase: any, userId: string, messages: SupportChatMessage[]) {
+    await supabase.from('app_settings').upsert(
+        {
+            key: `${HISTORY_PREFIX}${userId}`,
+            value: { messages: messages.slice(-60) },
+            updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'key' }
+    )
+}
+
+// ── Build Confirmation Action Cards ─────────────────────────────────────────
+
+export async function buildStockAction(
+    supabase: any,
+    snap: ProductSnapshot,
+    qty: number,
+    storeFilter?: string | null
+): Promise<PendingSupportAction> {
+    const type: 'stock_out' | 'restock' = qty === 0 ? 'stock_out' : 'restock'
+    let matchedSlots = snap.slots.filter((s) => s.store_id)
+    if (storeFilter) {
+        const filtered = matchedSlots.filter((s) => storeNamesRoughMatch(s.store_name, storeFilter))
+        if (filtered.length > 0) matchedSlots = filtered
+    }
+    return createPendingAction(supabase, {
+        type,
+        product_id: snap.product_id,
+        product_name: snap.product_name,
+        image_url: snap.image_url,
+        current_cost: snap.purchasing_price || null,
+        new_cost: null,
+        new_breakeven: null,
+        new_regular_20: null,
+        targets: matchedSlots.map((s) => ({
+            store_id: s.store_id,
+            store_name: s.store_name,
+            seller_sku: s.seller_sku,
+            slot: s.slot,
+            current_price: s.live_price,
+            current_stock: s.live_stock,
+            new_stock: qty,
+            daraz_url: s.daraz_url,
+        })),
+    })
+}
+
+export async function buildPriceAction(
+    supabase: any,
+    snap: ProductSnapshot,
+    opts: { newCost?: number | null; explicitSellingPrice?: number | null; storeFilter?: string | null }
+): Promise<PendingSupportAction> {
+    const otherFeesRaw = await getDarazOtherFees().catch(() => [])
+    const otherFees: OtherFeeItem[] = otherFeesRaw && otherFeesRaw.length > 0 ? otherFeesRaw : DEFAULT_OTHER_FEES
+
+    const effectiveCost = opts.newCost && opts.newCost > 0 ? opts.newCost : snap.purchasing_price
+    const newBreakeven =
+        effectiveCost > 0
+            ? calculateExactBreakevenPrice({
+                  purchasingPrice: effectiveCost,
+                  categoryCommissionRate: snap.commission_percent,
+                  otherFees,
+              })
+            : 0
+    const newRegular20 = newBreakeven > 0 ? Math.ceil((newBreakeven * REGULAR_PRICE_MARKUP) / 5) * 5 : 0
+    const targetDarazPrice =
+        opts.explicitSellingPrice && opts.explicitSellingPrice > 0
+            ? Math.round(opts.explicitSellingPrice)
+            : newRegular20
+    const targetCampaign = targetDarazPrice > 0 ? roundToFive(targetDarazPrice * 0.95) : null
+    const targetMCampaign = targetCampaign && targetCampaign > 0 ? roundToFive(targetCampaign * 0.97) : null
+
+    const profitCalc =
+        targetDarazPrice > 0 && effectiveCost > 0
+            ? calculateExactProductProfit({
+                  sellingPrice: targetDarazPrice,
+                  purchasingPrice: effectiveCost,
+                  categoryCommissionRate: snap.commission_percent,
+                  otherFees,
+              })
+            : null
+    const newProfitRs = profitCalc?.profit != null ? Number(profitCalc.profit.toFixed(2)) : null
+    const newProfitPct =
+        newProfitRs !== null && effectiveCost > 0 ? Number(((newProfitRs / effectiveCost) * 100).toFixed(1)) : null
+
+    let matchedSlots = snap.slots.filter((s) => s.store_id)
+    if (opts.storeFilter) {
+        const filtered = matchedSlots.filter((s) => storeNamesRoughMatch(s.store_name, opts.storeFilter))
+        if (filtered.length > 0) matchedSlots = filtered
+    }
+
+    return createPendingAction(supabase, {
+        type: 'price_update',
+        product_id: snap.product_id,
+        product_name: snap.product_name,
+        image_url: snap.image_url,
+        current_cost: snap.purchasing_price || null,
+        new_cost: opts.newCost && opts.newCost > 0 ? opts.newCost : null,
+        new_breakeven: newBreakeven || null,
+        new_regular_20: newRegular20 || null,
+        targets: matchedSlots.map((s) => ({
+            store_id: s.store_id,
+            store_name: s.store_name,
+            seller_sku: s.seller_sku,
+            slot: s.slot,
+            current_price: s.live_price,
+            current_stock: s.live_stock,
+            new_price: targetDarazPrice || null,
+            new_campaign_price: targetCampaign,
+            new_m_campaign_price: targetMCampaign,
+            daraz_url: s.daraz_url,
+            new_profit_rs: newProfitRs,
+            new_profit_pct: newProfitPct,
+        })),
+    })
+}
+
+// ── Execute Confirmed Action + Live Daraz Read-Back Verification ────────────
+
+export async function executeSupportAction(
+    supabase: any,
+    actionId: string,
+    opts: {
+        actorId: string
+        actorName: string
+        source: 'erp_ui' | 'api'
+        cancel?: boolean
+        updateErpCost?: boolean
+        selectedStoreIds?: string[]
+        overrides?: Record<string, { price?: number; stock?: number }> // keyed by store_id|sku
+    }
+): Promise<{
+    action: PendingSupportAction
+    erp_cost_updated: number | null
+    results: VerificationResultItem[]
+}> {
+    const map = await loadPendingActionsMap(supabase)
+    const action = map[actionId]
+    if (!action) throw new Error('This confirmation action expired or was not found.')
+
+    if (opts.cancel) {
+        action.status = 'cancelled'
+        action.applied_at = new Date().toISOString()
+        map[actionId] = action
+        await savePendingActionsMap(supabase, map)
+        return { action, erp_cost_updated: null, results: [] }
+    }
+
+    if (action.status === 'applied') {
+        return {
+            action,
+            erp_cost_updated: action.update_erp_cost ? action.new_cost : null,
+            results: action.verification_results || [],
+        }
+    }
+
+    let erpCostUpdated: number | null = null
+    if (action.type === 'price_update' && opts.updateErpCost && action.new_cost && action.new_cost > 0) {
+        try {
+            await supabase
+                .from('products')
+                .update({ est_price: action.new_cost })
+                .eq('id', action.product_id)
+
+            // Also update wholesale price if a row already exists so Average Sales Price reflects it everywhere
+            const { data: existingWs } = await supabase
+                .from('product_wholesale_prices')
+                .select('id')
+                .eq('product_id', action.product_id)
+                .order('wholesale_price', { ascending: true })
+                .limit(1)
+            if (existingWs && existingWs.length > 0) {
+                await supabase
+                    .from('product_wholesale_prices')
+                    .update({ wholesale_price: action.new_cost })
+                    .eq('id', existingWs[0].id)
+            }
+            erpCostUpdated = action.new_cost
+            await revalidateDarazAvgPricesCache()
+        } catch (err: any) {
+            console.warn('[AiSupport] Failed to update ERP cost:', err?.message)
+        }
+    }
+
+    const targets =
+        opts.selectedStoreIds && opts.selectedStoreIds.length > 0
+            ? action.targets.filter((t) => opts.selectedStoreIds!.includes(t.store_id))
+            : action.targets
+
+    const results: VerificationResultItem[] = []
+    for (const t of targets) {
+        const overrideKey = `${t.store_id}|${t.seller_sku.toLowerCase()}`
+        const ov = opts.overrides?.[overrideKey]
+
+        if (action.type === 'stock_out' || action.type === 'restock') {
+            const qty = ov?.stock !== undefined ? Number(ov.stock) : Number(t.new_stock ?? 0)
+            const res: any = await updateAndVerifyDarazStock({
+                storeId: t.store_id,
+                storeName: t.store_name,
+                sellerSku: t.seller_sku,
+                quantity: qty,
+                productId: action.product_id,
+                actorId: opts.actorId,
+                actorName: opts.actorName,
+                source: opts.source,
+                idempotencyKey: `support:${action.id}:${t.store_id}:${t.seller_sku}`,
+                reportId: `ai_support_${action.id}`,
+            })
+            results.push({
+                store_id: t.store_id,
+                store_name: t.store_name,
+                seller_sku: t.seller_sku,
+                success: Boolean(res.success),
+                verified: Boolean(res.verified),
+                live_stock: res.read_back?.quantity ?? (res.success ? qty : t.current_stock),
+                live_price: res.read_back?.effective_price ?? t.current_price,
+                daraz_url: t.daraz_url,
+                note: res.verification_note || (res.verified ? `Verified on Daraz: Stock = ${qty}` : 'Updated on Daraz'),
+                error: res.error || undefined,
+            })
+        } else if (action.type === 'price_update') {
+            const price = ov?.price !== undefined ? Number(ov.price) : Number(t.new_price || 0)
+            const camp = price > 0 ? roundToFive(price * 0.95) : t.new_campaign_price
+            const mCamp = camp && camp > 0 ? roundToFive(camp * 0.97) : t.new_m_campaign_price
+            const res: any = await updateAndVerifyDarazPrice({
+                storeId: t.store_id,
+                storeName: t.store_name,
+                sellerSku: t.seller_sku,
+                approvedPrice: price,
+                campaignPrice: camp,
+                mCampaignPrice: mCamp,
+                productId: action.product_id,
+                slot: t.slot,
+                actorId: opts.actorId,
+                actorName: opts.actorName,
+                source: opts.source,
+                idempotencyKey: `support:${action.id}:${t.store_id}:${t.seller_sku}`,
+                reportId: `ai_support_${action.id}`,
+            })
+            results.push({
+                store_id: t.store_id,
+                store_name: t.store_name,
+                seller_sku: t.seller_sku,
+                success: Boolean(res.success),
+                verified: Boolean(res.verified),
+                live_price: res.read_back?.effective_price ?? (res.success ? price : t.current_price),
+                live_stock: res.read_back?.quantity ?? t.current_stock,
+                daraz_url: t.daraz_url,
+                note: res.verification_note || (res.verified ? `Verified on Daraz: Rs. ${price}` : 'Updated on Daraz'),
+                error: res.error || undefined,
+            })
+        }
+    }
+
+    const anyOk = results.some((r) => r.success)
+    action.status = anyOk ? 'applied' : 'failed'
+    action.update_erp_cost = Boolean(opts.updateErpCost && erpCostUpdated !== null)
+    action.applied_at = new Date().toISOString()
+    action.verification_results = results
+    map[actionId] = action
+    await savePendingActionsMap(supabase, map)
+
+    return { action, erp_cost_updated: erpCostUpdated, results }
+}
+
+// ── Natural Language Intent Parser (OpenAI / Gemini) ────────────────────────
+
+interface ParsedIntent {
+    intent: 'check_product' | 'check_stock' | 'stock_out' | 'restock' | 'price_increase' | 'set_price' | 'dead_stock' | 'summary' | 'help' | 'chat'
+    product_query?: string
+    number_value?: number | null
+    store_filter?: string | null
+    reply?: string
+}
+
+async function classifyIntentWithAi(
+    supabase: any,
+    userText: string,
+    recentContext: Array<{ role: string; text: string }>
+): Promise<ParsedIntent | null> {
+    try {
+        const { data: row } = await supabase.from('app_settings').select('value').eq('key', 'daraz_ai_settings').maybeSingle()
+        const aiSettings: Record<string, any> = row?.value || {}
+        const wantsOpenAi =
+            aiSettings.provider === 'openai' || (aiSettings.model && String(aiSettings.model).startsWith('gpt'))
+
+        const system = `You are a Daraz Nepal ERP Support Assistant router.
+Parse the user's message into a single JSON object so the ERP backend can fetch live database data or propose a verified Daraz action.
+NEVER invent prices or stock numbers.
+Valid intents:
+- "check_product": user wants full details, prices, profit, or Daraz link for a product
+- "check_stock": user wants ERP stock & Daraz live stock for a product
+- "stock_out": user wants to mark a product out of stock (quantity 0) on Daraz
+- "restock": user wants to set a specific Daraz stock quantity (put quantity in number_value)
+- "price_increase": user says a product's purchase/wholesale cost increased or wants a new 20% selling price based on a new cost (put new cost in number_value if mentioned)
+- "set_price": user explicitly gives a new Daraz selling price to set (put new selling price in number_value)
+- "dead_stock": user asks about dead stock / unsold inventory
+- "summary": user asks for today's analysis summary / health report / overview
+- "help": user asks what you can do
+- "chat": general conversational question (provide concise helpful answer in "reply")
+
+Context of recent messages (use to resolve "this product" / "it" if user refers to the last product discussed):
+${recentContext.slice(-4).map((m) => `${m.role}: ${m.text.slice(0, 200)}`).join('\n')}
+
+Respond ONLY with valid JSON:
+{"intent": "...", "product_query": "short product name or SKU or empty string", "number_value": number_or_null, "store_filter": "store name like BTAS/Bagmati/Balaju/Cosmetics or null", "reply": "optional reply if intent is chat"}`
+
+        if (!wantsOpenAi) {
+            const keys = resolveGeminiApiKeys(aiSettings)
+            if (keys.length === 0) return null
+            const models = Array.from(new Set([aiSettings.model && String(aiSettings.model).startsWith('gemini') ? aiSettings.model : 'gemini-3.5-flash', 'gemini-3.5-flash', 'gemini-2.5-flash-lite']))
+            for (const m of models) {
+                for (const key of keys) {
+                    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+                        body: JSON.stringify({
+                            contents: [{ role: 'user', parts: [{ text: userText }] }],
+                            systemInstruction: { parts: [{ text: system }] },
+                            generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+                        }),
+                    })
+                    if (res.ok) {
+                        const d = await res.json()
+                        const txt = d.candidates?.[0]?.content?.parts?.[0]?.text || '{}'
+                        return JSON.parse(txt) as ParsedIntent
+                    }
+                    if (res.status === 404) break
+                }
+            }
+            return null
+        }
+
+        const apiKey = String(aiSettings.openaiApiKey || aiSettings.apiKey || process.env.OPENAI_API_KEY || '').trim()
+        if (!apiKey) return null
+        const model = aiSettings.model && !String(aiSettings.model).startsWith('gemini') ? aiSettings.model : 'gpt-4o-mini'
+        const res = await fetch('https://api.openai.com/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+            body: JSON.stringify({
+                model,
+                temperature: 0.1,
+                response_format: { type: 'json_object' },
+                messages: [
+                    { role: 'system', content: system },
+                    { role: 'user', content: userText },
+                ],
+            }),
+        })
+        if (!res.ok) return null
+        const d = await res.json()
+        return JSON.parse(d.choices?.[0]?.message?.content || '{}') as ParsedIntent
+    } catch {
+        return null
+    }
+}
+
+function parseDirectCommand(raw: string): { cmd: string; rest: string } | null {
+    const t = raw.trim()
+    const m = t.match(/^\/?([a-zA-Z_]+)(?:@\S+)?(?:\s+([\s\S]*))?$/)
+    if (!m) return null
+    const word = m[1].toLowerCase()
+    const map: Record<string, string> = {
+        checkproduct: 'check_product',
+        product: 'check_product',
+        check: 'check_product',
+        checkstock: 'check_stock',
+        stock: 'check_stock',
+        stockout: 'stock_out',
+        outofstock: 'stock_out',
+        restock: 'restock',
+        priceincrease: 'price_increase',
+        price: 'price_increase',
+        setprice: 'set_price',
+        deadstock: 'dead_stock',
+        summary: 'summary',
+        help: 'help',
+        start: 'help',
+    }
+    if (!map[word]) return null
+    // Require leading slash OR exact command keyword (don't swallow sentences starting with "check ...")
+    const hasSlash = t.startsWith('/')
+    if (!hasSlash && ['check', 'stock', 'price', 'product', 'start'].includes(word)) return null
+    return { cmd: map[word], rest: (m[2] || '').trim() }
+}
+
+function extractTrailingNumberAndStore(text: string): {
+    query: string
+    num: number | null
+    store: string | null
+} {
+    let working = text.trim()
+    let store: string | null = null
+    const storeMatch = working.match(/\b(bagmati|balaju|btas|cosmetics?|sajha\s*cart)\b/i)
+    if (storeMatch) {
+        store = storeMatch[1]
+        working = working.replace(new RegExp(`\\b(on|in|for)?\\s*${storeMatch[1]}\\b`, 'i'), ' ').trim()
+    }
+    let num: number | null = null
+    const numMatch = working.match(/(?:rs\.?|npr|to|=)?\s*(\d+(?:\.\d+)?)\s*$/i)
+    if (numMatch) {
+        num = Number(numMatch[1])
+        working = working.slice(0, numMatch.index).replace(/\b(to|at|rs\.?|npr|cost|price|qty)\s*$/i, '').trim()
+    }
+    return { query: working.trim(), num, store }
+}
+
+// ── Main Message Handler (shared by Webapp AI Support & Telegram Bot) ───────
+
+export async function handleSupportMessage(
+    supabase: any,
+    opts: {
+        message: string
+        productId?: string | null
+        recentMessages?: Array<{ role: string; text: string }>
+    }
+): Promise<SupportChatMessage> {
+    const rawText = (opts.message || '').trim()
+    const msgId = randomBytes(6).toString('hex')
+    const now = new Date().toISOString()
+
+    const reply = (partial: Omit<SupportChatMessage, 'id' | 'role' | 'created_at'>): SupportChatMessage => ({
+        id: msgId,
+        role: 'assistant',
+        created_at: now,
+        ...partial,
+    })
+
+    // Detect explicit #uuid tag (used by Telegram inline selection & @ autocomplete)
+    let explicitProductId = opts.productId || null
+    const uuidMatch = rawText.match(/#([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i)
+    const textWithoutUuid = uuidMatch ? rawText.replace(uuidMatch[0], '').trim() : rawText
+    if (uuidMatch && !explicitProductId) explicitProductId = uuidMatch[1]
+
+    // 1. Try fast deterministic slash/keyword command first
+    let intent: ParsedIntent
+    const direct = parseDirectCommand(textWithoutUuid)
+    if (direct) {
+        const parsed = extractTrailingNumberAndStore(direct.rest)
+        intent = {
+            intent: direct.cmd as ParsedIntent['intent'],
+            product_query: parsed.query,
+            number_value: parsed.num,
+            store_filter: parsed.store,
+        }
+    } else {
+        // 2. Ask AI router (fast JSON classification) with heuristic fallback
+        const aiIntent = await classifyIntentWithAi(supabase, textWithoutUuid, opts.recentMessages || [])
+        if (aiIntent && aiIntent.intent) {
+            intent = aiIntent
+        } else {
+            // Simple keyword heuristic fallback if AI key unavailable
+            const lower = textWithoutUuid.toLowerCase()
+            if (/dead\s*stock|unsold/.test(lower)) intent = { intent: 'dead_stock' }
+            else if (/summary|health|report/.test(lower)) intent = { intent: 'summary' }
+            else if (/stock\s*out|mark.*0|zero\s*stock/.test(lower)) {
+                const p = extractTrailingNumberAndStore(textWithoutUuid.replace(/stock\s*out|mark|out\s*of\s*stock/gi, ''))
+                intent = { intent: 'stock_out', product_query: p.query, store_filter: p.store }
+            } else if (/price|cost|increase/.test(lower)) {
+                const p = extractTrailingNumberAndStore(textWithoutUuid.replace(/price|cost|increase[d]?|check|update/gi, ''))
+                intent = { intent: 'price_increase', product_query: p.query, number_value: p.num, store_filter: p.store }
+            } else {
+                intent = { intent: 'check_product', product_query: textWithoutUuid }
+            }
+        }
+    }
+
+    // ── Handle non-product intents ──
+    if (intent.intent === 'help') {
+        return reply({
+            text: [
+                'I am your **Daraz AI Support** assistant! Here is what you can ask or type:',
+                '• **`/checkproduct <name or SKU>`** — Live prices, stock, profit & Daraz links across all stores',
+                '• **`/stockout <product>`** — Mark a product out of stock (`0`) on Daraz + live verification',
+                '• **`/restock <product> <qty>`** — Update Daraz stock quantity + live verification',
+                '• **`/priceincrease <product> <new cost>`** — Recalculate 20% profit price & update Daraz (+ optional ERP cost)',
+                '• **`/checkstock <product>`** — Compare ERP Stock Ledger vs Daraz live stock',
+                '• **`/deadstock`** — Top unsold inventory items by quantity & value',
+                '• **`/summary`** — Latest AI Product Analysis summary',
+                '',
+                '💡 Tip: Type **`@`** to search products live as you type (`@p` → `@pa`)!',
+            ].join('\n'),
+        })
+    }
+
+    if (intent.intent === 'summary') {
+        const latest = await getLatestAiReport(supabase, 'all')
+        if (!latest) {
+            return reply({
+                text: 'No saved AI Product Analysis report yet. Open **AI Product Analysis** and click **AI Analysis** to generate your first snapshot.',
+            })
+        }
+        const m = latest.metrics || {}
+        const s = latest.ai_summary || {}
+        return reply({
+            text: [
+                `📊 **Latest AI Analysis — ${latest.store_name}** (Health Score: **${latest.health_score ?? '-'}/100**)`,
+                s.headline ? `_${s.headline}_` : '',
+                `• Out of Stock: **${m.stock_out || 0}** | Low Stock: **${m.low_stock || 0}**`,
+                `• Product Content Issues: **${m.content_issues || 0}**`,
+                `• Price Variance (>5%): **${m.price_variance || 0}** | Below Breakeven: **${m.below_breakeven || 0}**`,
+                `• Dead Stock (30d+): **${m.dead_stock || 0}** products (${m.dead_stock_units || 0} units, Rs. ${Math.round(m.dead_stock_value || 0).toLocaleString()})`,
+            ]
+                .filter(Boolean)
+                .join('\n'),
+            summary_data: latest,
+        })
+    }
+
+    if (intent.intent === 'dead_stock') {
+        const latest = await getLatestAiReport(supabase, 'all')
+        const list: any[] = (latest?.findings?.dead?.dead_stock || []).slice(0, 10)
+        if (list.length === 0) {
+            return reply({
+                text: 'No dead stock data found yet. Run **AI Product Analysis** once to populate Dead Stock.',
+            })
+        }
+        const lines = list.map(
+            (r, i) =>
+                `${i + 1}. **${r.product_name}** — Qty: **${r.stock}** (Rs. ${Math.round(r.stock_value || 0).toLocaleString()}) · Sold 30/60/90d: ${r.sold_30}/${r.sold_60}/${r.sold_90}`
+        )
+        return reply({
+            text: `📦 **Top ${list.length} Dead Stock Products (highest quantity unsold 60d+ first):**\n${lines.join('\n')}`,
+            dead_stock_items: list,
+        })
+    }
+
+    if (intent.intent === 'chat') {
+        return reply({
+            text: intent.reply || 'Tell me a product name or use `/` commands like `/checkproduct`, `/stockout`, or `/priceincrease`.',
+        })
+    }
+
+    // ── Product-based intents: resolve product cleanly ──
+    let targetProductId = explicitProductId
+    const q = (intent.product_query || '').trim()
+
+    if (!targetProductId) {
+        if (!q) {
+            return reply({
+                text: `Which product? Type **\`@\`** to search products live (e.g. \`@flask\`) or write a product name / SKU after \`/${intent.intent.replace(/_/g, '')}\`.`,
+            })
+        }
+        const hits = await searchSupportProducts(supabase, q, 6)
+        if (hits.length === 0) {
+            return reply({
+                text: `I couldn't find any product matching **"${q}"**. Try a shorter keyword or type **\`@\`** to browse products live.`,
+            })
+        }
+        // Auto-select if only 1 hit OR exact name/SKU match
+        const exact = hits.find(
+            (h) =>
+                h.product_name.toLowerCase() === q.toLowerCase() ||
+                h.skus.some((s) => s.seller_sku.toLowerCase() === q.toLowerCase())
+        )
+        if (hits.length === 1 || exact) {
+            targetProductId = (exact || hits[0]).product_id
+        } else {
+            const cmdStr = `/${intent.intent.replace(/_/g, '')}`
+            const extra = [
+                intent.number_value != null ? String(intent.number_value) : '',
+                intent.store_filter || '',
+            ]
+                .filter(Boolean)
+                .join(' ')
+            return reply({
+                text: `I found **${hits.length}** products matching **"${q}"**. Tap the exact product below:`,
+                product_choices: {
+                    command: cmdStr,
+                    extra_arg: extra || undefined,
+                    items: hits,
+                },
+            })
+        }
+    }
+
+    const snap = await getProductSnapshot(supabase, targetProductId)
+    if (!snap) {
+        return reply({ text: 'Sorry, that product could not be loaded from inventory.' })
+    }
+
+    // ── Execute read / propose action on resolved snapshot ──
+    if (intent.intent === 'check_product') {
+        const slotSummary =
+            snap.slots.length > 0
+                ? snap.slots
+                      .map(
+                          (s) =>
+                              `• **${s.store_name}** (\`${s.seller_sku}\`): **${s.live_price ? `Rs. ${s.live_price}` : 'No live price'}** | Stock: **${s.live_stock ?? '—'}**${s.profit_rs !== null ? ` | Profit: **${s.profit_rs >= 0 ? '+' : ''}Rs. ${s.profit_rs}** (${s.profit_pct}%)` : ''}`
+                      )
+                      .join('\n')
+                : '• No Daraz Seller SKUs linked yet.'
+        return reply({
+            text: [
+                `📦 **${snap.product_name}**`,
+                `Cost: **Rs. ${snap.purchasing_price}** (${snap.purchasing_source}) · Comm: **${snap.commission_percent}%** · Breakeven: **Rs. ${snap.breakeven_price}** · Regular (20%): **Rs. ${snap.regular_20_price}**`,
+                `ERP Ledger Stock: **${snap.ledger_stock ?? '—'}** · Sold 30d/60d: **${snap.sold_30d} / ${snap.sold_60d}**`,
+                slotSummary,
+            ].join('\n'),
+            product_snapshot: snap,
+        })
+    }
+
+    if (intent.intent === 'check_stock') {
+        const slotSummary =
+            snap.slots.length > 0
+                ? snap.slots
+                      .map((s) => `• **${s.store_name}** (\`${s.seller_sku}\`): Daraz Stock **${s.live_stock ?? '—'}** (Price: ${s.live_price ? `Rs. ${s.live_price}` : '—'})`)
+                      .join('\n')
+                : '• No Daraz Seller SKUs linked.'
+        return reply({
+            text: `📊 **Stock Check — ${snap.product_name}**\nERP Stock Ledger: **${snap.ledger_stock ?? '—'}** units · Sold 30d/60d: **${snap.sold_30d} / ${snap.sold_60d}**\n${slotSummary}`,
+            product_snapshot: snap,
+        })
+    }
+
+    if (intent.intent === 'stock_out') {
+        if (snap.slots.filter((s) => s.store_id).length === 0) {
+            return reply({
+                text: `**${snap.product_name}** has no active Daraz store SKU linked, so I cannot mark it out of stock on Daraz.`,
+                product_snapshot: snap,
+            })
+        }
+        const action = await buildStockAction(supabase, snap, 0, intent.store_filter)
+        return reply({
+            text: `⚠️ Ready to mark **${snap.product_name}** as **Out of Stock (0)** on **${action.targets.length} store(s)**. Please review and tap **Confirm** to push & verify live on Daraz:`,
+            pending_action: action,
+        })
+    }
+
+    if (intent.intent === 'restock') {
+        const qty = intent.number_value != null && intent.number_value >= 0 ? Math.round(intent.number_value) : 50
+        if (snap.slots.filter((s) => s.store_id).length === 0) {
+            return reply({
+                text: `**${snap.product_name}** has no active Daraz store SKU linked.`,
+                product_snapshot: snap,
+            })
+        }
+        const action = await buildStockAction(supabase, snap, qty, intent.store_filter)
+        return reply({
+            text: `📦 Ready to restock **${snap.product_name}** to **${qty}** units on **${action.targets.length} store(s)**. Tap **Confirm** to push & verify live on Daraz:`,
+            pending_action: action,
+        })
+    }
+
+    if (intent.intent === 'price_increase' || intent.intent === 'set_price') {
+        if (snap.slots.filter((s) => s.store_id).length === 0) {
+            return reply({
+                text: `**${snap.product_name}** has no active Daraz store SKU linked.`,
+                product_snapshot: snap,
+            })
+        }
+        const isExplicitPrice = intent.intent === 'set_price' && intent.number_value != null && intent.number_value > 0
+        const newCost = !isExplicitPrice && intent.number_value != null && intent.number_value > 0 ? intent.number_value : null
+
+        const action = await buildPriceAction(supabase, snap, {
+            newCost,
+            explicitSellingPrice: isExplicitPrice ? intent.number_value : null,
+            storeFilter: intent.store_filter,
+        })
+
+        const newDarazPrice = action.targets[0]?.new_price || 0
+        const intro = newCost
+            ? `📈 Cost updated to **Rs. ${newCost}** (was Rs. ${snap.purchasing_price}). New Breakeven: **Rs. ${action.new_breakeven}** → Recommended **20% Profit Daraz Price: Rs. ${newDarazPrice}** (Campaign: Rs. ${action.targets[0]?.new_campaign_price}, M-Camp: Rs. ${action.targets[0]?.new_m_campaign_price}).`
+            : isExplicitPrice
+                ? `💰 Ready to set Daraz selling price of **${snap.product_name}** to **Rs. ${newDarazPrice}** across **${action.targets.length} store(s)**.`
+                : `📈 Current cost is **Rs. ${snap.purchasing_price}** (Comm: ${snap.commission_percent}%). Recommended **20% Profit Daraz Price: Rs. ${newDarazPrice}** (Breakeven: Rs. ${action.new_breakeven}). You can edit the price below or confirm to push:`
+
+        return reply({
+            text: `${intro}\nChoose an option below to push & verify live on Daraz:`,
+            product_snapshot: snap,
+            pending_action: action,
+        })
+    }
+
+    return reply({
+        text: `Here are the live details for **${snap.product_name}**:`,
+        product_snapshot: snap,
+    })
+}
