@@ -1330,7 +1330,7 @@ export async function handleSupportMessage(
         const hits = await searchSupportProducts(supabase, q, 6)
         if (hits.length === 0) {
             return reply({
-                text: `I couldn't find any product matching **"${q}"**. Try a shorter keyword or type **\`@\`** to browse products live.`,
+                text: `No product found for **"${q}"** — send exact name/SKU.`,
             })
         }
         // Auto-select if only 1 hit OR exact name/SKU match
