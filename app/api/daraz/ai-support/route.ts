@@ -3,7 +3,10 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
 import { getRequestListingScope } from '@/lib/daraz/listing-access'
 import {
+    buildPriceAction,
+    buildStockAction,
     executeSupportAction,
+    getProductSnapshot,
     getSupportHistory,
     handleSupportMessage,
     saveSupportHistory,
@@ -11,6 +14,12 @@ import {
     SUPPORT_COMMANDS,
     type SupportChatMessage,
 } from '@/lib/daraz/ai-support-service'
+import {
+    findLossOrderAlert,
+    getLossOrderAlertsState,
+    resolveLossOrderAlert,
+    runLossOrderMonitor,
+} from '@/lib/daraz/loss-order-monitor-service'
 import { getTelegramBotSettings } from '@/lib/daraz/telegram-bot-service'
 
 export const maxDuration = 120
@@ -46,9 +55,10 @@ export async function GET(req: NextRequest) {
             return NextResponse.json({ success: true, products })
         }
 
-        const [history, tg] = await Promise.all([
+        const [history, tg, lossState] = await Promise.all([
             getSupportHistory(supabase, scope.userId),
             getTelegramBotSettings(supabase),
+            getLossOrderAlertsState(supabase),
         ])
 
         return NextResponse.json({
@@ -56,6 +66,10 @@ export async function GET(req: NextRequest) {
             data: {
                 messages: history,
                 commands: SUPPORT_COMMANDS,
+                loss_alerts: {
+                    last_checked_at: lossState.last_checked_at,
+                    alerts: lossState.alerts.slice(0, 50),
+                },
                 telegram: {
                     enabled: tg.enabled,
                     connected: Boolean(tg.bot_token && tg.bot_username),
@@ -63,6 +77,7 @@ export async function GET(req: NextRequest) {
                     allowed_chat_ids: tg.allowed_chat_ids,
                     webhook_url: tg.webhook_url,
                     connected_at: tg.connected_at,
+                    supports_inline_queries: Boolean(tg.supports_inline_queries),
                     masked_token: tg.bot_token
                         ? `${tg.bot_token.slice(0, 6)}•••${tg.bot_token.slice(-4)}`
                         : '',
@@ -93,6 +108,98 @@ export async function POST(req: NextRequest) {
         if (body.action === 'clear') {
             await saveSupportHistory(supabase, scope.userId, [])
             return NextResponse.json({ success: true, messages: [] })
+        }
+
+        if (body.action === 'check_loss_orders') {
+            const monitor = await runLossOrderMonitor(supabase, {
+                sendTelegram: Boolean(body.sendTelegram),
+                forceResend: Boolean(body.forceResend),
+            })
+            const lossState = await getLossOrderAlertsState(supabase)
+            return NextResponse.json({
+                success: true,
+                data: {
+                    monitor,
+                    loss_alerts: {
+                        last_checked_at: lossState.last_checked_at,
+                        alerts: lossState.alerts.slice(0, 50),
+                    },
+                },
+            })
+        }
+
+        if (body.action === 'loss_alert_action') {
+            if (!scope.canEdit) {
+                return NextResponse.json({ success: false, error: 'You have view-only permission' }, { status: 403 })
+            }
+            const orderId = String(body.orderId || '').trim()
+            const kind = String(body.kind || '').trim()
+            if (!orderId || !['skip', 'stock_out', 'increase_price'].includes(kind)) {
+                return NextResponse.json({ success: false, error: 'Invalid loss alert action' }, { status: 400 })
+            }
+            const alert = await findLossOrderAlert(supabase, orderId)
+            if (!alert) {
+                return NextResponse.json({ success: false, error: 'Loss alert not found' }, { status: 404 })
+            }
+            const actorName = await getActorName(supabase, scope.userId)
+            if (kind === 'skip') {
+                await resolveLossOrderAlert(supabase, alert.order_id, {
+                    status: 'skipped',
+                    actorName,
+                    note: 'Skipped from AI Support UI',
+                })
+                const lossState = await getLossOrderAlertsState(supabase)
+                return NextResponse.json({
+                    success: true,
+                    data: {
+                        loss_alerts: {
+                            last_checked_at: lossState.last_checked_at,
+                            alerts: lossState.alerts.slice(0, 50),
+                        },
+                    },
+                })
+            }
+
+            if (!alert.primary_product_id) {
+                return NextResponse.json(
+                    { success: false, error: 'This loss order item is not linked to an ERP inventory product yet.' },
+                    { status: 422 }
+                )
+            }
+            const snap = await getProductSnapshot(supabase, alert.primary_product_id, { includeLedgerAndSales: false })
+            if (!snap || snap.slots.filter((s) => s.store_id).length === 0) {
+                return NextResponse.json(
+                    { success: false, error: 'No active Daraz store SKU linked for this product.' },
+                    { status: 422 }
+                )
+            }
+
+            const pendingAction =
+                kind === 'stock_out'
+                    ? await buildStockAction(supabase, snap, 0, null, alert.order_id)
+                    : await buildPriceAction(supabase, snap, { lossAlertId: alert.order_id })
+
+            const absLoss = Math.abs(alert.profit_amount).toFixed(2).replace(/\.00$/, '')
+            const history = await getSupportHistory(supabase, scope.userId)
+            const replyMsg: SupportChatMessage = {
+                id: randomBytes(6).toString('hex'),
+                role: 'assistant',
+                created_at: new Date().toISOString(),
+                text:
+                    kind === 'stock_out'
+                        ? `⚠️ Loss Order **#${alert.order_number}** (-Rs. ${absLoss}): Ready to mark **${snap.product_name}** as **Out of Stock (0)** on Daraz. Review and tap **Confirm** below:`
+                        : `📈 Loss Order **#${alert.order_number}** (-Rs. ${absLoss}): Ready to push 20% target price for **${snap.product_name}** on Daraz. Review/edit and tap **Confirm** below:`,
+                pending_action: pendingAction,
+            }
+            const finalHistory = [...history, replyMsg]
+            await saveSupportHistory(supabase, scope.userId, finalHistory)
+            return NextResponse.json({
+                success: true,
+                data: {
+                    reply: replyMsg,
+                    messages: finalHistory.slice(-60),
+                },
+            })
         }
 
         if (body.action === 'confirm' || body.action === 'cancel') {
@@ -142,6 +249,7 @@ export async function POST(req: NextRequest) {
 
             const finalHistory = [...updatedHistory, replyMsg]
             await saveSupportHistory(supabase, scope.userId, finalHistory)
+            const lossState = await getLossOrderAlertsState(supabase)
 
             return NextResponse.json({
                 success: true,
@@ -149,6 +257,10 @@ export async function POST(req: NextRequest) {
                     action: exec.action,
                     reply: replyMsg,
                     messages: finalHistory.slice(-60),
+                    loss_alerts: {
+                        last_checked_at: lossState.last_checked_at,
+                        alerts: lossState.alerts.slice(0, 50),
+                    },
                 },
             })
         }

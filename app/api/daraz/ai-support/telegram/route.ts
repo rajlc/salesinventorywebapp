@@ -56,6 +56,9 @@ export async function POST(req: NextRequest) {
         })
 
         const isHttps = /^https:\/\//i.test(saved.webhook_url)
+        const inlineWarn = !saved.supports_inline_queries
+            ? ' Note: Live @ search is still OFF in @BotFather — send /setinline to @BotFather to turn it on!'
+            : ''
         return NextResponse.json({
             success: true,
             telegram: {
@@ -65,13 +68,16 @@ export async function POST(req: NextRequest) {
                 allowed_chat_ids: saved.allowed_chat_ids,
                 webhook_url: saved.webhook_url,
                 connected_at: saved.connected_at,
+                supports_inline_queries: Boolean(saved.supports_inline_queries),
                 masked_token: saved.bot_token
                     ? `${saved.bot_token.slice(0, 6)}•••${saved.bot_token.slice(-4)}`
                     : '',
             },
-            message: isHttps
-                ? `Connected @${saved.bot_username} & registered webhook + slash commands!`
-                : `Verified @${saved.bot_username} & registered slash commands! (Webhook auto-activates once saved from your HTTPS live domain.)`,
+            message:
+                (isHttps
+                    ? `Connected @${saved.bot_username} & registered webhook + slash commands!`
+                    : `Verified @${saved.bot_username} & registered slash commands! (Webhook auto-activates once saved from your HTTPS live domain.)`) +
+                inlineWarn,
         })
     } catch (err: any) {
         console.error('[API POST /api/daraz/ai-support/telegram] Error:', err)

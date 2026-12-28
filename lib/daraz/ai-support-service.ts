@@ -19,6 +19,10 @@ import { resolveGeminiApiKeys } from '@/lib/daraz/ai-generate-service'
 import { REGULAR_PRICE_MARKUP } from '@/lib/daraz/pricing-constants'
 import { roundToFive } from '@/lib/connector-v1/serializer'
 import { getLatestAiReport } from '@/lib/daraz/ai-product-analysis-service'
+import {
+    resolveLossOrderAlert,
+    runLossOrderMonitor,
+} from '@/lib/daraz/loss-order-monitor-service'
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -116,6 +120,7 @@ export interface PendingSupportAction {
     targets: PendingActionTarget[]
     status: 'pending' | 'applied' | 'cancelled' | 'failed'
     update_erp_cost?: boolean
+    loss_alert_id?: string | null
     created_at: string
     applied_at?: string | null
     verification_results?: VerificationResultItem[]
@@ -144,6 +149,7 @@ export const SUPPORT_COMMANDS = [
     { command: '/restock', label: 'Stock In / Restock', description: 'Set Daraz stock quantity (e.g. /restock <product> 50)', example: '/restock Weighing Scale 50' },
     { command: '/priceincrease', label: 'Price Increase', description: 'Recalculate 20% profit price after cost increase & push to Daraz', example: '/priceincrease Weighing Scale 480' },
     { command: '/setprice', label: 'Set Daraz Price', description: 'Set a custom selling price directly on Daraz', example: '/setprice Weighing Scale 999' },
+    { command: '/lossorders', label: 'Loss Orders', description: 'Check Pending / Packed / Ready to Ship orders showing loss (< Rs. 0)', example: '/lossorders' },
     { command: '/lowstock', label: 'Out & Low Stock', description: 'Show out-of-stock and low-stock products from latest AI Analysis', example: '/lowstock' },
     { command: '/variance', label: 'Price Variance', description: 'Show below-breakeven & >5% price variance alerts', example: '/variance' },
     { command: '/deadstock', label: 'Dead Stock', description: 'Top dead stock items from latest AI Analysis report', example: '/deadstock' },
@@ -656,7 +662,8 @@ export async function buildStockAction(
     supabase: any,
     snap: ProductSnapshot,
     qty: number,
-    storeFilter?: string | null
+    storeFilter?: string | null,
+    lossAlertId?: string | null
 ): Promise<PendingSupportAction> {
     const type: 'stock_out' | 'restock' = qty === 0 ? 'stock_out' : 'restock'
     let matchedSlots = snap.slots.filter((s) => s.store_id)
@@ -673,6 +680,7 @@ export async function buildStockAction(
         new_cost: null,
         new_breakeven: null,
         new_regular_20: null,
+        loss_alert_id: lossAlertId || null,
         targets: matchedSlots.map((s) => ({
             store_id: s.store_id,
             store_name: s.store_name,
@@ -689,7 +697,7 @@ export async function buildStockAction(
 export async function buildPriceAction(
     supabase: any,
     snap: ProductSnapshot,
-    opts: { newCost?: number | null; explicitSellingPrice?: number | null; storeFilter?: string | null }
+    opts: { newCost?: number | null; explicitSellingPrice?: number | null; storeFilter?: string | null; lossAlertId?: string | null }
 ): Promise<PendingSupportAction> {
     const otherFeesRaw = await getDarazOtherFees().catch(() => [])
     const otherFees: OtherFeeItem[] = otherFeesRaw && otherFeesRaw.length > 0 ? otherFeesRaw : DEFAULT_OTHER_FEES
@@ -739,6 +747,7 @@ export async function buildPriceAction(
         new_cost: opts.newCost && opts.newCost > 0 ? opts.newCost : null,
         new_breakeven: newBreakeven || null,
         new_regular_20: newRegular20 || null,
+        loss_alert_id: opts.lossAlertId || null,
         targets: matchedSlots.map((s) => ({
             store_id: s.store_id,
             store_name: s.store_name,
@@ -901,13 +910,24 @@ export async function executeSupportAction(
     map[actionId] = action
     await savePendingActionsMap(supabase, map)
 
+    if (anyOk && action.loss_alert_id) {
+        await resolveLossOrderAlert(supabase, action.loss_alert_id, {
+            status: action.type === 'price_update' ? 'price_updated' : 'stock_out',
+            actorName: opts.actorName,
+            note:
+                action.type === 'price_update'
+                    ? `Price pushed to Daraz (${results.filter((r) => r.success).map((r) => `${r.store_name}: Rs.${r.live_price ?? '-'}`).join(', ')})`
+                    : `Stock updated to 0 on Daraz (${results.filter((r) => r.success).map((r) => r.store_name).join(', ')})`,
+        }).catch(() => {})
+    }
+
     return { action, erp_cost_updated: erpCostUpdated, results }
 }
 
 // ── Natural Language Intent Parser (OpenAI / Gemini) ────────────────────────
 
 interface ParsedIntent {
-    intent: 'check_product' | 'check_stock' | 'stock_out' | 'restock' | 'price_increase' | 'set_price' | 'dead_stock' | 'low_stock' | 'price_variance' | 'summary' | 'help' | 'chat'
+    intent: 'check_product' | 'check_stock' | 'stock_out' | 'restock' | 'price_increase' | 'set_price' | 'dead_stock' | 'low_stock' | 'price_variance' | 'loss_orders' | 'summary' | 'help' | 'chat'
     product_query?: string
     number_value?: number | null
     store_filter?: string | null
@@ -936,6 +956,7 @@ Valid intents:
 - "price_increase": user says a product's purchase/wholesale cost increased or wants a new 20% selling price based on a new cost (put new cost in number_value if mentioned)
 - "set_price": user explicitly gives a new Daraz selling price to set (put new selling price in number_value)
 - "dead_stock": user asks about dead stock / unsold inventory
+- "loss_orders": user asks about orders in loss / negative profit orders in sales entry
 - "summary": user asks for today's analysis summary / health report / overview
 - "help": user asks what you can do
 - "chat": general conversational question (provide concise helpful answer in "reply")
@@ -1019,6 +1040,9 @@ function parseDirectCommand(raw: string): { cmd: string; rest: string } | null {
         outofstocklist: 'low_stock',
         variance: 'price_variance',
         pricevariance: 'price_variance',
+        lossorders: 'loss_orders',
+        lossalerts: 'loss_orders',
+        loss: 'loss_orders',
         summary: 'summary',
         help: 'help',
         start: 'help',
@@ -1026,7 +1050,7 @@ function parseDirectCommand(raw: string): { cmd: string; rest: string } | null {
     if (!map[word]) return null
     // Require leading slash OR exact command keyword (don't swallow sentences starting with "check ...")
     const hasSlash = t.startsWith('/')
-    if (!hasSlash && ['check', 'stock', 'price', 'product', 'start'].includes(word)) return null
+    if (!hasSlash && ['check', 'stock', 'price', 'product', 'start', 'loss'].includes(word)) return null
     return { cmd: map[word], rest: (m[2] || '').trim() }
 }
 
@@ -1114,7 +1138,8 @@ export async function handleSupportMessage(
         } else {
             // Simple keyword heuristic fallback if AI key unavailable
             const lower = textWithoutUuid.toLowerCase()
-            if (/dead\s*stock|unsold/.test(lower)) intent = { intent: 'dead_stock' }
+            if (/loss\s*order|order.*loss|in\s*loss|negative\s*profit/.test(lower)) intent = { intent: 'loss_orders' }
+            else if (/dead\s*stock|unsold/.test(lower)) intent = { intent: 'dead_stock' }
             else if (/summary|health|report/.test(lower)) intent = { intent: 'summary' }
             else if (/stock\s*out|mark.*0|zero\s*stock/.test(lower)) {
                 const p = extractTrailingNumberAndStore(textWithoutUuid.replace(/stock\s*out|mark|out\s*of\s*stock/gi, ''))
@@ -1253,6 +1278,35 @@ export async function handleSupportMessage(
         }
         if (belowList.length === 0 && varList.length === 0) {
             lines.push('\n✅ All active SKUs are within 5% of your 20% target price!')
+        }
+        return reply({ text: lines.join('\n') })
+    }
+
+    if (intent.intent === 'loss_orders') {
+        const res = await runLossOrderMonitor(supabase, { sendTelegram: false })
+        if (res.active_loss_orders.length === 0) {
+            return reply({
+                text: `✅ Checked **${res.checked_active_orders}** active orders (**Pending / Packed / Ready to Ship**). None are currently showing a loss (< Rs. 0)!`,
+            })
+        }
+        const lines: string[] = [
+            `🔴 **Active Loss Orders (${res.active_loss_orders.length} of ${res.checked_active_orders} Pending / Packed / Ready to Ship orders):**`,
+        ]
+        for (const a of res.active_loss_orders.slice(0, 10)) {
+            const absLoss = Math.abs(a.profit_amount).toFixed(2).replace(/\.00$/, '')
+            const statusTag =
+                a.status === 'skipped'
+                    ? ' [Skipped]'
+                    : a.status === 'stock_out'
+                        ? ' [Stocked Out]'
+                        : a.status === 'price_updated'
+                            ? ' [Price Updated]'
+                            : ''
+            lines.push(
+                `• **#${a.order_number}** (${a.order_status} · ${a.seller_account}) — **${a.primary_product_name}**: Sales **Rs. ${Math.round(a.total_sales)}** | Loss **-Rs. ${absLoss}**` +
+                    (a.recommended_20_price ? ` · 20% Target: **Rs. ${a.recommended_20_price}**` : '') +
+                    statusTag
+            )
         }
         return reply({ text: lines.join('\n') })
     }

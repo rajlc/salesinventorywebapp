@@ -1,5 +1,7 @@
 import { randomBytes } from 'crypto'
 import {
+    buildPriceAction,
+    buildStockAction,
     executeSupportAction,
     getProductSnapshot,
     handleSupportMessage,
@@ -8,9 +10,14 @@ import {
     type ProductSnapshot,
     type SupportChatMessage,
 } from '@/lib/daraz/ai-support-service'
+import {
+    findLossOrderAlert,
+    formatLossOrderTelegramText,
+    resolveLossOrderAlert,
+} from '@/lib/daraz/loss-order-monitor-service'
 
 const TELEGRAM_SETTINGS_KEY = 'daraz_telegram_bot_settings'
-const TELEGRAM_COMMANDS_VERSION = 2
+const TELEGRAM_COMMANDS_VERSION = 3
 
 export interface TelegramBotSettings {
     enabled: boolean
@@ -21,6 +28,7 @@ export interface TelegramBotSettings {
     webhook_url: string
     connected_at?: string | null
     commands_version?: number
+    supports_inline_queries?: boolean
 }
 
 const DEFAULT_TELEGRAM_SETTINGS: TelegramBotSettings = {
@@ -32,6 +40,7 @@ const DEFAULT_TELEGRAM_SETTINGS: TelegramBotSettings = {
     webhook_url: '',
     connected_at: null,
     commands_version: 0,
+    supports_inline_queries: false,
 }
 
 export async function getTelegramBotSettings(supabase: any): Promise<TelegramBotSettings> {
@@ -52,6 +61,7 @@ export async function getTelegramBotSettings(supabase: any): Promise<TelegramBot
         webhook_url: typeof v.webhook_url === 'string' ? v.webhook_url.trim() : '',
         connected_at: v.connected_at || null,
         commands_version: typeof v.commands_version === 'number' ? v.commands_version : 0,
+        supports_inline_queries: Boolean(v.supports_inline_queries),
     }
 }
 
@@ -79,6 +89,7 @@ export async function callTelegramApi(botToken: string, method: string, payload:
 
 export const TELEGRAM_SLASH_COMMANDS = [
     { command: 'menu', description: 'Open grouped menu (Inventory, Stock, Pricing, Reports)' },
+    { command: 'lossorders', description: 'Check Pending/Packed/RTS orders in loss (< Rs. 0)' },
     { command: 'stockout', description: 'Mark a product out of stock (0) on Daraz' },
     { command: 'stockin', description: 'Stock In / Restock a product on Daraz' },
     { command: 'checkproduct', description: 'Check product price, stock, profit & Daraz links' },
@@ -113,10 +124,10 @@ export async function configureAndSaveTelegramBot(
         ? input.allowed_chat_ids.map((s) => String(s).replace(/\s+/g, '').trim()).filter((s) => /^-?\d+$/.test(s))
         : typeof input.allowed_chat_ids === 'string'
             ? input.allowed_chat_ids
-                  .replace(/-\s+(\d+)/g, '-$1')
-                  .split(/[\s,;]+/)
-                  .map((s) => s.trim())
-                  .filter((s) => /^-?\d+$/.test(s))
+                .replace(/-\s+(\d+)/g, '-$1')
+                .split(/[\s,;]+/)
+                .map((s) => s.trim())
+                .filter((s) => /^-?\d+$/.test(s))
             : prev.allowed_chat_ids
 
     const secret = prev.webhook_secret || randomBytes(20).toString('hex')
@@ -146,7 +157,7 @@ export async function configureAndSaveTelegramBot(
             drop_pending_updates: false,
         })
     } else if (!enabled) {
-        await callTelegramApi(token, 'deleteWebhook', { drop_pending_updates: false }).catch(() => {})
+        await callTelegramApi(token, 'deleteWebhook', { drop_pending_updates: false }).catch(() => { })
     }
 
     const next: TelegramBotSettings = {
@@ -158,6 +169,7 @@ export async function configureAndSaveTelegramBot(
         webhook_url: webhookUrl,
         connected_at: new Date().toISOString(),
         commands_version: TELEGRAM_COMMANDS_VERSION,
+        supports_inline_queries: Boolean(me?.supports_inline_queries),
     }
 
     await supabase.from('app_settings').upsert(
@@ -324,10 +336,11 @@ function buildMenuPayload(group: MenuGroupId, botUsername?: string): { text: str
         return {
             text: [
                 '📈 <b>Reports & AI Insights</b>',
-                '1-tap live summaries from your latest AI Product Analysis report:',
+                '1-tap live summaries from Sales Entry & your latest AI Product Analysis report:',
             ].join('\n'),
             reply_markup: {
                 inline_keyboard: [
+                    [{ text: '🔴 Loss Orders (Sales Entry)', callback_data: 'run:lossorders' }],
                     [{ text: '🤖 Today\'s AI Summary', callback_data: 'run:summary' }],
                     [
                         { text: '⚠️ Out & Low Stock', callback_data: 'run:lowstock' },
@@ -569,7 +582,7 @@ function formatActionConfirmText(action: PendingSupportAction): string {
         for (const t of action.targets) {
             lines.push(
                 `• <b>${escHtml(t.store_name)}</b> (<code>${escHtml(t.seller_sku)}</code>): Rs. ${t.current_price ?? '-'} → <b>Rs. ${t.new_price}</b>` +
-                    (t.new_profit_rs != null ? ` (Profit: ${t.new_profit_rs >= 0 ? '+' : ''}Rs. ${t.new_profit_rs} / ${t.new_profit_pct}%)` : '')
+                (t.new_profit_rs != null ? ` (Profit: ${t.new_profit_rs >= 0 ? '+' : ''}Rs. ${t.new_profit_rs} / ${t.new_profit_pct}%)` : '')
             )
         }
     } else {
@@ -599,6 +612,14 @@ function formatActionInlineKeyboard(action: PendingSupportAction) {
     return { inline_keyboard: rows }
 }
 
+function adaptTextForTelegram(text: string, botUsername?: string): string {
+    const botTag = botUsername ? `@${botUsername}` : '@Bot'
+    return String(text || '')
+        .replace(/Type \*\*`@`\*\* to search products live \(e\.g\. `@flask`\)/gi, `Type **\`${botTag} flask\`** to search products live`)
+        .replace(/Type \*\*`@`\*\* to search products live as you type \(`@p` → `@pa`\)/gi, `Type **\`${botTag} p\`** → **\`${botTag} pa\`** to search products live`)
+        .replace(/type \*\*`@`\*\* to browse products live/gi, `type **\`${botTag} \`** to browse products live`)
+}
+
 async function sendSupportReplyToTelegram(
     botToken: string,
     botUsername: string,
@@ -606,6 +627,7 @@ async function sendSupportReplyToTelegram(
     res: SupportChatMessage,
     isGroup = false
 ) {
+    const cleanText = adaptTextForTelegram(res.text, botUsername)
     if (res.pending_action) {
         const html = formatActionConfirmText(res.pending_action)
         await sendTelegramSafe(botToken, {
@@ -639,7 +661,7 @@ async function sendSupportReplyToTelegram(
         ])
         await sendTelegramSafe(botToken, {
             chat_id: chatId,
-            text: mdToTelegramHtml(res.text),
+            text: mdToTelegramHtml(cleanText),
             parse_mode: 'HTML',
             reply_markup: { inline_keyboard: buttons },
         })
@@ -649,7 +671,7 @@ async function sendSupportReplyToTelegram(
     if (res.product_snapshot) {
         await sendTelegramSafe(botToken, {
             chat_id: chatId,
-            text: mdToTelegramHtml(res.text),
+            text: mdToTelegramHtml(cleanText),
             parse_mode: 'HTML',
             disable_web_page_preview: true,
             reply_markup: formatSnapshotInlineKeyboard(res.product_snapshot, botUsername),
@@ -659,7 +681,7 @@ async function sendSupportReplyToTelegram(
 
     await sendTelegramSafe(botToken, {
         chat_id: chatId,
-        text: mdToTelegramHtml(res.text),
+        text: mdToTelegramHtml(cleanText),
         parse_mode: 'HTML',
         disable_web_page_preview: true,
         ...(isGroup ? {} : { reply_markup: QUICK_REPLY_KEYBOARD }),
@@ -685,7 +707,7 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
                     { onConflict: 'key' }
                 )
             )
-            .catch(() => {})
+            .catch(() => { })
     }
 
     const isAllowed = (id?: string | number | null): boolean => {
@@ -716,7 +738,7 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
                 ],
                 cache_time: 5,
                 is_personal: true,
-            }).catch(() => {})
+            }).catch(() => { })
             return
         }
 
@@ -727,9 +749,9 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
             const stockDesc =
                 h.skus.length > 0
                     ? h.skus
-                          .slice(0, 2)
-                          .map((s) => `${s.store_name}: ${s.live_price ? `Rs.${s.live_price}` : '-'} (Qty:${s.live_stock ?? '-'})`)
-                          .join(' · ')
+                        .slice(0, 2)
+                        .map((s) => `${s.store_name}: ${s.live_price ? `Rs.${s.live_price}` : '-'} (Qty:${s.live_stock ?? '-'})`)
+                        .join(' · ')
                     : 'No Daraz SKU linked'
             const valPart = parsed.trailingNum !== null ? ` #val=${parsed.trailingNum}` : ''
             const titlePrefix = parsed.badge
@@ -748,8 +770,8 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
                 reply_markup:
                     parsed.key === 'cp' && first?.daraz_url
                         ? {
-                              inline_keyboard: [[{ text: '🔗 Open on Daraz', url: first.daraz_url }]],
-                          }
+                            inline_keyboard: [[{ text: '🔗 Open on Daraz', url: first.daraz_url }]],
+                        }
                         : undefined,
             }
         })
@@ -776,11 +798,11 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
                 callback_query_id: cq.id,
                 text: 'Unauthorized Telegram user.',
                 show_alert: true,
-            }).catch(() => {})
+            }).catch(() => { })
             return
         }
 
-        await callTelegramApi(token, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {})
+        await callTelegramApi(token, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => { })
         const actorName = [cq.from?.first_name, cq.from?.last_name].filter(Boolean).join(' ') || cq.from?.username || 'Telegram User'
         const cqIsGroup = cq.message?.chat?.type === 'group' || cq.message?.chat?.type === 'supergroup'
 
@@ -822,7 +844,7 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
             return
         }
 
-        // 1-tap Report actions from menu: run:summary | run:deadstock | run:lowstock | run:variance
+        // 1-tap Report actions from menu: run:summary | run:deadstock | run:lowstock | run:variance | run:lossorders
         if (data.startsWith('run:')) {
             const kind = data.slice(4)
             const cmdMap: Record<string, string> = {
@@ -830,19 +852,121 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
                 deadstock: '/deadstock',
                 lowstock: '/lowstock',
                 variance: '/variance',
+                lossorders: '/lossorders',
             }
             const cmd = cmdMap[kind]
             if (cmd) {
                 const replyMsg = await handleSupportMessage(supabase, { message: cmd })
                 await sendTelegramSafe(token, {
                     chat_id: chatId,
-                    text: mdToTelegramHtml(replyMsg.text),
+                    text: mdToTelegramHtml(adaptTextForTelegram(replyMsg.text, settings.bot_username)),
                     parse_mode: 'HTML',
                     disable_web_page_preview: true,
                     reply_markup: {
                         inline_keyboard: [[{ text: '📋 Open Menu', callback_data: 'mn:new' }]],
                     },
                 })
+            }
+            return
+        }
+
+        // Loss Order Alert interactive buttons: lo:so|pr|sk|cp:<shortId>
+        if (data.startsWith('lo:')) {
+            const [, kind, shortId] = data.split(':')
+            const alert = await findLossOrderAlert(supabase, shortId)
+            if (!alert) {
+                await sendTelegramSafe(token, {
+                    chat_id: chatId,
+                    text: '⚠️ This loss order alert has expired or was already cleaned up.',
+                })
+                return
+            }
+
+            if (kind === 'sk') {
+                await resolveLossOrderAlert(supabase, alert.order_id, {
+                    status: 'skipped',
+                    actorName: `${actorName} (Telegram)`,
+                    note: 'Skipped from Telegram alert',
+                })
+                const updatedText = formatLossOrderTelegramText(
+                    alert,
+                    `⏭️ <b>Skipped</b> by ${escHtml(actorName)}`
+                )
+                if (messageId) {
+                    await callTelegramApi(token, 'editMessageText', {
+                        chat_id: chatId,
+                        message_id: messageId,
+                        text: updatedText,
+                        parse_mode: 'HTML',
+                        disable_web_page_preview: true,
+                    }).catch(() => {})
+                } else {
+                    await sendTelegramSafe(token, {
+                        chat_id: chatId,
+                        text: `⏭️ Order <code>#${escHtml(alert.order_number)}</code> marked as <b>Skipped</b>.`,
+                        parse_mode: 'HTML',
+                    })
+                }
+                return
+            }
+
+            if (!alert.primary_product_id) {
+                await sendTelegramSafe(token, {
+                    chat_id: chatId,
+                    text: `⚠️ Order <code>#${escHtml(alert.order_number)}</code> (${escHtml(alert.primary_product_name)}) is not linked to an ERP inventory product yet.`,
+                    parse_mode: 'HTML',
+                })
+                return
+            }
+
+            if (kind === 'cp') {
+                const replyMsg = await handleSupportMessage(supabase, {
+                    message: `/checkproduct #${alert.primary_product_id}`,
+                    productId: alert.primary_product_id,
+                })
+                await sendSupportReplyToTelegram(token, settings.bot_username, chatId, replyMsg, cqIsGroup)
+                return
+            }
+
+            const snap = await getProductSnapshot(supabase, alert.primary_product_id, {
+                includeLedgerAndSales: false,
+            })
+            if (!snap || snap.slots.filter((s) => s.store_id).length === 0) {
+                await sendTelegramSafe(token, {
+                    chat_id: chatId,
+                    text: `⚠️ <b>${escHtml(alert.primary_product_name)}</b> has no active Daraz store SKU linked.`,
+                    parse_mode: 'HTML',
+                })
+                return
+            }
+
+            if (kind === 'so') {
+                const pendingAction = await buildStockAction(supabase, snap, 0, null, alert.order_id)
+                await sendTelegramSafe(token, {
+                    chat_id: chatId,
+                    text: formatActionConfirmText(pendingAction),
+                    parse_mode: 'HTML',
+                    reply_markup: formatActionInlineKeyboard(pendingAction),
+                })
+                return
+            }
+
+            if (kind === 'pr') {
+                const pendingAction = await buildPriceAction(supabase, snap, {
+                    lossAlertId: alert.order_id,
+                })
+                const kb = formatActionInlineKeyboard(pendingAction)
+                kb.inline_keyboard.splice(kb.inline_keyboard.length - 1, 0, [
+                    { text: '✏️ Enter New Cost (Rs.)', callback_data: `ask:pi:${snap.product_id}` },
+                    { text: '🏷️ Custom Daraz Price', callback_data: `ask:sp:${snap.product_id}` },
+                ])
+                await sendTelegramSafe(token, {
+                    chat_id: chatId,
+                    text: formatActionConfirmText(pendingAction),
+                    parse_mode: 'HTML',
+                    reply_markup: kb,
+                })
+                return
             }
             return
         }
@@ -932,6 +1056,24 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
                     disable_web_page_preview: true,
                     reply_markup: urlButtons.length > 0 ? { inline_keyboard: [urlButtons.slice(0, 2)] } : undefined,
                 })
+
+                // If this action came from a Loss Order Alert card, mark the original alert message resolved in-place
+                if (exec.action.loss_alert_id && exec.results.some((r) => r.success)) {
+                    const origAlert = await findLossOrderAlert(supabase, exec.action.loss_alert_id)
+                    if (origAlert?.telegram_chat_id && origAlert?.telegram_message_id) {
+                        const label =
+                            exec.action.type === 'price_update'
+                                ? `✅ <b>Price Updated on Daraz</b> by ${escHtml(actorName)}`
+                                : `✅ <b>Stocked Out (0) on Daraz</b> by ${escHtml(actorName)}`
+                        await callTelegramApi(token, 'editMessageText', {
+                            chat_id: origAlert.telegram_chat_id,
+                            message_id: origAlert.telegram_message_id,
+                            text: formatLossOrderTelegramText(origAlert, label),
+                            parse_mode: 'HTML',
+                            disable_web_page_preview: true,
+                        }).catch(() => {})
+                    }
+                }
             } catch (err: any) {
                 await sendTelegramSafe(token, {
                     chat_id: chatId,
@@ -950,7 +1092,7 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
                 actorName: `${actorName} (Telegram)`,
                 source: 'api',
                 cancel: true,
-            }).catch(() => {})
+            }).catch(() => { })
             await sendTelegramSafe(token, {
                 chat_id: chatId,
                 text: '❌ Cancelled — no changes were made on Daraz.',
@@ -1057,7 +1199,7 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
         const mentionsBot = botUserLower ? rawText.toLowerCase().includes(`@${botUserLower}`) : false
         const isReplyToBot = Boolean(
             msg.reply_to_message?.from?.is_bot &&
-                (!botUserLower || String(msg.reply_to_message?.from?.username || '').toLowerCase() === botUserLower)
+            (!botUserLower || String(msg.reply_to_message?.from?.username || '').toLowerCase() === botUserLower)
         )
         const sentViaBot = Boolean(
             msg.via_bot && (!botUserLower || String(msg.via_bot?.username || '').toLowerCase() === botUserLower)
@@ -1067,6 +1209,16 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
         }
         if (mentionsBot && botUserLower) {
             text = rawText.replace(new RegExp(`@${botUserLower}\\b`, 'ig'), '').trim()
+            // If user sent "@bot checkstock" or "@bot stockout piano" directly as text, treat leading keyword as a /command
+            if (
+                text &&
+                !text.startsWith('/') &&
+                /^(?:menu|start|help|summary|deadstock|lowstock|variance|lossorders|check|checkproduct|checkstock|stockout|stockin|restock|price|priceincrease|setprice)(?:\s|$)/i.test(
+                    text
+                )
+            ) {
+                text = `/${text}`
+            }
         }
     }
 
@@ -1194,6 +1346,6 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
             chat_id: chatId,
             text: `⚠️ Sorry, something went wrong: ${escHtml(err?.message || 'Unexpected error')}`,
             parse_mode: 'HTML',
-        }).catch(() => {})
+        }).catch(() => { })
     }
 }

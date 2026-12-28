@@ -8,13 +8,17 @@ import {
     AtSign,
     Bot,
     CheckCircle2,
+    ChevronDown,
+    ChevronUp,
     ExternalLink,
     Loader2,
     MessageSquareText,
     Package,
     PackageX,
+    RefreshCw,
     Send,
     Settings,
+    SkipForward,
     Sparkles,
     Trash2,
     TrendingUp,
@@ -28,6 +32,7 @@ import type {
     SupportChatMessage,
     SupportProductHit,
 } from '@/lib/daraz/ai-support-service'
+import type { LossOrderAlertRecord } from '@/lib/daraz/loss-order-monitor-service'
 
 interface CommandDef {
     command: string
@@ -43,6 +48,7 @@ interface TelegramStatus {
     allowed_chat_ids: string[]
     webhook_url: string
     connected_at?: string | null
+    supports_inline_queries?: boolean
     masked_token: string
 }
 
@@ -516,6 +522,14 @@ export default function AiSupportPage() {
     const [atProducts, setAtProducts] = useState<SupportProductHit[]>([])
     const [atLoading, setAtLoading] = useState(false)
 
+    // Sales Entry Loss Order Alerts state (Pending / Packed / Ready to Ship with profit < 0)
+    const [lossAlerts, setLossAlerts] = useState<LossOrderAlertRecord[]>([])
+    const [lossLastChecked, setLossLastChecked] = useState<string | null>(null)
+    const [lossOpen, setLossOpen] = useState(false)
+    const [lossChecking, setLossChecking] = useState(false)
+    const [lossBusyOrderId, setLossBusyOrderId] = useState<string | null>(null)
+    const [lossBannerMsg, setLossBannerMsg] = useState<string | null>(null)
+
     // Telegram setup modal
     const [tgOpen, setTgOpen] = useState(false)
     const [tgToken, setTgToken] = useState('')
@@ -540,6 +554,10 @@ export default function AiSupportPage() {
                 setTelegram(json.data.telegram || null)
                 setTgChatIds((json.data.telegram?.allowed_chat_ids || []).join(', '))
                 setTgEnabled(json.data.telegram?.enabled !== false)
+                if (json.data.loss_alerts) {
+                    setLossAlerts(json.data.loss_alerts.alerts || [])
+                    setLossLastChecked(json.data.loss_alerts.last_checked_at || null)
+                }
             }
         } finally {
             setLoading(false)
@@ -663,6 +681,10 @@ export default function AiSupportPage() {
             const json = await res.json()
             if (!res.ok || !json.success) throw new Error(json.error || 'Confirmation failed')
             setMessages(json.data.messages || [])
+            if (json.data.loss_alerts) {
+                setLossAlerts(json.data.loss_alerts.alerts || [])
+                setLossLastChecked(json.data.loss_alerts.last_checked_at || null)
+            }
         } catch (err: any) {
             alert(err?.message || 'Action failed')
         } finally {
@@ -684,6 +706,65 @@ export default function AiSupportPage() {
             setConfirmBusyId(null)
         }
     }
+
+    const checkLossOrders = async (sendTelegram = false) => {
+        setLossChecking(true)
+        setLossBannerMsg(null)
+        try {
+            const res = await fetch('/api/daraz/ai-support', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'check_loss_orders', sendTelegram }),
+            })
+            const json = await res.json()
+            if (!res.ok || !json.success) throw new Error(json.error || 'Loss order check failed')
+            if (json.data?.loss_alerts) {
+                setLossAlerts(json.data.loss_alerts.alerts || [])
+                setLossLastChecked(json.data.loss_alerts.last_checked_at || null)
+            }
+            const m = json.data?.monitor
+            if (m) {
+                setLossBannerMsg(
+                    `Checked ${m.checked_active_orders} Pending/Packed/RTS orders: ${m.active_loss_orders_count} in loss` +
+                        (sendTelegram ? ` (${m.telegram_sent_count} sent to Telegram)` : '')
+                )
+            }
+            setLossOpen(true)
+        } catch (err: any) {
+            setLossBannerMsg(`Error: ${err?.message || 'Check failed'}`)
+        } finally {
+            setLossChecking(false)
+        }
+    }
+
+    const handleLossAlertAction = async (orderId: string, kind: 'skip' | 'stock_out' | 'increase_price') => {
+        setLossBusyOrderId(orderId)
+        try {
+            const res = await fetch('/api/daraz/ai-support', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'loss_alert_action', orderId, kind }),
+            })
+            const json = await res.json()
+            if (!res.ok || !json.success) throw new Error(json.error || 'Failed to run action')
+            if (json.data?.loss_alerts) {
+                setLossAlerts(json.data.loss_alerts.alerts || [])
+                setLossLastChecked(json.data.loss_alerts.last_checked_at || null)
+            }
+            if (json.data?.messages) {
+                setMessages(json.data.messages)
+                setLossOpen(false)
+            }
+        } catch (err: any) {
+            alert(err?.message || 'Action failed')
+        } finally {
+            setLossBusyOrderId(null)
+        }
+    }
+
+    const unresolvedLossAlerts = lossAlerts.filter(
+        (a) => a.status === 'pending_alert' || a.status === 'alerted'
+    )
 
     const clearChat = async () => {
         if (!window.confirm('Clear your AI Support chat history?')) return
@@ -758,19 +839,42 @@ export default function AiSupportPage() {
                             <Bot size={20} />
                         </div>
                         <div className="min-w-0">
-                            <h1 className="text-lg md:text-xl font-extrabold tracking-tight flex items-center gap-2">
+                            <h1 className="text-lg md:text-xl font-extrabold tracking-tight flex flex-wrap items-center gap-2">
                                 AI Support
+                                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-fuchsia-400/20 text-fuchsia-200 ring-1 ring-fuchsia-400/40">
+                                    AI Intelligence · Muse AI
+                                </span>
                                 <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-400/20 text-emerald-200 ring-1 ring-emerald-400/40">
                                     Live Daraz API
                                 </span>
                             </h1>
                             <p className="text-xs text-white/70 truncate">
-                                Chat to check products, mark stock out, recalculate 20% prices &amp; verify live on Daraz. Type <strong>/</strong> for commands or <strong>@</strong> for live product search.
+                                Control products via ERP chat, Muse AI &amp; Telegram, plus automatic Sales Entry loss-order alerts (Pending / Packed / Ready to Ship).
                             </p>
                         </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <button
+                            type="button"
+                            onClick={() => setLossOpen((v) => !v)}
+                            className={`h-9 px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 ring-1 transition-all ${
+                                unresolvedLossAlerts.length > 0
+                                    ? 'bg-rose-500/25 text-rose-100 ring-rose-400/60 hover:bg-rose-500/35'
+                                    : 'bg-white/10 text-white ring-white/20 hover:bg-white/20'
+                            }`}
+                            title="Sales Entry loss order monitor (Pending, Packed, Ready to Ship)"
+                        >
+                            <AlertTriangle size={14} />
+                            Loss Alerts
+                            {unresolvedLossAlerts.length > 0 && (
+                                <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold leading-none">
+                                    {unresolvedLossAlerts.length}
+                                </span>
+                            )}
+                            {lossOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        </button>
+
                         <button
                             type="button"
                             onClick={() => {
@@ -809,7 +913,7 @@ export default function AiSupportPage() {
                         key={c.command}
                         type="button"
                         onClick={() => {
-                            if (c.command === '/deadstock' || c.command === '/summary') {
+                            if (['/deadstock', '/summary', '/lossorders', '/lowstock', '/variance'].includes(c.command)) {
                                 sendMessage(c.command)
                             } else {
                                 setInput(`${c.command} @`)
@@ -825,6 +929,122 @@ export default function AiSupportPage() {
                     </button>
                 ))}
             </div>
+
+            {/* ── Collapsible Sales Entry Loss Order Alerts Panel ── */}
+            {lossOpen && (
+                <div className="mb-2.5 rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-zinc-900 shadow-sm overflow-hidden shrink-0">
+                    <div className="px-4 py-2.5 bg-rose-50/80 dark:bg-rose-950/30 border-b border-rose-100 dark:border-rose-900/40 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <div className="text-xs font-extrabold text-rose-800 dark:text-rose-200 flex items-center gap-1.5">
+                                <AlertTriangle size={14} /> Sales Entry Loss Order Monitor (Pending · Packed · Ready to Ship · Profit &lt; Rs. 0)
+                            </div>
+                            <div className="text-[11px] text-rose-700/80 dark:text-rose-300/80">
+                                {lossBannerMsg ||
+                                    (lossLastChecked
+                                        ? `Last checked: ${new Date(lossLastChecked).toLocaleString()}`
+                                        : 'Click Check Now to scan active pre-dispatch orders or let Muse AI / cron run every 30–60 min.')}
+                            </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                            <button
+                                type="button"
+                                disabled={lossChecking}
+                                onClick={() => checkLossOrders(false)}
+                                className="h-7 px-2.5 rounded-lg bg-white dark:bg-zinc-800 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200 hover:bg-rose-100/60 text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                                {lossChecking ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
+                                Check Now
+                            </button>
+                            <button
+                                type="button"
+                                disabled={lossChecking}
+                                onClick={() => checkLossOrders(true)}
+                                className="h-7 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                                <Send size={11} /> Check &amp; Alert Telegram
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800">
+                        {lossAlerts.length === 0 ? (
+                            <div className="px-4 py-5 text-center text-xs text-slate-500">
+                                No loss orders detected yet. Click <strong>Check Now</strong> to scan active Pending / Packed / Ready to Ship orders.
+                            </div>
+                        ) : (
+                            lossAlerts.slice(0, 20).map((a) => {
+                                const busy = lossBusyOrderId === a.order_id
+                                const isResolved = a.status === 'skipped' || a.status === 'stock_out' || a.status === 'price_updated'
+                                return (
+                                    <div key={a.order_id} className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                                        <div className="min-w-0 flex-1">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                                <span className="font-mono font-bold text-slate-900 dark:text-zinc-100">
+                                                    #{a.order_number}
+                                                </span>
+                                                <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 text-[10px] font-bold">
+                                                    {a.order_status}
+                                                </span>
+                                                <span className="text-[11px] text-slate-500">{a.seller_account}</span>
+                                                {isResolved && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 text-[10px] font-semibold uppercase">
+                                                        {a.status.replace('_', ' ')}
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <div className="font-semibold text-slate-800 dark:text-zinc-200 truncate mt-0.5">
+                                                {a.primary_product_name}
+                                            </div>
+                                            <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                                                Sales: <strong>Rs. {Math.round(a.total_sales).toLocaleString()}</strong> · Loss:{' '}
+                                                <strong className="text-rose-600">-Rs. {Math.abs(a.profit_amount).toFixed(2).replace(/\.00$/, '')}</strong>
+                                                {a.recommended_20_price ? (
+                                                    <>
+                                                        {' '}· 20% Target: <strong className="text-indigo-600">Rs. {a.recommended_20_price}</strong>
+                                                    </>
+                                                ) : null}
+                                            </div>
+                                        </div>
+
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                            {a.primary_product_id && (
+                                                <>
+                                                    <button
+                                                        type="button"
+                                                        disabled={busy}
+                                                        onClick={() => handleLossAlertAction(a.order_id, 'stock_out')}
+                                                        className="h-7 px-2.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                                                    >
+                                                        <PackageX size={11} /> Stock Out
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        disabled={busy}
+                                                        onClick={() => handleLossAlertAction(a.order_id, 'increase_price')}
+                                                        className="h-7 px-2.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                                                    >
+                                                        <TrendingUp size={11} /> Increase Price
+                                                    </button>
+                                                </>
+                                            )}
+                                            {!isResolved && (
+                                                <button
+                                                    type="button"
+                                                    disabled={busy}
+                                                    onClick={() => handleLossAlertAction(a.order_id, 'skip')}
+                                                    className="h-7 px-2.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-zinc-800 dark:text-zinc-300 text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+                                                >
+                                                    <SkipForward size={11} /> Skip
+                                                </button>
+                                            )}
+                                        </div>
+                                    </div>
+                                )
+                            })
+                        )}
+                    </div>
+                </div>
+            )}
 
             {/* ── Messages Area ── */}
             <div className="flex-1 overflow-y-auto rounded-2xl bg-white/80 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800 shadow-sm p-4 space-y-4">
@@ -1207,6 +1427,15 @@ export default function AiSupportPage() {
                                 <div>2. In <strong>@BotFather</strong>, send <code>/setinline</code> → choose your bot → type <code>Search product...</code> (enables <strong>@BotName p → @BotName pa</strong> live autocomplete!).</div>
                                 <div>3. Paste your token below &amp; click <strong>Save &amp; Connect</strong>, then send <code>/myid</code> to your bot to get your Telegram User ID and paste it in Authorized IDs.</div>
                             </div>
+
+                            {telegram?.connected && telegram.supports_inline_queries === false && (
+                                <div className="p-3 rounded-xl border bg-amber-50 border-amber-200 text-amber-900 font-medium flex items-start gap-2">
+                                    <AlertTriangle size={14} className="shrink-0 mt-0.5 text-amber-600" />
+                                    <span>
+                                        Live <code>@{telegram.bot_username}</code> product autocomplete is currently <strong>OFF</strong> in <strong>@BotFather</strong>. Send <code>/setinline</code> to @BotFather → pick your bot → enter <code>Search product...</code>, then click Save &amp; Connect again.
+                                    </span>
+                                </div>
+                            )}
 
                             {tgMsg && (
                                 <div
