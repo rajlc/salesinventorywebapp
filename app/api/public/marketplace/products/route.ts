@@ -37,10 +37,17 @@ export async function GET(request: NextRequest) {
                     ? 'qc_pass'
                     : 'complete'
 
+        const rawProductIds = sp.get('product_ids') || ''
+        const productIds = rawProductIds
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+
         const data = await publicProducts(auth, {
             offset,
             limit,
             productId: sp.get('product_id') || undefined,
+            productIds: productIds.length > 0 ? productIds : undefined,
             updatedSince: sp.get('updated_since') || undefined,
             scope,
         })

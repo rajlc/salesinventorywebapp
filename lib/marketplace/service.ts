@@ -1296,6 +1296,7 @@ export async function processQueue(opts?: { platform?: string; maxBatches?: numb
             const outItems: any[] = Array.isArray(result?.items) ? result.items : Array.isArray(result) ? result : []
             const byId = new Map(outItems.map((o) => [String(o.id), o]))
 
+            const completedIds: string[] = []
             for (const it of items) {
                 const o = byId.get(it.id)
                 const title = String(o?.title || '').replace(/\s+/g, ' ').trim()
@@ -1326,9 +1327,18 @@ export async function processQueue(opts?: { platform?: string; maxBatches?: numb
                     })
                     .eq('platform', platform)
                     .eq('product_id', it.id)
+                completedIds.push(it.id)
                 processed++
             }
             invalidateMemoryCachePrefix('mp_public:')
+            if (completedIds.length > 0) {
+                await dispatchMasterWebhook(supabase, 'product.created', {
+                    source: 'ai_generation',
+                    product_id: completedIds.length === 1 ? completedIds[0] : undefined,
+                    product_ids: completedIds,
+                    count: completedIds.length,
+                })
+            }
         } catch (err: any) {
             const attempts = Number(claimed[0].ai_attempts || 0) + 1
             const msg = err?.message || 'AI generation failed'
@@ -1690,6 +1700,12 @@ export async function applyFix(platform: string, productId: string, fix: FixType
         .eq('product_id', productId)
     if (error) throw new MarketplaceError(error.message, 500)
     invalidateMemoryCachePrefix('mp_public:')
+    await dispatchMasterWebhook(supabase, fix === 'set_price' ? 'price.updated' : 'product.updated', {
+        product_id: productId,
+        source: 'quick_fix',
+        fix,
+        ...(patch.price !== undefined ? { fmarket_price: patch.price } : {}),
+    })
     return { ok: true }
 }
 

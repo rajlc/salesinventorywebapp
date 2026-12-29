@@ -142,6 +142,7 @@ export async function publicProducts(
         offset: number
         limit: number
         productId?: string
+        productIds?: string[]
         updatedSince?: string
         scope?: 'complete' | 'all' | 'qc_pass'
     }
@@ -164,6 +165,10 @@ export async function publicProducts(
     if (opts.productId) {
         const needle = opts.productId.trim()
         list = list.filter((i) => i.code === needle || i.productId === needle)
+    }
+    if (opts.productIds && opts.productIds.length > 0) {
+        const needles = new Set(opts.productIds.map((s) => s.trim()).filter(Boolean))
+        list = list.filter((i) => needles.has(i.code) || needles.has(i.productId))
     }
     if (opts.updatedSince) {
         const t = Date.parse(opts.updatedSince)
