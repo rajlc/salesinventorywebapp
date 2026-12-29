@@ -11,6 +11,7 @@ import {
     revalidateDarazAvgPricesCache,
     type StoreSyncStatusEntry,
 } from '@/features/sales/actions/avg-price-actions'
+import { onDarazListingsSynced } from '@/lib/marketplace/service'
 import axios from 'axios'
 import { revalidatePath } from 'next/cache'
 
@@ -130,6 +131,7 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
         byKey.get(`${normAccount(account)}|${normSku(sku)}`) || byKey.get(wildcardKey(sku))
 
     const results: DarazListingsSyncStoreResult[] = []
+    const syncedProductIds = new Set<string>()
     const nowIso = new Date().toISOString()
     const categoryPathMap = new Map<string, string>()
     const existingSyncStatus = await getDarazStoreSyncStatus()
@@ -370,6 +372,9 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
                 console.error('[DarazListingsSync] upsert error:', error.message)
             }
         }
+        for (const r of matchedRows.values()) {
+            if (r?.product_id) syncedProductIds.add(String(r.product_id))
+        }
         storeResult.matched = matchedRows.size
 
         for (const part of chunk([...unmatchedRows.values()], 200)) {
@@ -453,9 +458,11 @@ export async function syncDarazListingsAction(opts?: { storeId?: string; skipAut
         console.warn('[DarazListingsSync] stale cleanup warning:', e.message)
     }
 
+    await onDarazListingsSynced(supabase, Array.from(syncedProductIds))
     await revalidateDarazAvgPricesCache()
     try {
         revalidatePath('/dashboard/inventory/daraz-product-management')
+        revalidatePath('/dashboard/daraz-analysis/master-products')
         revalidatePath('/dashboard/sales/daraz/average-sales-price')
         revalidatePath('/dashboard/sales/daraz/daily-analysis')
     } catch {

@@ -23,6 +23,7 @@ import {
     resolveLossOrderAlert,
     runLossOrderMonitor,
 } from '@/lib/daraz/loss-order-monitor-service'
+import { recordPurchasePriceChange } from '@/lib/marketplace/master-meta'
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -386,8 +387,9 @@ export async function getProductSnapshot(
         supabase.from('daraz_avg_prices').select('*').eq('product_id', productId).maybeSingle(),
         supabase
             .from('purchases')
-            .select('price, purchase_date, created_at')
+            .select('unit_amount, purchase_date, created_at, purchase_type')
             .eq('product_id', productId)
+            .neq('purchase_type', 'Sell')
             .order('purchase_date', { ascending: false })
             .order('created_at', { ascending: false })
             .limit(1),
@@ -428,7 +430,7 @@ export async function getProductSnapshot(
     const otherFees: OtherFeeItem[] = otherFeesRaw && otherFeesRaw.length > 0 ? otherFeesRaw : DEFAULT_OTHER_FEES
 
     // Determine purchasing price (same priority as Average Sales Price: latest purchase -> est_price -> wholesale)
-    const latestPurchase = Number(purchRes.data?.[0]?.price || 0)
+    const latestPurchase = Number(purchRes.data?.[0]?.unit_amount || 0)
     const estPrice = Number(prod.est_price || 0)
     const minWs = Number(wsRes.data?.[0]?.wholesale_price || 0)
     let purchasing_price = 0
@@ -826,6 +828,14 @@ export async function executeSupportAction(
                     .eq('id', existingWs[0].id)
             }
             erpCostUpdated = action.new_cost
+            await recordPurchasePriceChange(supabase, {
+                productId: action.product_id,
+                productName: action.product_name,
+                oldPrice: action.current_cost,
+                newPrice: action.new_cost,
+                source: 'ai_support',
+                changedBy: opts.actorName,
+            })
             await revalidateDarazAvgPricesCache()
         } catch (err: any) {
             console.warn('[AiSupport] Failed to update ERP cost:', err?.message)

@@ -7,7 +7,7 @@ import { Search, ChevronLeft, ChevronRight, Edit2, Check, X, Loader2, RefreshCw,
 import Image from 'next/image'
 import Link from 'next/link'
 import { getCachedImageUrl } from '@/lib/utils/cached-image'
-import { getDarazAvgPrices, updateDarazAvgPrice, bulkUpdateDarazAvgPrice, syncDarazAvgPricesGoogleSheets, pullDarazAvgPricesFromGoogleSheets, syncLiveSellerPrices, pushPriceToDaraz, DarazAvgPriceItem, updateWebsitePricesBulk, syncLiveSellerPricesForProduct, toggleProductPriceLock, autoUpdateWebsitePrices, setProductFinalStock, releaseProductFinalStock, saveSkuPrices, bulkSaveSkuPrices, pushSkuPricesToDaraz } from '@/features/sales/actions/avg-price-actions'
+import { getDarazAvgPrices, updateDarazAvgPrice, bulkUpdateDarazAvgPrice, syncDarazAvgPricesGoogleSheets, pullDarazAvgPricesFromGoogleSheets, syncLiveSellerPrices, pushPriceToDaraz, DarazAvgPriceItem, updateWebsitePricesBulk, updateFmarketPrice, syncLiveSellerPricesForProduct, toggleProductPriceLock, autoUpdateWebsitePrices, setProductFinalStock, releaseProductFinalStock, saveSkuPrices, bulkSaveSkuPrices, pushSkuPricesToDaraz } from '@/features/sales/actions/avg-price-actions'
 import { saveCompetitorLinks, syncAllCompetitorsCron, CompetitorItem } from '@/features/sales/actions/competitor-actions'
 import { getDarazOtherFees } from '@/features/sales/actions/daraz-commission-actions'
 import {
@@ -410,6 +410,7 @@ export default function DarazAverageSalesPricePage() {
             setPushingId(null)
         }
     }
+
     const handleSyncLiveForProduct = async (productId: string, productName: string) => {
         setSyncingLiveProductId(productId)
         try {
@@ -1052,6 +1053,36 @@ export default function DarazAverageSalesPricePage() {
                 }))
             } else {
                 alert(`✗ Website Push Failed: ${res.message}`)
+            }
+        } catch (err: any) {
+            alert(`Error: ${err.message}`)
+        } finally {
+            setPushingId(null)
+        }
+    }
+
+    const handleEditFmarketPrice = async (item: DarazAvgPriceItem) => {
+        const currentPrice = item.fmarket_price || item.website_special_price || item.market_price || item.regular_sales_price || ''
+        const input = prompt(
+            `Enter F.Market (Facebook Marketplace) Price for "${item.product_name}":\n(2-way synced with Master Products · Leave blank to clear)`,
+            currentPrice ? String(currentPrice) : ''
+        )
+        if (input === null) return
+        const trimmed = input.trim()
+        const val = trimmed === '' ? null : Math.round(parseFloat(trimmed))
+        if (val !== null && (isNaN(val) || val < 0)) {
+            alert('Please enter a valid price.')
+            return
+        }
+        setPushingId(item.product_id)
+        try {
+            const res = await updateFmarketPrice(item.product_id, val)
+            if (res.success) {
+                setData((prev) =>
+                    prev.map((p) => (p.product_id === item.product_id ? { ...p, fmarket_price: val } : p))
+                )
+            } else {
+                alert(`✗ Failed to update F.Market price: ${res.message || 'Unknown error'}`)
             }
         } catch (err: any) {
             alert(`Error: ${err.message}`)
@@ -2824,6 +2855,39 @@ export default function DarazAverageSalesPricePage() {
                                                 <span className="text-[14px] font-semibold text-[#111827]">
                                                     {item.website_special_price || item.website_regular_price ? `Rs.${(item.website_special_price || item.website_regular_price)!.toLocaleString()}` : '—'}
                                                 </span>
+                                            </div>
+
+                                            <div className="border-t border-[#F3F4F6] w-full" />
+
+                                            {/* F.Market Price (2-way synced with Master Products) */}
+                                            <div className="flex flex-col gap-0.5">
+                                                <div className="flex items-center justify-between">
+                                                    <span className="text-[10.5px] font-semibold text-[#2563EB]">📘 F.Market</span>
+                                                    <button
+                                                        onClick={() => handleEditFmarketPrice(item)}
+                                                        className="p-1 hover:bg-blue-50 rounded text-gray-400 hover:text-blue-600 transition-colors cursor-pointer"
+                                                        title="Edit F.Market Price (synced with Master Products)"
+                                                    >
+                                                        <Edit2 size={12} className="text-blue-600" />
+                                                    </button>
+                                                </div>
+                                                <div className="flex items-center gap-1.5">
+                                                    <span className="text-[13px] font-semibold text-[#111827]">
+                                                        {item.fmarket_price ? `Rs.${item.fmarket_price.toLocaleString()}` : '—'}
+                                                    </span>
+                                                    {item.fmarket_price && item.purchasing_price > 0 && (
+                                                        <span
+                                                            className={`text-[10px] font-bold ${
+                                                                item.fmarket_price - item.purchasing_price >= 0
+                                                                    ? 'text-emerald-600'
+                                                                    : 'text-rose-600'
+                                                            }`}
+                                                        >
+                                                            {item.fmarket_price - item.purchasing_price >= 0 ? '+' : ''}
+                                                            {Math.round(item.fmarket_price - item.purchasing_price)}
+                                                        </span>
+                                                    )}
+                                                </div>
                                             </div>
                                         </div>
 

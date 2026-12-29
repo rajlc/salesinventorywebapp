@@ -1,5 +1,5 @@
 export const PLATFORMS = [
-    { key: 'facebook', label: 'Facebook Marketplace' }
+    { key: 'facebook', label: 'Master Products' }
 ] as const
 
 export type PlatformKey = (typeof PLATFORMS)[number]['key']

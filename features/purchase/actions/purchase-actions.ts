@@ -194,6 +194,23 @@ export async function createPurchase(data: CreatePurchaseData) {
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) throw new Error('Not authenticated')
 
+    // Capture previous latest purchase price before insert so we can log & webhook any cost change
+    let prevUnitAmount: number | null = null
+    if ((data.purchase_type || 'Buy').toLowerCase() !== 'sell' && data.product_id && Number(data.unit_amount) > 0) {
+        const { data: prevRow } = await supabase
+            .from('purchases')
+            .select('unit_amount')
+            .eq('product_id', data.product_id)
+            .neq('purchase_type', 'Sell')
+            .order('purchase_date', { ascending: false })
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle()
+        if (prevRow?.unit_amount && Number(prevRow.unit_amount) > 0) {
+            prevUnitAmount = Number(prevRow.unit_amount)
+        }
+    }
+
     const { data: purchase, error } = await supabase
         .from('purchases')
         .insert({
@@ -265,8 +282,28 @@ export async function createPurchase(data: CreatePurchaseData) {
         console.error('Failed to log purchase creation:', logError)
     }
 
+    // Record purchase price change in Master Products cost log + fire webhook
+    if ((data.purchase_type || 'Buy').toLowerCase() !== 'sell' && data.product_id && Number(data.unit_amount) > 0) {
+        try {
+            const { createAdminClient } = await import('@/lib/supabase/server')
+            const { recordPurchasePriceChange } = await import('@/lib/marketplace/master-meta')
+            const admin = await createAdminClient()
+            await recordPurchasePriceChange(admin, {
+                productId: String(data.product_id),
+                productName: data.purchase_name || null,
+                oldPrice: prevUnitAmount,
+                newPrice: Number(data.unit_amount),
+                source: 'purchase_entry',
+                changedBy: user.email || user.id,
+            })
+        } catch (costLogErr) {
+            console.warn('[MasterCostLog] createPurchase log skipped:', costLogErr)
+        }
+    }
+
     revalidatePath('/dashboard/purchase/purchase-entry')
     revalidatePath('/dashboard/purchase/daily-purchase-list')
+    revalidatePath('/dashboard/daraz-analysis/master-products')
 
     return purchase
 }
@@ -278,6 +315,18 @@ export async function updatePurchase(id: string, data: CreatePurchaseData) {
     const supabase = await createClient()
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) throw new Error('Not authenticated')
+
+    let oldUnitAmount: number | null = null
+    if ((data.purchase_type || 'Buy').toLowerCase() !== 'sell' && Number(data.unit_amount) > 0) {
+        const { data: oldRow } = await supabase
+            .from('purchases')
+            .select('unit_amount')
+            .eq('id', id)
+            .maybeSingle()
+        if (oldRow?.unit_amount && Number(oldRow.unit_amount) > 0) {
+            oldUnitAmount = Number(oldRow.unit_amount)
+        }
+    }
 
     const { data: purchase, error } = await supabase
         .from('purchases')
@@ -300,8 +349,27 @@ export async function updatePurchase(id: string, data: CreatePurchaseData) {
 
     if (error) throw error
 
+    if ((data.purchase_type || 'Buy').toLowerCase() !== 'sell' && data.product_id && Number(data.unit_amount) > 0) {
+        try {
+            const { createAdminClient } = await import('@/lib/supabase/server')
+            const { recordPurchasePriceChange } = await import('@/lib/marketplace/master-meta')
+            const admin = await createAdminClient()
+            await recordPurchasePriceChange(admin, {
+                productId: String(data.product_id),
+                productName: data.purchase_name || null,
+                oldPrice: oldUnitAmount,
+                newPrice: Number(data.unit_amount),
+                source: 'purchase_entry_edit',
+                changedBy: user.email || user.id,
+            })
+        } catch (costLogErr) {
+            console.warn('[MasterCostLog] updatePurchase log skipped:', costLogErr)
+        }
+    }
+
     revalidatePath('/dashboard/purchase/purchase-entry')
     revalidatePath('/dashboard/purchase/daily-purchase-list')
+    revalidatePath('/dashboard/daraz-analysis/master-products')
 
     return purchase
 }

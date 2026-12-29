@@ -8,6 +8,8 @@ import { getRequestListingScope, storesAllowed } from '@/lib/daraz/listing-acces
 import { linkPushedSkusToExistingInventory } from '@/lib/daraz/inventory-linker'
 import { syncPushedPricesToAvgSalesPrice } from '@/lib/daraz/sync-avg-prices'
 import { replaceUrlsInString } from '@/lib/supabase/storage-cleanup'
+import { migrateDraftMasterProduct } from '@/lib/marketplace/service'
+import { recordPurchasePriceChange } from '@/lib/marketplace/master-meta'
 
 // POST /api/daraz/products/create
 // Body: {
@@ -672,6 +674,35 @@ export async function POST(request: NextRequest) {
                             campaignPrice: effectiveCampPrice,
                             megaCampaignPrice: effectiveMegaCampPrice
                         })
+
+                        // Auto-migrate any QC Pass draft Master Products record (draft:<id> -> real products.id)
+                        let resolvedDraftId: string | null = body.draftId || body.draft_id || attributes?.draft_id || null
+                        if (!resolvedDraftId && rawProductName) {
+                            const { data: matchedDraft } = await supabase
+                                .from('daraz_draft_listings')
+                                .select('id')
+                                .or(`raw_name.eq."${String(rawProductName).replace(/"/g, '')}",title.eq."${String(name || '').replace(/"/g, '')}"`)
+                                .order('updated_at', { ascending: false })
+                                .limit(1)
+                                .maybeSingle()
+                            if (matchedDraft?.id) resolvedDraftId = String(matchedDraft.id)
+                        }
+                        await migrateDraftMasterProduct(
+                            supabase,
+                            resolvedDraftId,
+                            String(targetProductId),
+                            rawProductName || name
+                        )
+
+                        if (targetWholesalePrice && Number(targetWholesalePrice) > 0) {
+                            await recordPurchasePriceChange(supabase, {
+                                productId: String(targetProductId),
+                                productName: rawProductName || name,
+                                oldPrice: null,
+                                newPrice: Number(targetWholesalePrice),
+                                source: 'wholesale_price',
+                            })
+                        }
                     }
 
                     // Auto-insert MRP price into mrp_prices if provided

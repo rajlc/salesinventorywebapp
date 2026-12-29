@@ -2,6 +2,7 @@
 
 import { createClient, createAdminClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
+import { invalidateMemoryCachePrefix } from '@/lib/cache/memory-cache'
 import { getGoogleSheetsClient } from '@/lib/google-sheets'
 import axios from 'axios'
 import crypto from 'crypto'
@@ -72,6 +73,7 @@ export interface DarazAvgPriceItem {
     live_prices?: Record<string, LivePriceDetail>
     website_regular_price?: number | null
     website_special_price?: number | null
+    fmarket_price?: number | null
     mrp_price?: number | null
     sold_qty?: number
     sold_qty_by_account?: Record<string, number>
@@ -397,6 +399,16 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
         }
     })()
 
+    // 14. Master Products local prices (F.Market + Website 2-way sync)
+    const masterPricesPromise: Promise<any[]> = (async () => {
+        try {
+            const admin = await createAdminClient()
+            return await fetchAllRows(admin, 'marketplace_products', 'platform, product_id, price')
+        } catch {
+            return []
+        }
+    })()
+
     // Await all independent calls concurrently!
     const [
         soldQtyMap,
@@ -411,7 +423,8 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
         otherFeesList,
         skuPricesData,
         commissionsData,
-        listingUrlsData
+        listingUrlsData,
+        masterPricesData
     ] = await Promise.all([
         soldQtyMapPromise,
         productsPromise,
@@ -425,7 +438,8 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
         otherFeesPromise,
         skuPricesPromise,
         commissionsPromise,
-        listingUrlsPromise
+        listingUrlsPromise,
+        masterPricesPromise
     ])
 
     const normalizeDarazProductUrl = (rawUrl?: string | null, itemId?: string | null, skuId?: string | null): string | null => {
@@ -617,6 +631,25 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
                 websitePricesMap.set(wp.inventory_id, {
                     regular_price: wp.regular_price ? Number(wp.regular_price) : null,
                     special_price: wp.special_price ? Number(wp.special_price) : null
+                })
+            }
+        })
+    }
+
+    // Overlay ERP Master Products Website & F.Market prices for 2-way sync
+    const fmarketPricesMap = new Map<string, number>()
+    if (Array.isArray(masterPricesData)) {
+        masterPricesData.forEach((mp: any) => {
+            const pid = String(mp.product_id || '')
+            const val = Number(mp.price)
+            if (!pid || !Number.isFinite(val) || val <= 0) return
+            if (mp.platform === 'facebook') {
+                fmarketPricesMap.set(pid, val)
+            } else if (mp.platform === 'website') {
+                const prev = websitePricesMap.get(pid)
+                websitePricesMap.set(pid, {
+                    regular_price: prev?.regular_price || Math.round(val * 1.15),
+                    special_price: val,
                 })
             }
         })
@@ -912,6 +945,7 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
             live_prices: productLivePrices,
             website_regular_price: websitePrices.regular_price,
             website_special_price: websitePrices.special_price,
+            fmarket_price: fmarketPricesMap.get(p.product_id) ?? null,
             mrp_price: mrpPrice || null,
             sold_qty: salesEntry ? salesEntry.total : 0,
             sold_qty_by_account: salesEntry ? salesEntry.accounts : {},
@@ -2199,18 +2233,9 @@ export async function updateWebsitePricesBulk(updates: { inventory_id: string, r
     const ecommerceSupabaseUrl = process.env.NEXT_PUBLIC_ECOMMERCE_SUPABASE_URL
     const ecommerceServiceRoleKey = process.env.ECOMMERCE_SUPABASE_SERVICE_ROLE_KEY
 
-    if (!ecommerceSupabaseUrl) {
-        return { success: false, message: 'Ecommerce URL not configured.' }
-    }
-
-    if (!ecommerceServiceRoleKey) {
-        return { success: false, message: 'Missing ECOMMERCE_SUPABASE_SERVICE_ROLE_KEY in .env.local! Cannot bypass RLS to update prices.' }
-    }
-
     try {
-        const ecommerceSupabase = createJSClient(ecommerceSupabaseUrl, ecommerceServiceRoleKey)
-
         const supabase = await createClient()
+        const admin = await createAdminClient()
         const productIds = updates.map(u => u.inventory_id)
         const { data: dbProds } = await supabase
             .from('products')
@@ -2220,41 +2245,106 @@ export async function updateWebsitePricesBulk(updates: { inventory_id: string, r
         const lockedMap = new Map<string, boolean>()
         dbProds?.forEach(p => lockedMap.set(p.id, !!p.is_price_locked))
 
+        const ecommerceSupabase =
+            ecommerceSupabaseUrl && ecommerceServiceRoleKey
+                ? createJSClient(ecommerceSupabaseUrl, ecommerceServiceRoleKey)
+                : null
+
         let successCount = 0
         let errorCount = 0
+        const now = new Date().toISOString()
+        const localRows: any[] = []
 
         for (const upd of updates) {
             if (lockedMap.get(upd.inventory_id)) {
                 console.log(`[WEBSITE-PRICE-BULK] Skipping locked product inventory_id ${upd.inventory_id}`)
                 continue
             }
-            // Only update products that already exist with this inventory_id
-            const { error, count } = await ecommerceSupabase
-                .from('ecommerce_products')
-                .update({
-                    regular_price: upd.regular_price,
-                    special_price: upd.special_price
-                })
-                .eq('inventory_id', upd.inventory_id)
 
-            if (error) {
-                console.error(`Failed to update website price for inventory_id ${upd.inventory_id}:`, error.message)
-                errorCount++
+            // Always persist in ERP Master Products (2-way sync between Average Sales Price & Master Products)
+            const effectiveSpecial = Number(upd.special_price || upd.regular_price || 0)
+            if (effectiveSpecial > 0) {
+                localRows.push({
+                    platform: 'website',
+                    product_id: upd.inventory_id,
+                    price: effectiveSpecial,
+                    updated_at: now,
+                })
+            }
+
+            // Mirror to external ecommerce_products DB if configured
+            if (ecommerceSupabase) {
+                const { error } = await ecommerceSupabase
+                    .from('ecommerce_products')
+                    .update({
+                        regular_price: upd.regular_price,
+                        special_price: upd.special_price
+                    })
+                    .eq('inventory_id', upd.inventory_id)
+
+                if (error) {
+                    console.error(`Failed to update website price for inventory_id ${upd.inventory_id}:`, error.message)
+                    errorCount++
+                } else {
+                    successCount++
+                }
             } else {
                 successCount++
             }
         }
 
+        if (localRows.length > 0) {
+            for (let i = 0; i < localRows.length; i += 200) {
+                await admin
+                    .from('marketplace_products')
+                    .upsert(localRows.slice(i, i + 200), { onConflict: 'platform,product_id' })
+            }
+            invalidateMemoryCachePrefix('mp_public:')
+            invalidateMemoryCachePrefix('mp_ext_ecom_prices_v1')
+            invalidateMemoryCachePrefix('daraz_avg_prices:')
+            try {
+                const { dispatchMasterWebhook } = await import('@/lib/marketplace/master-meta')
+                await dispatchMasterWebhook(admin, 'price.updated', {
+                    channel: 'website',
+                    updated_count: localRows.length,
+                    items: localRows.slice(0, 50).map((r) => ({ product_id: r.product_id, website_price: r.price })),
+                })
+            } catch {
+                // non-fatal
+            }
+        }
+
         revalidatePath('/dashboard/sales/daraz/average-sales-price')
+        revalidatePath('/dashboard/daraz-analysis/master-products')
 
         if (errorCount > 0) {
-            return { success: true, message: `Updated ${successCount} products. ${errorCount} failed (likely not synced to website yet).` }
+            return { success: true, message: `Saved ${localRows.length} Website price(s) in ERP/Master Products. ${errorCount} external storefront sync warning(s).` }
         }
-        return { success: true, message: `Successfully updated ${successCount} products on Website.` }
+        return { success: true, message: `Successfully updated Website price for ${successCount} product(s) (synced with Master Products).` }
 
     } catch (err: any) {
         console.error('Website Bulk Update Error:', err)
         return { success: false, message: err.message || 'Unknown error occurred.' }
+    }
+}
+
+/**
+ * Update Facebook Marketplace (F.Market) Price — 2-way synced with Daraz Analysis -> Master Products
+ */
+export async function updateFmarketPrice(productId: string, price: number | null) {
+    try {
+        const admin = await createAdminClient()
+        const { saveMasterChannelPrices } = await import('@/lib/marketplace/master-meta')
+        await saveMasterChannelPrices(admin, {
+            productId,
+            fmarketPrice: price,
+        })
+        revalidatePath('/dashboard/sales/daraz/average-sales-price')
+        revalidatePath('/dashboard/daraz-analysis/master-products')
+        return { success: true, price }
+    } catch (err: any) {
+        console.error('Update F.Market Price Error:', err)
+        return { success: false, message: err.message || 'Failed to save F.Market price' }
     }
 }
 

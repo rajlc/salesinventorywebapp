@@ -73,6 +73,8 @@ const MobileHeader: React.FC<MobileHeaderProps> = ({
         return 'AI Product Analysis';
       case '/dashboard/daraz-analysis/ai-support':
         return 'AI Support';
+      case '/dashboard/daraz-analysis/master-products':
+        return 'Master Products';
       case '/dashboard/inventory/daraz-product-management':
         return 'Daraz Product Management';
       case '/dashboard/sales/daraz/average-sales-price':

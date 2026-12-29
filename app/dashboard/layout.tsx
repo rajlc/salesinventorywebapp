@@ -91,6 +91,7 @@ function DashboardLayout({
             return [
                 { label: 'AI Product Analysis', href: '/dashboard/daraz-analysis/ai-product-analysis' },
                 { label: 'Daraz Product Management', href: '/dashboard/inventory/daraz-product-management' },
+                { label: 'Master Products', href: '/dashboard/daraz-analysis/master-products' },
                 { label: 'Average Sales Price', href: '/dashboard/sales/daraz/average-sales-price' },
             ]
         }
@@ -100,6 +101,7 @@ function DashboardLayout({
         }
         if (hasPermission('Daraz Listing') || hasPermission('Inventory', 'Inventory List')) {
             items.push({ label: 'Daraz Product Management', href: '/dashboard/inventory/daraz-product-management' })
+            items.push({ label: 'Master Products', href: '/dashboard/daraz-analysis/master-products' })
         }
         if (hasPermission('Daraz', 'Average Sales Price')) {
             items.push({ label: 'Average Sales Price', href: '/dashboard/sales/daraz/average-sales-price' })
@@ -446,7 +448,9 @@ function DashboardLayout({
                     pointer-events-auto
                 `}>
                     {/* Desktop Top Header Bar */}
-                    {((pathname === '/dashboard' && userRole === 'admin') || pathname === '/dashboard/inventory/daraz-product-management') && (
+                    {((pathname === '/dashboard' && userRole === 'admin') ||
+                        pathname === '/dashboard/inventory/daraz-product-management' ||
+                        pathname === '/dashboard/daraz-analysis/master-products') && (
                         <header className="hidden md:flex h-13 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm border-b border-slate-200/80 dark:border-zinc-800 px-6 items-center justify-between sticky top-0 z-30">
                             <div className="flex items-center gap-2 text-xs">
                                 {headerTitle ? (
@@ -455,7 +459,8 @@ function DashboardLayout({
                                     ) : (
                                         headerTitle
                                     )
-                                ) : pathname === '/dashboard/inventory/daraz-product-management' ? (
+                                ) : pathname === '/dashboard/inventory/daraz-product-management' ||
+                                  pathname === '/dashboard/daraz-analysis/master-products' ? (
                                     <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-slate-500 dark:text-zinc-400">
                                         <Link href="/dashboard" className="hover:text-slate-900 dark:hover:text-zinc-100 transition-colors font-medium">
                                             Bagmati Traders ERP
@@ -465,7 +470,11 @@ function DashboardLayout({
                                             Daraz Analysis
                                         </Link>
                                         <span className="text-slate-300 dark:text-zinc-700">/</span>
-                                        <span className="text-slate-900 dark:text-zinc-100 font-semibold">Daraz Product Management</span>
+                                        <span className="text-slate-900 dark:text-zinc-100 font-semibold">
+                                            {pathname === '/dashboard/daraz-analysis/master-products'
+                                                ? 'Master Products'
+                                                : 'Daraz Product Management'}
+                                        </span>
                                     </nav>
                                 ) : (
                                     <span className="font-semibold text-slate-700 dark:text-slate-200 text-sm">Bagmati Traders ERP</span>
@@ -496,7 +505,8 @@ function DashboardLayout({
                         pathname === '/dashboard/sales/daraz/order-sync' ||
                         pathname === '/dashboard/sales/daraz/dashboard' ||
                         pathname?.startsWith('/dashboard/sales/daraz/profit-tracker') ||
-                        pathname === '/dashboard/inventory/daraz-product-management'
+                        pathname === '/dashboard/inventory/daraz-product-management' ||
+                        pathname === '/dashboard/daraz-analysis/master-products'
                             ? 'p-0 h-full'
                             : pathname === '/dashboard'
                             ? 'px-3 py-3 md:px-5 md:py-4'

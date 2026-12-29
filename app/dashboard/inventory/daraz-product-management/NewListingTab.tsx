@@ -3207,6 +3207,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
+                    draftId: draft.id,
                     storeIds: draft.target_stores,
                     titlesPerStore: draft.titles_per_store,
                     descriptionsPerStore: draft.attributes?.descriptions_per_store || {},
@@ -3443,6 +3444,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
+                    draftId: editingDraftId || undefined,
                     storeIds: selectedStores,
                     titlesPerStore: finalTitlesPerStore,
                     descriptionsPerStore: finalDescriptionsPerStore,

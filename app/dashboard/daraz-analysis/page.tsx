@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { BarChart2, Bot, BrainCircuit, Menu, Sparkles, TrendingUp } from 'lucide-react'
+import { BarChart2, Bot, BrainCircuit, Layers, Menu, Sparkles, TrendingUp } from 'lucide-react'
 import { Card } from '@/components/ui-shim'
 import { useDashboard } from '../context'
 import { usePermissions } from '@/lib/permissions/PermissionContext'
@@ -32,6 +32,15 @@ const ALL_DARAZ_ANALYSIS_MODULES = [
         icon: Sparkles,
         href: '/dashboard/inventory/daraz-product-management',
         color: 'bg-orange-500',
+        check: (hasPermission: (m: string, s?: string) => boolean) =>
+            hasPermission('Daraz Listing') || hasPermission('Inventory', 'Inventory List'),
+    },
+    {
+        name: 'Master Products',
+        description: 'Central master product catalog with AI titles, descriptions, pricing & API for Facebook Marketplace and your website.',
+        icon: Layers,
+        href: '/dashboard/daraz-analysis/master-products',
+        color: 'bg-gradient-to-br from-emerald-500 to-teal-600',
         check: (hasPermission: (m: string, s?: string) => boolean) =>
             hasPermission('Daraz Listing') || hasPermission('Inventory', 'Inventory List'),
     },
