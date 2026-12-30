@@ -738,7 +738,7 @@ export default function PanVatReportPage() {
                 }
             }
 
-            rows.unshift({
+            rows.push({
                 id: s.id,
                 dbId: s.id,
                 statementNumber: s.statement_number || null,
@@ -759,7 +759,45 @@ export default function PanVatReportPage() {
             })
         })
 
-        // 3. Filter by Verification Status
+        // 3. Sort latest date / statement period first (newest on top)
+        const parseDateToYmdNum = (raw?: string): number => {
+            const s = String(raw || '').trim()
+            if (!s) return 0
+            const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/)
+            if (iso) return Number(iso[1]) * 10000 + Number(iso[2]) * 100 + Number(iso[3])
+            const d = new Date(s)
+            if (isNaN(d.getTime())) return 0
+            return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate()
+        }
+
+        const getPeriodSortKey = (r: { datePeriod?: string; date?: string }): [number, number] => {
+            const periodStr = String(r.datePeriod || '').trim()
+            if (periodStr.includes(' - ')) {
+                const parts = periodStr.split(' - ')
+                const startNum = parseDateToYmdNum(parts[0])
+                const endNum = parseDateToYmdNum(parts[1])
+                if (endNum > 0) {
+                    return [endNum, startNum > 0 ? startNum : endNum]
+                }
+            }
+            const dNum = parseDateToYmdNum(r.date)
+            if (dNum > 0) return [dNum, dNum]
+            const pNum = parseDateToYmdNum(periodStr)
+            if (pNum > 0) return [pNum, pNum]
+            return [0, 0]
+        }
+
+        rows.sort((a, b) => {
+            const [aEnd, aStart] = getPeriodSortKey(a)
+            const [bEnd, bStart] = getPeriodSortKey(b)
+            if (bEnd !== aEnd) return bEnd - aEnd
+            if (bStart !== aStart) return bStart - aStart
+            const storeCmp = (a.storeName || '').localeCompare(b.storeName || '')
+            if (storeCmp !== 0) return storeCmp
+            return (a.description || '').localeCompare(b.description || '')
+        })
+
+        // 4. Filter by Verification Status
         if (verificationFilter === 'verified') {
             return rows.filter(r => r.isVerified)
         } else if (verificationFilter === 'unverified') {
