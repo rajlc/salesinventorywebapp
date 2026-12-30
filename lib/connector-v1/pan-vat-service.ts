@@ -67,6 +67,11 @@ export const PAN_VAT_DESCRIPTIONS: PanVatDescriptionDef[] = [
         db_label: 'Tax Invoice - Merchant Managed Services Charge',
         aliases: ['Merchant Managed Service Charge'],
     },
+    {
+        value: 'Order Processing Fee',
+        db_label: 'Tax Invoice - Order Processing Fee',
+        aliases: ['Order Processing Fees'],
+    },
 ]
 
 export const PAN_VAT_ALLOWED_DESCRIPTIONS = PAN_VAT_DESCRIPTIONS.map((d) => d.value)

@@ -1884,7 +1884,8 @@ export default function PanVatReportPage() {
                                     'Tax Invoice - Daraz Coins Discount Participation Fee',
                                     'Tax Invoice - Handling Fee',
                                     'Tax Invoice - Listing Fees',
-                                    'Tax Invoice - Merchant Managed Services Charge'
+                                    'Tax Invoice - Merchant Managed Services Charge',
+                                    'Tax Invoice - Order Processing Fee'
                                 ].map((sug) => (
                                     <button
                                         type="button"
