@@ -11,6 +11,10 @@ import {
     deleteUnusedMobileCaptureUrls
 } from '@/lib/supabase/storage-cleanup'
 import { resolveDarazCategoryByPath } from '@/lib/daraz/category-service'
+import {
+    deterministicImageId,
+    normalizeDraftImages,
+} from '@/lib/connector-v1/serializer'
 
 const unauthorized = () => NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
 const readOnly = () => NextResponse.json({ error: 'You have view-only access to Daraz Listing' }, { status: 403 })
@@ -337,7 +341,7 @@ export async function PATCH(req: NextRequest) {
         const NULLABLE_INTERNAL_KEYS = new Set([
             'product_link', 'draft_type', 'campaign_price', 'mega_campaign_price', 'mrp_price',
             'qc_passed', 'qc_passed_at', 'flagged', 'flag_reason', 'flag_reason_code', 'flagged_at',
-            'stock', '_images_meta', '_connector_idempotency', '_activity_log'
+            'stock', '_images_meta', '_deleted_image_ids', '_connector_idempotency', '_activity_log'
         ])
         if (fields.attributes && typeof fields.attributes === 'object') {
             for (const [k, v] of Object.entries(fields.attributes)) {
@@ -381,6 +385,46 @@ export async function PATCH(req: NextRequest) {
 
         const productLink = mergedAttributes.product_link || null
         const images = fields.images !== undefined ? fields.images : existing.images
+
+        // Keep _images_meta and _deleted_image_ids in sync when images are edited/deleted in ERP UI (including role=original)
+        if (fields.images !== undefined && Array.isArray(fields.images)) {
+            const prevNormalized = normalizeDraftImages(existing)
+            const nextUrls: string[] = fields.images.filter((u: unknown): u is string => typeof u === 'string' && u.trim().length > 0)
+            const nextUrlSet = new Set(nextUrls)
+            const prevByUrl = new Map(prevNormalized.map((img) => [img.url, img]))
+            const removedIds = prevNormalized
+                .filter((img) => !nextUrlSet.has(img.url))
+                .map((img) => img.id)
+
+            if (removedIds.length > 0 || Array.isArray(mergedAttributes._images_meta)) {
+                mergedAttributes._images_meta = nextUrls.map((url: string) => {
+                    const existingMeta = prevByUrl.get(url)
+                    if (existingMeta) {
+                        return {
+                            id: existingMeta.id,
+                            url: existingMeta.url,
+                            role: existingMeta.role,
+                            width: existingMeta.width,
+                            height: existingMeta.height,
+                        }
+                    }
+                    return {
+                        id: deterministicImageId(url),
+                        url,
+                        role: 'other' as const,
+                        width: null,
+                        height: null,
+                    }
+                })
+            }
+
+            if (removedIds.length > 0) {
+                const prevDeletedIds: string[] = Array.isArray(mergedAttributes._deleted_image_ids)
+                    ? mergedAttributes._deleted_image_ids.filter((v: unknown): v is string => typeof v === 'string')
+                    : []
+                mergedAttributes._deleted_image_ids = Array.from(new Set([...prevDeletedIds, ...removedIds])).slice(-30)
+            }
+        }
         const rawName = fields.raw_name !== undefined ? fields.raw_name : existing.raw_name
         const title = fields.title !== undefined ? fields.title : existing.title
         const description = fields.description !== undefined ? fields.description : existing.description

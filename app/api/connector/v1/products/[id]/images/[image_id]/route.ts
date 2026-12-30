@@ -146,7 +146,7 @@ export async function PATCH(
 }
 
 // DELETE /api/connector/v1/products/{id}/images/{image_id}
-// Only non-original images may be deleted via API.
+// Allows deleting any image (including original/raw mobile photos) as long as at least 1 other image remains.
 export async function DELETE(
     req: NextRequest,
     context: { params: Promise<{ id: string; image_id: string }> }
@@ -162,31 +162,69 @@ export async function DELETE(
             return connectorError('NOT_FOUND', `Product "${id}" not found.`, 404)
         }
 
+        const endpointKey = `DELETE /products/:id/images/${image_id}`
+        const idempotencyKey = extractIdempotencyKey(req)
+        const replay = findProductIdempotentReplay(existing, endpointKey, idempotencyKey)
+        if (replay) return replay
+
         const currentImages = normalizeDraftImages(existing)
         const target = currentImages.find((img) => img.id === image_id)
         if (!target) {
-            return connectorError('NOT_FOUND', `Image "${image_id}" not found on product "${id}".`, 404)
-        }
-
-        if (target.role === 'original') {
+            const prevDeletedIds: string[] = Array.isArray(existing.attributes?._deleted_image_ids)
+                ? existing.attributes._deleted_image_ids.filter((v: unknown): v is string => typeof v === 'string')
+                : []
+            if (prevDeletedIds.includes(image_id)) {
+                return connectorOk({
+                    product_id: id,
+                    deleted_image_id: image_id,
+                    deleted_id: image_id,
+                    already_deleted: true,
+                    remaining_image_ids: currentImages.map((img) => img.id),
+                    main_image_id: currentImages[0]?.id ?? null,
+                    images: currentImages,
+                })
+            }
             return connectorError(
-                'CONFLICT',
-                'Original image cannot be deleted or replaced via API.',
-                409,
-                { reason: 'original_image_protected' }
+                'NOT_FOUND',
+                `Image "${image_id}" not found on product "${id}".`,
+                404,
+                { reason: 'image_not_found' }
             )
         }
 
-        const remaining: ConnectorImageItem[] = currentImages
-            .filter((img) => img.id !== image_id)
-            .map((img, idx) => ({
-                ...img,
-                is_main: idx === 0,
-            }))
+        if (currentImages.length <= 1) {
+            return connectorError(
+                'CONFLICT',
+                'Cannot delete the last remaining image on a product. Upload another image first.',
+                409,
+                { reason: 'min_images_required', remaining_count: currentImages.length }
+            )
+        }
+
+        // Remove target image; if it was Main, promote premium_cover (if present) or next image to Main (index 0)
+        let remainingRaw = currentImages.filter((img) => img.id !== image_id)
+        if (target.is_main && remainingRaw.length > 0) {
+            const premiumIdx = remainingRaw.findIndex((img) => img.role === 'premium_cover')
+            if (premiumIdx > 0) {
+                const [premiumImg] = remainingRaw.splice(premiumIdx, 1)
+                remainingRaw = [premiumImg, ...remainingRaw]
+            }
+        }
+
+        const remaining: ConnectorImageItem[] = remainingRaw.map((img, idx) => ({
+            ...img,
+            is_main: idx === 0,
+        }))
+
+        const prevDeletedIds: string[] = Array.isArray(existing.attributes?._deleted_image_ids)
+            ? existing.attributes._deleted_image_ids.filter((v: unknown): v is string => typeof v === 'string')
+            : []
+        const nextDeletedIds = Array.from(new Set([...prevDeletedIds, image_id])).slice(-30)
 
         let nextAttrs: Record<string, any> = {
             ...(existing.attributes && typeof existing.attributes === 'object' ? existing.attributes : {}),
             _images_meta: toStoredImagesMeta(remaining),
+            _deleted_image_ids: nextDeletedIds,
         }
 
         nextAttrs = appendDraftActivity(nextAttrs, {
@@ -195,8 +233,31 @@ export async function DELETE(
             source: 'api',
             action: 'delete_image',
             summary: `Deleted ${target.role} image ${image_id}`,
-            changes: { image_id, role: target.role },
+            changes: {
+                image_id,
+                role: target.role,
+                was_main: target.is_main,
+                new_main_image_id: remaining[0]?.id ?? null,
+            },
         })
+
+        const payloadData = {
+            product_id: id,
+            deleted_image_id: image_id,
+            deleted_id: image_id,
+            already_deleted: false,
+            remaining_image_ids: remaining.map((img) => img.id),
+            main_image_id: remaining[0]?.id ?? null,
+            images: remaining,
+        }
+
+        nextAttrs = recordProductIdempotentResponse(
+            nextAttrs,
+            endpointKey,
+            idempotencyKey,
+            200,
+            { success: true, data: payloadData }
+        )
 
         const { error } = await supabase
             .from('daraz_draft_listings')
@@ -212,10 +273,7 @@ export async function DELETE(
         // Clean up unused file from Supabase storage
         await deleteUnusedMobileCaptureUrls(supabase, [target.url]).catch(() => {})
 
-        return connectorOk({
-            deleted_id: image_id,
-            images: remaining,
-        })
+        return connectorOk(payloadData)
     } catch (err: any) {
         console.error('[ConnectorV1 DELETE /products/:id/images/:image_id] Error:', err)
         return connectorError('INTERNAL', err?.message || 'Failed to delete image', 500)

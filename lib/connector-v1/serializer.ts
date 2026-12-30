@@ -93,6 +93,7 @@ export const CONNECTOR_INTERNAL_ATTR_KEYS = new Set([
     'size',
     'stock',
     '_images_meta',
+    '_deleted_image_ids',
     '_connector_idempotency',
     '_activity_log',
 ])
@@ -155,18 +156,19 @@ export function normalizeDraftImages(draft: {
         }
     }
 
+    const hasMeta = rawMeta.length > 0
     const hasExplicitOriginal = rawMeta.some((m) => m?.role === 'original')
 
     return urls.map((url, idx) => {
         const meta = metaByUrl.get(url)
-        // If no image has ever been tagged as 'original' (legacy draft uploaded from mobile/UI),
-        // treat index 0 (or legacy mobile-capture raw photos) as 'original' so it stays protected.
+        // Only infer 'original' on legacy drafts that have never been tracked in _images_meta.
+        // Once _images_meta exists (e.g. after deleting the raw mobile photo), do not re-tag another image as 'original'.
         let inferredRole: ImageRole = 'other'
         if (meta?.role) {
             inferredRole = normalizeRole(meta.role, 'other')
-        } else if (!hasExplicitOriginal && idx === 0) {
+        } else if (!hasMeta && !hasExplicitOriginal && idx === 0) {
             inferredRole = 'original'
-        } else if (!hasExplicitOriginal && url.includes('mobile-captures')) {
+        } else if (!hasMeta && !hasExplicitOriginal && url.includes('mobile-captures')) {
             inferredRole = 'original'
         }
 

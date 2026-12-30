@@ -1536,7 +1536,10 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
             const json = await res.json()
             if (!res.ok || json.error) throw new Error(json.error || 'Failed to update images')
 
-            setDrafts(prev => prev.map(d => d.id === imageModalDraft.id ? { ...d, images: modalImages } : d))
+            setDrafts(prev => prev.map(d => d.id === imageModalDraft.id
+                ? { ...d, images: modalImages, ...(json.data?.attributes ? { attributes: json.data.attributes } : {}) }
+                : d
+            ))
             setImageModalDraft(null)
         } catch (err: any) {
             alert('Failed to save photos: ' + err.message)
@@ -5214,7 +5217,17 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                             {/* Gallery Content */}
                             <div className="p-5 overflow-y-auto flex-1 space-y-4">
                                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                                    {modalImages.map((url, idx) => (
+                                    {modalImages.map((url, idx) => {
+                                        const metaList = Array.isArray(imageModalDraft.attributes?._images_meta)
+                                            ? imageModalDraft.attributes._images_meta
+                                            : []
+                                        const imgMeta = metaList.find((m: any) => m?.url === url)
+                                        const roleLabel =
+                                            imgMeta?.role === 'original' ? 'Original'
+                                            : imgMeta?.role === 'premium_cover' ? 'Premium'
+                                            : imgMeta?.role === 'white_bg' ? 'White BG'
+                                            : null
+                                        return (
                                         <div
                                             key={idx}
                                             className={`relative group rounded-lg overflow-hidden border-2 bg-gray-50 dark:bg-zinc-800 aspect-square ${
@@ -5223,13 +5236,26 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                         >
                                             <img src={getCachedImageUrl(url, 384)} alt={`Photo ${idx + 1}`} className="w-full h-full object-cover" />
 
-                                            {idx === 0 && (
-                                                <span className="absolute top-1.5 left-1.5 z-10 bg-orange-600 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs">
-                                                    Main
-                                                </span>
-                                            )}
+                                            <div className="absolute top-1.5 left-1.5 z-10 flex flex-col gap-1 items-start pointer-events-none">
+                                                {idx === 0 && (
+                                                    <span className="bg-orange-600 text-white text-[10px] font-bold px-1.5 py-0.5 rounded shadow-xs">
+                                                        Main
+                                                    </span>
+                                                )}
+                                                {roleLabel && (
+                                                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded shadow-xs ${
+                                                        imgMeta?.role === 'original'
+                                                            ? 'bg-amber-600/90 text-white'
+                                                            : imgMeta?.role === 'premium_cover'
+                                                            ? 'bg-indigo-600/90 text-white'
+                                                            : 'bg-slate-700/85 text-white'
+                                                    }`}>
+                                                        {roleLabel}
+                                                    </span>
+                                                )}
+                                            </div>
 
-                                            {/* Top-Right Action Buttons: Download (Always Visible) & Delete (Revealed on Hover) */}
+                                            {/* Top-Right Action Buttons: Download & Delete (all images including Original can be deleted) */}
                                             <div className="absolute top-1.5 right-1.5 z-10 flex items-center gap-1">
                                                 <button
                                                     type="button"
@@ -5253,8 +5279,8 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                         e.stopPropagation()
                                                         setModalImages(prev => prev.filter((_, i) => i !== idx))
                                                     }}
-                                                    className="p-1.5 bg-red-600/90 hover:bg-red-600 text-white rounded-md shadow-xs transition-opacity opacity-0 group-hover:opacity-100 flex items-center justify-center"
-                                                    title="Delete photo"
+                                                    className="p-1.5 bg-red-600/90 hover:bg-red-600 text-white rounded-md shadow-xs transition-opacity opacity-90 sm:opacity-0 sm:group-hover:opacity-100 flex items-center justify-center cursor-pointer"
+                                                    title={roleLabel === 'Original' ? 'Delete original raw photo' : 'Delete photo'}
                                                 >
                                                     <Trash2 size={12} />
                                                 </button>
@@ -5269,14 +5295,15 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                                                             const updated = [url, ...modalImages.filter((_, i) => i !== idx)]
                                                             setModalImages(updated)
                                                         }}
-                                                        className="w-full py-1 bg-white/90 hover:bg-white text-gray-900 text-[10px] font-bold rounded shadow-xs transition-colors pointer-events-auto"
+                                                        className="w-full py-1 bg-white/90 hover:bg-white text-gray-900 text-[10px] font-bold rounded shadow-xs transition-colors pointer-events-auto cursor-pointer"
                                                     >
                                                         Set as Main
                                                     </button>
                                                 )}
                                             </div>
                                         </div>
-                                    ))}
+                                        )
+                                    })}
 
                                     {/* Upload from Desktop Tile */}
                                     {modalImages.length < 8 && (
@@ -6114,7 +6141,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                         'skus', 'sku_rows', 'variant_images', 'add_variant_images',
                         'has_variants', 'variant1_name', 'variant2_name', 'variant1_values', 'variant2_values',
                         'color_family', 'size', 'stock',
-                        '_images_meta', '_connector_idempotency', '_activity_log'
+                        '_images_meta', '_deleted_image_ids', '_connector_idempotency', '_activity_log'
                     ])
                     const specEntries = Object.entries(viewModalDraft.attributes || {}).filter(
                         ([k, v]) => !k.startsWith('_') && !INTERNAL_ATTR_KEYS.has(k) && v !== null && v !== undefined && typeof v !== 'object' && String(v).trim() !== ''

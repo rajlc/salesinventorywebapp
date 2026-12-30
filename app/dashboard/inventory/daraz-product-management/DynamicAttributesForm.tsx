@@ -38,6 +38,7 @@ const INTERNAL_ATTRIBUTE_KEYS = new Set([
     'flagged_at',
     'stock',
     '_images_meta',
+    '_deleted_image_ids',
     '_connector_idempotency',
     '_activity_log',
     'skus',

@@ -60,7 +60,7 @@ export async function POST(
         if (currentImages.length >= MAX_PRODUCT_IMAGES) {
             return connectorError(
                 'CONFLICT',
-                `Product already has the maximum of ${MAX_PRODUCT_IMAGES} images. Delete a non-original image first.`,
+                `Product already has the maximum of ${MAX_PRODUCT_IMAGES} images. Delete an existing image first.`,
                 409,
                 { reason: 'max_images_reached', max_images: MAX_PRODUCT_IMAGES }
             )
