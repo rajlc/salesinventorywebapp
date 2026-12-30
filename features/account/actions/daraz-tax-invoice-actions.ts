@@ -9,6 +9,9 @@ export interface DarazTaxInvoiceRecord {
     statement_number?: string | null
     date: string
     date_period: string
+    period_start?: string | null
+    period_end?: string | null
+    store_id?: string | null
     store_name: string
     company_name: string
     invoice_number?: string | null
@@ -17,8 +20,14 @@ export interface DarazTaxInvoiceRecord {
     vat_amount: number
     grand_total: number
     is_verified: boolean
+    locked?: boolean
     verified_at?: string | null
-    source: 'auto' | 'manual'
+    verified_by?: string | null
+    pdf_url?: string | null
+    pdf_filename?: string | null
+    gmail_message_id?: string | null
+    gmail_account?: string | null
+    source: 'auto' | 'manual' | 'gmail'
     notes?: string | null
     fiscal_year_id?: string | null
     created_at?: string
@@ -315,8 +324,29 @@ export async function createDarazTaxInvoice(data: {
     try {
         const supabase = await createAdminClient()
 
+        const cleanInvoiceNo = data.invoice_number?.trim() || null
+        if (cleanInvoiceNo) {
+            const escaped = cleanInvoiceNo.replace(/[%_\\]/g, '\\$&')
+            const { data: dups } = await supabase
+                .from('daraz_tax_invoices')
+                .select('id, invoice_number, store_name, date_period')
+                .ilike('invoice_number', escaped)
+                .limit(5)
+            const exactDup = (dups || []).find(
+                (r: any) => String(r.invoice_number || '').trim().toLowerCase() === cleanInvoiceNo.toLowerCase()
+            )
+            if (exactDup) {
+                throw new Error(
+                    `Duplicate invoice number "${cleanInvoiceNo}" already exists (${exactDup.store_name} · ${exactDup.date_period}).`
+                )
+            }
+        }
+
         const isVerified = !!data.is_verified
         const verifiedAt = isVerified ? new Date().toISOString() : null
+        const taxable = Math.round((Number(data.taxable_amount) || 0) * 100) / 100
+        const vat = Math.round(taxable * 0.13 * 100) / 100
+        const grand = Math.round((taxable + vat) * 100) / 100
 
         const { data: inserted, error } = await supabase
             .from('daraz_tax_invoices')
@@ -325,13 +355,15 @@ export async function createDarazTaxInvoice(data: {
                 date_period: data.date_period,
                 store_name: data.store_name,
                 company_name: data.company_name,
-                invoice_number: data.invoice_number?.trim() || null,
+                invoice_number: cleanInvoiceNo,
                 description: data.description.trim(),
-                taxable_amount: data.taxable_amount,
-                vat_amount: data.vat_amount,
-                grand_total: data.grand_total,
+                taxable_amount: taxable,
+                vat_amount: vat,
+                grand_total: grand,
                 is_verified: isVerified,
+                locked: isVerified,
                 verified_at: verifiedAt,
+                verified_by: isVerified ? 'ui' : null,
                 source: 'manual',
                 notes: data.notes?.trim() || null,
                 fiscal_year_id: data.fiscal_year_id || null
@@ -340,8 +372,31 @@ export async function createDarazTaxInvoice(data: {
             .single()
 
         if (error) {
+            if (error.code === '23505') {
+                throw new Error(`Duplicate invoice number "${cleanInvoiceNo}" already exists.`)
+            }
             console.error('[Daraz Tax Invoices] Insert error:', error)
             throw new Error(`Failed to create tax invoice: ${error.message}`)
+        }
+
+        if (inserted?.id) {
+            try {
+                await supabase.from('daraz_tax_invoice_audit_log').insert({
+                    invoice_id: inserted.id,
+                    action: 'manual_add',
+                    actor_name: 'ERP UI',
+                    source: 'ui',
+                    new_values: {
+                        invoice_no: cleanInvoiceNo,
+                        taxable_amount: taxable,
+                        vat_amount: vat,
+                        grand_total: grand,
+                        status: isVerified ? 'verified' : 'pending',
+                    },
+                })
+            } catch {
+                // non-fatal audit log failure
+            }
         }
 
         return { success: true, data: inserted }
@@ -429,9 +484,38 @@ export async function saveOrUpdateDarazTaxInvoice(data: {
         const isVerified = !!data.is_verified
         const verifiedAt = isVerified ? new Date().toISOString() : null
         const now = new Date().toISOString()
+        const cleanInvoiceNo = data.invoice_number?.trim() || null
+        const taxable = Math.round((Number(data.taxable_amount) || 0) * 100) / 100
+        const vat = Math.round(taxable * 0.13 * 100) / 100
+        const grand = Math.round((taxable + vat) * 100) / 100
+
+        // Duplicate invoice_number protection across all other rows
+        if (cleanInvoiceNo) {
+            const escaped = cleanInvoiceNo.replace(/[%_\\]/g, '\\$&')
+            let dupQ = supabase
+                .from('daraz_tax_invoices')
+                .select('id, invoice_number, store_name, date_period')
+                .ilike('invoice_number', escaped)
+                .limit(5)
+            if (data.id) dupQ = dupQ.neq('id', data.id)
+            const { data: dups } = await dupQ
+            const exactDup = (dups || []).find(
+                (r: any) => String(r.invoice_number || '').trim().toLowerCase() === cleanInvoiceNo.toLowerCase()
+            )
+            if (exactDup) {
+                throw new Error(
+                    `Duplicate invoice number "${cleanInvoiceNo}" already exists (${exactDup.store_name} · ${exactDup.date_period}).`
+                )
+            }
+        }
 
         if (data.id) {
-            // Fast path: update by known PK — no select needed
+            const { data: prev } = await supabase
+                .from('daraz_tax_invoices')
+                .select('invoice_number, taxable_amount, is_verified')
+                .eq('id', data.id)
+                .maybeSingle()
+
             const { error } = await supabase
                 .from('daraz_tax_invoices')
                 .update({
@@ -439,13 +523,15 @@ export async function saveOrUpdateDarazTaxInvoice(data: {
                     date_period: data.date_period,
                     store_name: data.store_name,
                     company_name: data.company_name,
-                    invoice_number: data.invoice_number?.trim() || null,
+                    invoice_number: cleanInvoiceNo,
                     description: data.description.trim(),
-                    taxable_amount: data.taxable_amount,
-                    vat_amount: data.vat_amount,
-                    grand_total: data.grand_total,
+                    taxable_amount: taxable,
+                    vat_amount: vat,
+                    grand_total: grand,
                     is_verified: isVerified,
+                    locked: isVerified,
                     verified_at: verifiedAt,
+                    verified_by: isVerified ? 'ui' : null,
                     notes: data.notes?.trim() || null,
                     fiscal_year_id: data.fiscal_year_id || null,
                     updated_at: now
@@ -453,15 +539,37 @@ export async function saveOrUpdateDarazTaxInvoice(data: {
                 .eq('id', data.id)
 
             if (error) {
+                if (error.code === '23505') {
+                    throw new Error(`Duplicate invoice number "${cleanInvoiceNo}" already exists.`)
+                }
                 console.error('[Daraz Tax Invoices] Update error:', error)
                 throw new Error(`Failed to update tax invoice: ${error.message}`)
             }
+
+            try {
+                await supabase.from('daraz_tax_invoice_audit_log').insert({
+                    invoice_id: data.id,
+                    action: isVerified ? 'verify' : 'unlock',
+                    actor_name: 'ERP UI',
+                    source: 'ui',
+                    old_values: prev || null,
+                    new_values: {
+                        invoice_no: cleanInvoiceNo,
+                        taxable_amount: taxable,
+                        vat_amount: vat,
+                        grand_total: grand,
+                        status: isVerified ? 'verified' : 'pending',
+                    },
+                })
+            } catch {
+                // non-fatal audit log failure
+            }
+
             return { success: true }
         }
 
         // No id — use upsert via the unique index (statement_number, store_name, description)
-        // This is a single round-trip instead of lookup + separate update.
-        const { error } = await supabase
+        const { data: upserted, error } = await supabase
             .from('daraz_tax_invoices')
             .upsert(
                 {
@@ -470,13 +578,15 @@ export async function saveOrUpdateDarazTaxInvoice(data: {
                     date_period: data.date_period,
                     store_name: data.store_name,
                     company_name: data.company_name,
-                    invoice_number: data.invoice_number?.trim() || null,
+                    invoice_number: cleanInvoiceNo,
                     description: data.description.trim(),
-                    taxable_amount: data.taxable_amount,
-                    vat_amount: data.vat_amount,
-                    grand_total: data.grand_total,
+                    taxable_amount: taxable,
+                    vat_amount: vat,
+                    grand_total: grand,
                     is_verified: isVerified,
+                    locked: isVerified,
                     verified_at: verifiedAt,
+                    verified_by: isVerified ? 'ui' : null,
                     source: data.statement_number ? 'auto' : 'manual',
                     notes: data.notes?.trim() || null,
                     fiscal_year_id: data.fiscal_year_id || null,
@@ -487,10 +597,35 @@ export async function saveOrUpdateDarazTaxInvoice(data: {
                     ignoreDuplicates: false
                 }
             )
+            .select('id')
+            .single()
 
         if (error) {
+            if (error.code === '23505') {
+                throw new Error(`Duplicate invoice number "${cleanInvoiceNo}" already exists.`)
+            }
             console.error('[Daraz Tax Invoices] Upsert error:', error)
             throw new Error(`Failed to save tax invoice: ${error.message}`)
+        }
+
+        if (upserted?.id) {
+            try {
+                await supabase.from('daraz_tax_invoice_audit_log').insert({
+                    invoice_id: upserted.id,
+                    action: isVerified ? 'verify' : 'update',
+                    actor_name: 'ERP UI',
+                    source: 'ui',
+                    new_values: {
+                        invoice_no: cleanInvoiceNo,
+                        taxable_amount: taxable,
+                        vat_amount: vat,
+                        grand_total: grand,
+                        status: isVerified ? 'verified' : 'pending',
+                    },
+                })
+            } catch {
+                // non-fatal audit log failure
+            }
         }
 
         return { success: true }

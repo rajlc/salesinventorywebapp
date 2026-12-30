@@ -12,6 +12,8 @@ export type ConnectorErrorCode =
     | 'VALIDATION'
     | 'UNAUTHORIZED'
     | 'CONFLICT'
+    | 'DUPLICATE_INVOICE'
+    | 'LOCKED'
     | 'RATE_LIMIT'
     | 'INTERNAL'
 

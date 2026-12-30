@@ -552,6 +552,8 @@ export default function PanVatReportPage() {
             isVerified: boolean
             source: 'auto' | 'manual'
             notes?: string
+            pdfUrl?: string | null
+            pdfFilename?: string | null
         }> = []
 
         // Map DB stored records by unique key (statement_store_desc)
@@ -711,13 +713,15 @@ export default function PanVatReportPage() {
                     grandTotal,
                     isVerified,
                     source: 'auto',
-                    notes: dbRecord?.notes
+                    notes: dbRecord?.notes,
+                    pdfUrl: dbRecord?.pdf_url || null,
+                    pdfFilename: dbRecord?.pdf_filename || null
                 })
             })
         })
 
-        // 2. Include Manual Invoices from DB
-        storedInvoices.filter((s: any) => s.source === 'manual').forEach((s: any) => {
+        // 2. Include Manual & Gmail/API-added Invoices from DB
+        storedInvoices.filter((s: any) => s.source === 'manual' || s.source === 'gmail').forEach((s: any) => {
             // Filter by selected company
             if (selectedCompanyId !== 'all') {
                 const targetComp = (companyMap[selectedCompanyId] || selectedCompanyId).trim().toLowerCase()
@@ -749,7 +753,9 @@ export default function PanVatReportPage() {
                 grandTotal: s.grand_total,
                 isVerified: !!s.is_verified,
                 source: 'manual',
-                notes: s.notes
+                notes: s.notes,
+                pdfUrl: s.pdf_url || null,
+                pdfFilename: s.pdf_filename || null
             })
         })
 
@@ -1314,7 +1320,21 @@ export default function PanVatReportPage() {
                                                         </div>
                                                     </TableCell>
                                                     <TableCell className="font-mono text-xs text-gray-600 dark:text-gray-400 py-3">
-                                                        {row.invoiceNumber || <span className="text-gray-300 dark:text-zinc-600">-</span>}
+                                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                                            <span>{row.invoiceNumber || <span className="text-gray-300 dark:text-zinc-600">-</span>}</span>
+                                                            {row.pdfUrl && (
+                                                                <a
+                                                                    href={row.pdfUrl}
+                                                                    target="_blank"
+                                                                    rel="noopener noreferrer"
+                                                                    title={row.pdfFilename || 'View Tax Invoice PDF'}
+                                                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 text-[10px] font-sans font-bold"
+                                                                >
+                                                                    <FileText className="h-3 w-3" />
+                                                                    PDF
+                                                                </a>
+                                                            )}
+                                                        </div>
                                                     </TableCell>
                                                     <TableCell className="font-semibold text-gray-800 dark:text-gray-200 py-3">
                                                         <div>{row.description}</div>
@@ -1857,10 +1877,13 @@ export default function PanVatReportPage() {
                                 {[
                                     'Tax Invoice - Commission Fee',
                                     'Tax Invoice - Payment Fee',
+                                    'Tax Invoice - Shipping Fee',
                                     'Tax Invoice - Co Funded Voucher Max',
                                     'Tax Invoice - Free Shipping Max',
+                                    'Tax Invoice - Sponsored Solutions Top-Up',
                                     'Tax Invoice - Daraz Coins Discount Participation Fee',
                                     'Tax Invoice - Handling Fee',
+                                    'Tax Invoice - Listing Fees',
                                     'Tax Invoice - Merchant Managed Services Charge'
                                 ].map((sug) => (
                                     <button
