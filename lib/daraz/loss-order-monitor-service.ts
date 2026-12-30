@@ -307,11 +307,13 @@ export async function runLossOrderMonitor(
         sendTelegram?: boolean
         forceResend?: boolean
         sellerAccount?: string | null
+        onlyOrderNumber?: string | null
     }
 ): Promise<LossOrderMonitorResult> {
     const sendTelegram = opts?.sendTelegram !== false
     const forceResend = Boolean(opts?.forceResend)
     const sellerFilter = (opts?.sellerAccount || '').trim().toLowerCase()
+    const onlyOrderNum = (opts?.onlyOrderNumber || '').trim()
     const nowIso = new Date().toISOString()
 
     // 1. Load disabled order-sync stores (matches Sales Entry page)
@@ -328,14 +330,22 @@ export async function runLossOrderMonitor(
         'product:products(id, product_name, image_url, product_type, product_combos!product_combos_parent_product_id_fkey(id, quantity, child_product_id, child:products!product_combos_child_product_id_fkey(id, product_id, product_name, image_url)))'
     const itemJoinSelect = `daraz_order_items(id, order_id, item_status, quantity, product_id, product_name, seller_sku, amount, total_amount, seller_account, item_sequence, purchase_cost, ${productJoin})`
 
-    const { data: ordersRaw, error } = await supabase
+    let orderQuery = supabase
         .from('daraz_orders')
         .select(`*, online_stores(seller_account), ${itemJoinSelect}`)
         .not('deleted', 'is', true)
         .or('order_status.ilike.pending,order_status.ilike.packed,order_status.ilike."ready to ship"')
-        .order('daraz_created_at', { ascending: false, nullsFirst: false })
-        .order('created_at', { ascending: false })
-        .limit(500)
+
+    if (onlyOrderNum) {
+        orderQuery = orderQuery.eq('order_number', onlyOrderNum).limit(5)
+    } else {
+        orderQuery = orderQuery
+            .order('daraz_created_at', { ascending: false, nullsFirst: false })
+            .order('created_at', { ascending: false })
+            .limit(500)
+    }
+
+    const { data: ordersRaw, error } = await orderQuery
 
     if (error) {
         throw new Error(`Failed to fetch active Daraz orders: ${error.message}`)
@@ -615,5 +625,28 @@ export async function runLossOrderMonitor(
         telegram_errors: telegramErrors,
         active_loss_orders: activeLossOrders,
         recent_resolved: recentResolved,
+    }
+}
+
+/**
+ * Instant real-time check for a single freshly synced Daraz order (triggered from Daraz order webhook).
+ * Calculates exact profit/loss and sends an immediate Telegram Loss Alert with action buttons if profit < 0.
+ * Built-in dedup via daraz_loss_order_alerts ensures each order alerts at most once.
+ */
+export async function checkAndAlertSingleLossOrder(
+    supabase: any,
+    orderNumber: string
+): Promise<LossOrderMonitorResult | null> {
+    const clean = String(orderNumber || '').trim()
+    if (!clean) return null
+    try {
+        return await runLossOrderMonitor(supabase, {
+            sendTelegram: true,
+            forceResend: false,
+            onlyOrderNumber: clean,
+        })
+    } catch (err: any) {
+        console.error(`[LossOrderMonitor] Instant single-order check failed for #${clean}:`, err?.message || err)
+        return null
     }
 }

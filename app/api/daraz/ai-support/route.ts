@@ -174,10 +174,15 @@ export async function POST(req: NextRequest) {
                 )
             }
 
+            // Loss Alert actions are strictly scoped to ONLY that loss order's exact SKU & Seller Account!
             const pendingAction =
                 kind === 'stock_out'
-                    ? await buildStockAction(supabase, snap, 0, null, alert.order_id)
-                    : await buildPriceAction(supabase, snap, { lossAlertId: alert.order_id })
+                    ? await buildStockAction(supabase, snap, 0, alert.seller_account, alert.order_id, alert.primary_seller_sku)
+                    : await buildPriceAction(supabase, snap, {
+                          storeFilter: alert.seller_account,
+                          skuFilter: alert.primary_seller_sku,
+                          lossAlertId: alert.order_id,
+                      })
 
             const absLoss = Math.abs(alert.profit_amount).toFixed(2).replace(/\.00$/, '')
             const history = await getSupportHistory(supabase, scope.userId)

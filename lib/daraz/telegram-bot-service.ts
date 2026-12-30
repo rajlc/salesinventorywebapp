@@ -3,9 +3,12 @@ import {
     buildPriceAction,
     buildStockAction,
     executeSupportAction,
+    getPendingAction,
     getProductSnapshot,
+    getTargetKey,
     handleSupportMessage,
     searchSupportProducts,
+    togglePendingActionTarget,
     type PendingSupportAction,
     type ProductSnapshot,
     type SupportChatMessage,
@@ -395,6 +398,7 @@ export function parsePlainSupportCommand(rawInput: string): {
     normalizedCommand: string
     isWrite: boolean
     needsQtyPromptIfSingle?: boolean
+    needsSellPricePromptIfSingle?: boolean
 } | null {
     const clean = String(rawInput || '')
         .trim()
@@ -405,7 +409,7 @@ export function parsePlainSupportCommand(rawInput: string): {
 
     // Already a slash command? Determine write vs read cleanly
     if (clean.startsWith('/')) {
-        const writeSlash = /^\/(?:stockout|stockin|restock|priceincrease|setprice)(?:@\S+)?(?:\s|$)/i.test(clean)
+        const writeSlash = /^\/(?:stockout|stockin|restock|priceincrease|setprice|decreaseprice|pricedecrease)(?:@\S+)?(?:\s|$)/i.test(clean)
         return { normalizedCommand: clean, isWrite: writeSlash }
     }
 
@@ -429,13 +433,13 @@ export function parsePlainSupportCommand(rawInput: string): {
         return { normalizedCommand: '/menu', isWrite: false }
     }
 
-    // 2. Stock Out: "stock out piano", "stockout piano", "out of stock piano", "mark piano stock out"
-    let m = clean.match(/^(?:please\s+)?(?:mark\s+)?(?:stock\s*out|out\s+of\s+stock)\s+(?:of\s+)?(.+)$/i)
+    // 2. Stock Out: "stock out piano", "stock out of piano", "out of stock piano", "mark/make piano stock out", "piano stock out"
+    let m = clean.match(/^(?:please\s+)?(?:mark\s+|make\s+)?(?:stock\s*out|out\s+of\s+stock)\s+(?:of\s+|for\s+)?(.+)$/i)
     if (m && m[1].trim()) {
         return { normalizedCommand: `/stockout ${m[1].trim()}`, isWrite: true }
     }
-    m = clean.match(/^(?:please\s+)?mark\s+(.+?)\s+(?:as\s+)?(?:stock\s*out|out\s+of\s+stock)$/i)
-    if (m && m[1].trim()) {
+    m = clean.match(/^(?:please\s+)?(?:mark\s+|make\s+)?(.+?)\s+(?:as\s+)?(?:stock\s*out|out\s+of\s+stock)$/i)
+    if (m && m[1].trim() && m[1].trim().length >= 2) {
         return { normalizedCommand: `/stockout ${m[1].trim()}`, isWrite: true }
     }
 
@@ -451,41 +455,64 @@ export function parsePlainSupportCommand(rawInput: string): {
         }
     }
 
-    // 4. Price updates:
-    //    - "increase price X to 920" / "update price X to 920" / "set price X [to] 920" -> /setprice X 920
+    // 4. Price updates (increase, decrease, reduce, lower, update, change, set):
+    //    - "increase/decrease/reduce/lower/update/change/set price X to 920" -> /setprice X 920
+    //    - "decrease/reduce/lower price X 920" -> /setprice X 920
+    //    - "decrease/reduce/lower price X" (no number) -> /setprice X (prompts for new selling price!)
     //    - "increase price X cost 480" -> /priceincrease X 480
     //    - "increase price X" (no number) -> /priceincrease X
     m = clean.match(
-        /^(?:please\s+)?(?:increase|update|change|set)\s+price\s+(?:of\s+)?(.+?)\s+to\s+(?:rs\.?|npr)?\s*(\d+(?:\.\d+)?)\s*$/i
+        /^(?:please\s+)?(?:increase|decrease|reduce|lower|update|change|set)\s+price\s+(?:of\s+|for\s+)?(.+?)\s+to\s+(?:rs\.?|npr)?\s*(\d+(?:\.\d+)?)\s*$/i
     )
     if (m && m[1].trim()) {
         return { normalizedCommand: `/setprice ${m[1].trim()} ${m[2]}`, isWrite: true }
     }
     m = clean.match(
-        /^(?:please\s+)?set\s+price\s+(?:of\s+)?(.+?)\s+(?:rs\.?|npr)?\s*(\d+(?:\.\d+)?)\s*$/i
+        /^(?:please\s+)?(?:set|decrease|reduce|lower)\s+price\s+(?:of\s+|for\s+)?(.+?)\s+(?:rs\.?|npr)?\s*(\d+(?:\.\d+)?)\s*$/i
     )
     if (m && m[1].trim()) {
         return { normalizedCommand: `/setprice ${m[1].trim()} ${m[2]}`, isWrite: true }
     }
     m = clean.match(
-        /^(?:please\s+)?(?:increase\s+price|price\s+increase|update\s+price)\s+(?:of\s+)?(.+?)\s+(?:cost|purchase(?:\s+cost)?)\s*(?:to|=|:)?\s*(?:rs\.?|npr)?\s*(\d+(?:\.\d+)?)\s*$/i
+        /^(?:please\s+)?(?:decrease|reduce|lower)\s+price\s+(?:of\s+|for\s+)?(.+)$/i
+    )
+    if (m && m[1].trim()) {
+        return {
+            normalizedCommand: `/setprice ${m[1].trim()}`,
+            isWrite: true,
+            needsSellPricePromptIfSingle: true,
+        }
+    }
+    m = clean.match(
+        /^(?:please\s+)?(?:increase\s+price|price\s+increase|update\s+price)\s+(?:of\s+|for\s+)?(.+?)\s+(?:cost|purchase(?:\s+cost)?)\s*(?:to|=|:)?\s*(?:rs\.?|npr)?\s*(\d+(?:\.\d+)?)\s*$/i
     )
     if (m && m[1].trim()) {
         return { normalizedCommand: `/priceincrease ${m[1].trim()} ${m[2]}`, isWrite: true }
     }
-    m = clean.match(/^(?:please\s+)?(?:increase\s+price|price\s+increase|update\s+price)\s+(?:of\s+)?(.+)$/i)
+    m = clean.match(/^(?:please\s+)?(?:increase\s+price|price\s+increase|update\s+price)\s+(?:of\s+|for\s+)?(.+)$/i)
     if (m && m[1].trim()) {
         return { normalizedCommand: `/priceincrease ${m[1].trim()}`, isWrite: true }
     }
 
-    // 5. Check Stock / Check Product
+    // 5. Check Stock / Check Product / Analysis Product
     m = clean.match(/^(?:please\s+)?(?:check\s+stock|stock\s+check)\s+(?:of\s+|for\s+)?(.+)$/i)
     if (m && m[1].trim()) {
         return { normalizedCommand: `/checkstock ${m[1].trim()}`, isWrite: false }
     }
-    m = clean.match(/^(?:please\s+)?(?:check\s+product|product\s+info|product\s+check|find\s+product)\s+(?:for\s+)?(.+)$/i)
+    m = clean.match(
+        /^(?:please\s+)?(?:check\s+product|product\s+info|product\s+check|find\s+product|analysis\s+product|analyze\s+product|analyse\s+product|analysis|analyze|analyse)\s+(?:of\s+|for\s+)?(.+)$/i
+    )
     if (m && m[1].trim()) {
         return { normalizedCommand: `/checkproduct ${m[1].trim()}`, isWrite: false }
+    }
+    // Natural "check <product name / SKU>" (ignore generic casual phrases like "check this", "check it", "check now", "check please")
+    m = clean.match(/^(?:please\s+)?check\s+(?:price\s+(?:of\s+)?|details?\s+(?:of\s+)?)?(.+)$/i)
+    if (m && m[1].trim()) {
+        const arg = m[1].trim()
+        const casualIgnore = /^(?:this|it|that|now|please|pls|ok|once|again|here|there|later|done|me|him|her|them|bro|sir|dai)$/i
+        if (arg.length >= 2 && !casualIgnore.test(arg)) {
+            return { normalizedCommand: `/checkproduct ${arg}`, isWrite: false }
+        }
     }
 
     return null
@@ -686,10 +713,21 @@ function formatSnapshotInlineKeyboard(snap: ProductSnapshot, botUsername?: strin
     return { inline_keyboard: rows }
 }
 
+function getSelectedTargetKeys(action: PendingSupportAction): string[] {
+    const allKeys = action.targets.map((t) => getTargetKey(t))
+    if (Array.isArray(action.selected_target_keys)) {
+        return action.selected_target_keys.filter((k) => allKeys.includes(k))
+    }
+    return allKeys
+}
+
 function formatActionConfirmText(action: PendingSupportAction): string {
     const lines: string[] = []
+    const selectedSet = new Set(getSelectedTargetKeys(action))
+    const isMulti = action.targets.length > 1 && !action.locked_single_sku
+
     if (action.type === 'price_update') {
-        lines.push(`💰 <b>Confirm Daraz Price Update</b>`)
+        lines.push(`💰 <b>Confirm Daraz Price Update</b>${action.locked_single_sku ? ' 🎯 <i>(Loss Order SKU Only)</i>' : ''}`)
         lines.push(`<b>${escHtml(action.product_name)}</b>`)
         if (action.new_cost) {
             lines.push(
@@ -697,33 +735,78 @@ function formatActionConfirmText(action: PendingSupportAction): string {
             )
         }
         for (const t of action.targets) {
+            const check = isMulti ? (selectedSet.has(getTargetKey(t)) ? '☑️ ' : '⬜ ') : '• '
             lines.push(
-                `• <b>${escHtml(t.store_name)}</b> (<code>${escHtml(t.seller_sku)}</code>): Rs. ${t.current_price ?? '-'} → <b>Rs. ${t.new_price}</b>` +
+                `${check}<b>${escHtml(t.store_name)}</b> (<code>${escHtml(t.seller_sku)}</code>): Rs. ${t.current_price ?? '-'} → <b>Rs. ${t.new_price}</b>` +
+                (t.current_stock != null ? ` | Stock: ${t.current_stock}` : '') +
                 (t.new_profit_rs != null ? ` (Profit: ${t.new_profit_rs >= 0 ? '+' : ''}Rs. ${t.new_profit_rs} / ${t.new_profit_pct}%)` : '')
             )
         }
     } else {
-        const label = action.type === 'stock_out' ? '⚠️ Confirm Stock Out (0)' : '📦 Confirm Restock'
-        lines.push(`<b>${label}</b>`)
+        const label = action.type === 'stock_out' ? '⚠️ Confirm Stock Out' : '📦 Confirm Restock'
+        lines.push(`<b>${label}</b>${action.locked_single_sku ? ' 🎯 <i>(Loss Order SKU Only)</i>' : ''}`)
         lines.push(`<b>${escHtml(action.product_name)}</b>`)
         for (const t of action.targets) {
+            const check = isMulti ? (selectedSet.has(getTargetKey(t)) ? '☑️ ' : '⬜ ') : '• '
+            const reservedNote =
+                action.type === 'stock_out' && (t.reserved_order_qty || 0) > 0
+                    ? ` <i>(${t.reserved_order_qty} Pending/Packed reserved → Sellable = 0)</i>`
+                    : action.type === 'stock_out'
+                        ? ' <i>(Sellable = 0)</i>'
+                        : ''
             lines.push(
-                `• <b>${escHtml(t.store_name)}</b> (<code>${escHtml(t.seller_sku)}</code>): Stock ${t.current_stock ?? '-'} → <b>${t.new_stock}</b>`
+                `${check}<b>${escHtml(t.store_name)}</b> (<code>${escHtml(t.seller_sku)}</code>): ${t.current_price ? `Rs. ${t.current_price} | ` : ''}Stock ${t.current_stock ?? '-'} → <b>${t.new_stock}</b>${reservedNote}`
             )
         }
+    }
+
+    if (isMulti) {
+        lines.push(
+            `\n<i>Tap any store button below to toggle ON/OFF (${selectedSet.size}/${action.targets.length} selected):</i>`
+        )
     }
     return lines.join('\n')
 }
 
 function formatActionInlineKeyboard(action: PendingSupportAction) {
     const rows: any[][] = []
+    const selectedSet = new Set(getSelectedTargetKeys(action))
+    const isMulti = action.targets.length > 1 && !action.locked_single_sku
+
+    // Interactive per-SKU / per-store toggles when a product has multiple seller accounts/SKUs!
+    if (isMulti) {
+        for (let i = 0; i < action.targets.length; i += 2) {
+            const pair = action.targets.slice(i, i + 2).map((t, offset) => {
+                const idx = i + offset
+                const on = selectedSet.has(getTargetKey(t))
+                const shortStore = t.store_name.slice(0, 18)
+                const priceTag = t.current_price ? ` Rs.${t.current_price}` : ''
+                return {
+                    text: `${on ? '☑️' : '⬜'} ${shortStore}${priceTag}`.slice(0, 32),
+                    callback_data: `tg:${action.id}:${idx}`,
+                }
+            })
+            rows.push(pair)
+        }
+        if (selectedSet.size < action.targets.length) {
+            rows.push([{ text: `✅ Select All (${action.targets.length} stores)`, callback_data: `tg:${action.id}:all` }])
+        }
+    }
+
+    const selCount = selectedSet.size
+    const scopeSuffix = isMulti
+        ? selCount === action.targets.length
+            ? ` (All ${selCount} stores)`
+            : ` (${selCount}/${action.targets.length} selected)`
+        : ''
+
     if (action.type === 'price_update' && action.new_cost && action.new_cost > 0) {
-        rows.push([{ text: '✅ Update Daraz Price Only', callback_data: `cf:${action.id}:daraz` }])
-        rows.push([{ text: '✅ Update ERP Cost + Daraz Price', callback_data: `cf:${action.id}:both` }])
+        rows.push([{ text: `✅ Update Daraz Price Only${scopeSuffix}`, callback_data: `cf:${action.id}:daraz` }])
+        rows.push([{ text: `✅ Update ERP Cost + Daraz Price${scopeSuffix}`, callback_data: `cf:${action.id}:both` }])
     } else if (action.type === 'stock_out') {
-        rows.push([{ text: '✅ Confirm Stock Out (0) on Daraz', callback_data: `cf:${action.id}:daraz` }])
+        rows.push([{ text: `✅ Confirm Stock Out${scopeSuffix}`, callback_data: `cf:${action.id}:daraz` }])
     } else {
-        rows.push([{ text: '✅ Confirm & Push to Daraz', callback_data: `cf:${action.id}:daraz` }])
+        rows.push([{ text: `✅ Confirm & Push to Daraz${scopeSuffix}`, callback_data: `cf:${action.id}:daraz` }])
     }
     rows.push([{ text: '❌ Cancel', callback_data: `cx:${action.id}` }])
     return { inline_keyboard: rows }
@@ -870,10 +953,20 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
     }
 
     const formatExecutionSummaryHtml = (exec: Awaited<ReturnType<typeof executeSupportAction>>) => {
-        const lines = [
-            `✅ <b>${exec.action.type === 'stock_out' ? 'Stock Out' : exec.action.type === 'restock' ? 'Restock' : 'Price Update'} Complete</b>`,
-            `<b>${escHtml(exec.action.product_name)}</b>`,
-        ]
+        const anyOk = exec.results.some((r) => r.success)
+        const allOk = exec.results.length > 0 && exec.results.every((r) => r.success)
+        const actionLabel =
+            exec.action.type === 'stock_out'
+                ? 'Stock Out'
+                : exec.action.type === 'restock'
+                    ? 'Restock'
+                    : 'Price Update'
+        const header = allOk
+            ? `✅ <b>${actionLabel} Complete</b>`
+            : anyOk
+                ? `⚠️ <b>${actionLabel} Partially Completed</b>`
+                : `❌ <b>${actionLabel} Failed — Check Daraz</b>`
+        const lines = [header, `<b>${escHtml(exec.action.product_name)}</b>`]
         if (exec.erp_cost_updated) {
             lines.push(`🧾 ERP Purchase/Est. Cost updated to <b>Rs. ${exec.erp_cost_updated}</b>`)
         }
@@ -995,10 +1088,11 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
 
         const actorName = [cq.from?.first_name, cq.from?.last_name].filter(Boolean).join(' ') || cq.from?.username || 'Telegram User'
 
-        // Confirm / Execute / Cancel / Loss-Alert-Write callbacks ALWAYS require allowlisted staff User ID!
+        // Confirm / Execute / Cancel / Toggle / Loss-Alert-Write callbacks ALWAYS require allowlisted staff User ID!
         const isWriteCallback =
             data.startsWith('cf:') ||
             data.startsWith('cx:') ||
+            data.startsWith('tg:') ||
             data.startsWith('sq:') ||
             data.startsWith('ask:') ||
             (data.startsWith('act:') && !data.startsWith('act:cp:')) ||
@@ -1160,7 +1254,15 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
             }
 
             if (kind === 'so') {
-                const pendingAction = await buildStockAction(supabase, snap, 0, null, alert.order_id)
+                // Strictly lock Loss Alert Stock Out to ONLY that loss order's exact Seller Account & SKU!
+                const pendingAction = await buildStockAction(
+                    supabase,
+                    snap,
+                    0,
+                    alert.seller_account,
+                    alert.order_id,
+                    alert.primary_seller_sku
+                )
                 await sendTelegramSafe(token, {
                     chat_id: chatId,
                     text: formatActionConfirmText(pendingAction),
@@ -1171,7 +1273,10 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
             }
 
             if (kind === 'pr') {
+                // Strictly lock Loss Alert Price Increase to ONLY that loss order's exact Seller Account & SKU!
                 const pendingAction = await buildPriceAction(supabase, snap, {
+                    storeFilter: alert.seller_account,
+                    skuFilter: alert.primary_seller_sku,
                     lossAlertId: alert.order_id,
                 })
                 const kb = formatActionInlineKeyboard(pendingAction)
@@ -1186,6 +1291,26 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
                     reply_markup: kb,
                 })
                 return
+            }
+            return
+        }
+
+        // Interactive Per-Store / Per-SKU toggle on confirmation card: tg:<actionId>:<idx|all>
+        if (data.startsWith('tg:')) {
+            const [, actionId, arg] = data.split(':')
+            const updated = await togglePendingActionTarget(
+                supabase,
+                actionId,
+                arg === 'all' ? { selectAll: true } : { targetIndex: Number(arg) }
+            )
+            if (updated && updated.status === 'pending' && messageId) {
+                await callTelegramApi(token, 'editMessageText', {
+                    chat_id: chatId,
+                    message_id: messageId,
+                    text: formatActionConfirmText(updated),
+                    parse_mode: 'HTML',
+                    reply_markup: formatActionInlineKeyboard(updated),
+                }).catch(() => {})
             }
             return
         }
@@ -1240,6 +1365,15 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
         if (data.startsWith('cf:')) {
             const [, actionId, mode] = data.split(':')
             try {
+                const pendingAct = await getPendingAction(supabase, actionId)
+                if (pendingAct && pendingAct.status === 'pending' && getSelectedTargetKeys(pendingAct).length === 0) {
+                    await sendTelegramSafe(token, {
+                        chat_id: chatId,
+                        text: '⚠️ Select at least 1 store/SKU first (tap a store button above to toggle ☑️), then tap Confirm.',
+                    })
+                    return
+                }
+
                 // Remove Confirm/Cancel buttons immediately so nobody can double-tap
                 if (messageId) {
                     callTelegramApi(token, 'editMessageReplyMarkup', {
@@ -1474,6 +1608,7 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
     let text = rawText
     let plainParsed = parsePlainSupportCommand(rawText)
     let needsQtyPromptIfSingle = Boolean(plainParsed?.needsQtyPromptIfSingle)
+    let needsSellPricePromptIfSingle = Boolean(plainParsed?.needsSellPricePromptIfSingle)
 
     if (isGroup) {
         const startsWithSlash = rawText.startsWith('/')
@@ -1490,6 +1625,7 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
             text = rawText.replace(new RegExp(`@${botUserLower}\\b`, 'ig'), '').trim()
             plainParsed = parsePlainSupportCommand(text)
             needsQtyPromptIfSingle = Boolean(plainParsed?.needsQtyPromptIfSingle)
+            needsSellPricePromptIfSingle = Boolean(plainParsed?.needsSellPricePromptIfSingle)
             if (plainParsed) {
                 text = plainParsed.normalizedCommand
             } else if (
@@ -1644,6 +1780,13 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
         if (needsQtyPromptIfSingle && replyMsg.pending_action?.type === 'restock') {
             await sendStockInQtyPrompt(supabase, token, chatId, fromId, replyMsg.pending_action.product_id)
             if (updateId > 0) await markTelegramUpdateAckedInternal(supabase, updateId, 'done', 'restock qty prompt')
+            return
+        }
+
+        // If user typed "decrease price <product>" without a target price and it matched 1 product, show interactive price prompt
+        if (needsSellPricePromptIfSingle && replyMsg.pending_action?.type === 'price_update') {
+            await sendPriceActionPrompt(supabase, token, chatId, fromId, replyMsg.pending_action.product_id, 'sell')
+            if (updateId > 0) await markTelegramUpdateAckedInternal(supabase, updateId, 'done', 'decrease price prompt')
             return
         }
 

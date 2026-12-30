@@ -129,31 +129,82 @@ export interface DarazSkuReadBack {
     special_price: number | null
     effective_price: number | null
     quantity: number | null
+    sellable_quantity: number | null
+    occupy_quantity: number | null
+    warehouse_code: string | null
     status: string | null
     raw_error?: string | null
 }
 
-function extractDarazSkuQuantity(sku: any): number {
+function extractDarazSkuInventory(sku: any): {
+    total: number
+    sellable: number | null
+    occupy: number | null
+    warehouseCode: string | null
+} {
     if (Array.isArray(sku?.multiWarehouseInventories) && sku.multiWarehouseInventories.length > 0) {
-        const sum = sku.multiWarehouseInventories.reduce((acc: number, item: any) => {
-            const q = parseInt(item.totalQuantity ?? item.quantity ?? item.sellableQuantity ?? item.multiWarehouseQuantity ?? 0, 10)
-            return acc + (Number.isNaN(q) ? 0 : q)
-        }, 0)
-        return sum
+        let totalSum = 0
+        let sellableSum = 0
+        let hasSellable = false
+        let occupySum = 0
+        let hasOccupy = false
+        let warehouseCode: string | null = null
+
+        for (const item of sku.multiWarehouseInventories) {
+            if (!warehouseCode && item?.warehouseCode) {
+                warehouseCode = String(item.warehouseCode)
+            }
+            const tq = parseInt(item.totalQuantity ?? item.quantity ?? item.sellableQuantity ?? item.multiWarehouseQuantity ?? 0, 10)
+            if (!Number.isNaN(tq)) totalSum += tq
+
+            if (item.sellableQuantity !== undefined && item.sellableQuantity !== null) {
+                const sq = parseInt(String(item.sellableQuantity), 10)
+                if (!Number.isNaN(sq)) {
+                    sellableSum += sq
+                    hasSellable = true
+                }
+            }
+            if (item.occupyQuantity !== undefined && item.occupyQuantity !== null) {
+                const oq = parseInt(String(item.occupyQuantity), 10)
+                if (!Number.isNaN(oq)) {
+                    occupySum += oq
+                    hasOccupy = true
+                }
+            }
+        }
+
+        if (!hasOccupy && hasSellable && totalSum >= sellableSum) {
+            occupySum = totalSum - sellableSum
+            hasOccupy = true
+        }
+        return {
+            total: totalSum,
+            sellable: hasSellable ? sellableSum : null,
+            occupy: hasOccupy ? occupySum : null,
+            warehouseCode,
+        }
     }
+
+    let fallbackQty = 0
+    let sellable: number | null = null
     if (sku?.Available !== undefined && sku?.Available !== null) {
         const n = parseInt(String(sku.Available), 10)
-        if (!Number.isNaN(n)) return n
-    }
-    if (sku?.available !== undefined && sku?.available !== null) {
+        if (!Number.isNaN(n)) {
+            fallbackQty = n
+            sellable = n
+        }
+    } else if (sku?.available !== undefined && sku?.available !== null) {
         const n = parseInt(String(sku.available), 10)
-        if (!Number.isNaN(n)) return n
-    }
-    if (sku?.quantity !== undefined && sku?.quantity !== null) {
+        if (!Number.isNaN(n)) {
+            fallbackQty = n
+            sellable = n
+        }
+    } else if (sku?.quantity !== undefined && sku?.quantity !== null) {
         const n = parseInt(String(sku.quantity), 10)
-        if (!Number.isNaN(n)) return n
+        if (!Number.isNaN(n)) fallbackQty = n
     }
-    return 0
+
+    return { total: fallbackQty, sellable, occupy: null, warehouseCode: null }
 }
 
 /**
@@ -179,6 +230,9 @@ export async function readBackDarazSku(
                 special_price: null,
                 effective_price: null,
                 quantity: null,
+                sellable_quantity: null,
+                occupy_quantity: null,
+                warehouse_code: null,
                 status: null,
                 raw_error: res.data?.message || `Daraz API code ${res.data?.code}`,
             }
@@ -193,7 +247,7 @@ export async function readBackDarazSku(
                         sku.special_price != null && parseFloat(String(sku.special_price)) > 0
                             ? parseFloat(String(sku.special_price))
                             : null
-                    const qty = extractDarazSkuQuantity(sku)
+                    const inv = extractDarazSkuInventory(sku)
                     return {
                         found: true,
                         item_id: prod.item_id ? String(prod.item_id) : null,
@@ -202,7 +256,10 @@ export async function readBackDarazSku(
                         price: Number.isFinite(regularPrice) ? regularPrice : null,
                         special_price: Number.isFinite(specialPrice) ? specialPrice : null,
                         effective_price: specialPrice ?? regularPrice,
-                        quantity: qty,
+                        quantity: inv.total,
+                        sellable_quantity: inv.sellable,
+                        occupy_quantity: inv.occupy,
+                        warehouse_code: inv.warehouseCode,
                         status: String(sku.Status || sku.status || prod.status || 'active'),
                     }
                 }
@@ -217,6 +274,9 @@ export async function readBackDarazSku(
             special_price: null,
             effective_price: null,
             quantity: null,
+            sellable_quantity: null,
+            occupy_quantity: null,
+            warehouse_code: null,
             status: null,
             raw_error: 'SKU not returned by Daraz read-back',
         }
@@ -230,6 +290,9 @@ export async function readBackDarazSku(
             special_price: null,
             effective_price: null,
             quantity: null,
+            sellable_quantity: null,
+            occupy_quantity: null,
+            warehouse_code: null,
             status: null,
             raw_error: err?.response?.data?.message || err?.message || 'Read-back failed',
         }
@@ -559,12 +622,58 @@ export interface UpdateDarazStockInput {
     storeName: string
     sellerSku: string
     quantity: number
+    isStockOut?: boolean
+    reservedOrderQty?: number | null
     productId?: string | null
     actorId: string
     actorName: string
     source: 'erp_ui' | 'api' | 'cron'
     idempotencyKey?: string | null
     reportId?: string | null
+}
+
+async function tryDarazSellableStockUpdate(
+    accessToken: string,
+    opts: {
+        itemId: string | null
+        skuId: string | null
+        sellerSku: string
+        sellableQuantity: number
+        warehouseCode?: string | null
+    }
+): Promise<{ ok: boolean; error?: string }> {
+    try {
+        const idParts: string[] = []
+        if (opts.itemId) idParts.push(`<ItemId>${opts.itemId}</ItemId>`)
+        if (opts.skuId) idParts.push(`<SkuId>${opts.skuId}</SkuId>`)
+        idParts.push(`<SellerSku><![CDATA[${escapeXmlCdata(opts.sellerSku)}]]></SellerSku>`)
+
+        const qtyXml = opts.warehouseCode
+            ? `<MultiWarehouseInventories><MultiWarehouseInventory><WarehouseCode><![CDATA[${escapeXmlCdata(opts.warehouseCode)}]]></WarehouseCode><SellableQuantity>${opts.sellableQuantity}</SellableQuantity></MultiWarehouseInventory></MultiWarehouseInventories>`
+            : `<SellableQuantity>${opts.sellableQuantity}</SellableQuantity>`
+
+        const xmlPayload = `<Request><Product><Skus><Sku>${idParts.join('')}${qtyXml}</Sku></Skus></Product></Request>`
+        const params = buildSignedParams('/product/stock/sellable/update', accessToken, {
+            payload: xmlPayload,
+        })
+        const res = await axios.post(`${API_URL}/product/stock/sellable/update`, null, {
+            params,
+            timeout: 20_000,
+        })
+        if (String(res.data?.code) === '0') {
+            return { ok: true }
+        }
+        const detail = res.data?.detail ? ` ${JSON.stringify(res.data.detail)}` : ''
+        return {
+            ok: false,
+            error: `${res.data?.message || 'Daraz API error ' + res.data?.code}${detail}`,
+        }
+    } catch (err: any) {
+        return {
+            ok: false,
+            error: err?.response?.data?.message || err?.message || 'Sellable stock update failed',
+        }
+    }
 }
 
 export async function updateAndVerifyDarazStock(input: UpdateDarazStockInput) {
@@ -575,14 +684,16 @@ export async function updateAndVerifyDarazStock(input: UpdateDarazStockInput) {
     const cached = await checkActionIdempotency(supabase, idemKey)
     if (cached) return { ...cached, idempotent_replay: true }
 
-    const qty = Math.floor(Number(input.quantity))
-    if (!Number.isFinite(qty) || qty < 0) {
+    const requestedQty = Math.floor(Number(input.quantity))
+    if (!Number.isFinite(requestedQty) || requestedQty < 0) {
         return {
             success: false,
             verified: false,
             error: 'quantity must be a non-negative integer',
         }
     }
+
+    const isStockOut = Boolean(input.isStockOut) || requestedQty === 0
 
     const { data: liveRow } = await supabase
         .from('daraz_live_prices')
@@ -610,7 +721,7 @@ export async function updateAndVerifyDarazStock(input: UpdateDarazStockInput) {
             seller_sku: input.sellerSku,
             product_id: input.productId,
             before: beforeSnapshot,
-            after: { quantity: qty },
+            after: { quantity: requestedQty },
             verified: false,
             success: false,
             error: msg,
@@ -619,28 +730,67 @@ export async function updateAndVerifyDarazStock(input: UpdateDarazStockInput) {
         return { success: false, verified: false, before: beforeSnapshot, error: msg }
     }
 
-    const identifierXml = liveRow?.sku_id
-        ? `<SkuId>${liveRow.sku_id}</SkuId>`
+    // Read current live SKU state from Daraz BEFORE pushing so we always have:
+    //   1) exact SkuId / ItemId / warehouseCode (even if daraz_live_prices cache is stale/empty)
+    //   2) exact live occupy_quantity (Pending/Packed orders reserved on Daraz — Daraz rejects total Quantity < occupy!)
+    const preRead = await readBackDarazSku(accessToken, input.sellerSku)
+    const liveOccupy = preRead.found && preRead.occupy_quantity != null && preRead.occupy_quantity > 0
+        ? preRead.occupy_quantity
+        : 0
+    const erpReserved = input.reservedOrderQty != null && input.reservedOrderQty > 0
+        ? Math.floor(Number(input.reservedOrderQty))
+        : 0
+    const effectiveReserved = Math.max(liveOccupy, erpReserved)
+
+    // When marking Out of Stock, total Quantity must equal reserved Pending/Packed orders so Sellable Stock becomes 0!
+    const qty = isStockOut ? Math.max(requestedQty, effectiveReserved) : requestedQty
+    const resolvedSkuId = preRead.sku_id || liveRow?.sku_id || null
+    const resolvedItemId = preRead.item_id || null
+
+    const identifierXml = resolvedSkuId
+        ? `${resolvedItemId ? `<ItemId>${resolvedItemId}</ItemId>` : ''}<SkuId>${resolvedSkuId}</SkuId><SellerSku><![CDATA[${escapeXmlCdata(preRead.seller_sku || input.sellerSku)}]]></SellerSku>`
         : `<SellerSku><![CDATA[${escapeXmlCdata(input.sellerSku)}]]></SellerSku>`
 
-    const xmlPayload = `<Request><Product><Skus><Sku>${identifierXml}<Quantity>${qty}</Quantity></Sku></Skus></Product></Request>`
-
-    const params = buildSignedParams('/product/price_quantity/update', accessToken, {
-        payload: xmlPayload,
-    })
-
-    let pushError: string | null = null
-    try {
-        const res = await axios.post(`${API_URL}/product/price_quantity/update`, null, {
-            params,
-            timeout: 20_000,
+    const pushPriceQuantity = async (targetTotalQty: number): Promise<string | null> => {
+        const xmlPayload = `<Request><Product><Skus><Sku>${identifierXml}<Quantity>${targetTotalQty}</Quantity></Sku></Skus></Product></Request>`
+        const params = buildSignedParams('/product/price_quantity/update', accessToken, {
+            payload: xmlPayload,
         })
-        if (String(res.data?.code) !== '0') {
-            const detail = res.data?.detail ? ` ${JSON.stringify(res.data.detail)}` : ''
-            pushError = `${res.data?.message || 'Daraz API error ' + res.data?.code}${detail}`
+        try {
+            const res = await axios.post(`${API_URL}/product/price_quantity/update`, null, {
+                params,
+                timeout: 20_000,
+            })
+            if (String(res.data?.code) !== '0') {
+                const detail = res.data?.detail ? ` ${JSON.stringify(res.data.detail)}` : ''
+                return `${res.data?.message || 'Daraz API error ' + res.data?.code}${detail}`
+            }
+            return null
+        } catch (err: any) {
+            return err?.response?.data?.message || err?.message || 'Daraz stock push failed'
         }
-    } catch (err: any) {
-        pushError = err?.response?.data?.message || err?.message || 'Daraz stock push failed'
+    }
+
+    let pushError = await pushPriceQuantity(qty)
+    let usedSellableApi = false
+
+    // If /product/price_quantity/update failed (e.g. Daraz multi-warehouse or allocated stock constraint),
+    // automatically try Daraz's dedicated /product/stock/sellable/update endpoint (SellableQuantity = 0 for Stock Out!)
+    if (pushError) {
+        const targetSellable = isStockOut ? 0 : Math.max(0, qty - effectiveReserved)
+        const sellRes = await tryDarazSellableStockUpdate(accessToken, {
+            itemId: resolvedItemId,
+            skuId: resolvedSkuId,
+            sellerSku: preRead.seller_sku || input.sellerSku,
+            sellableQuantity: targetSellable,
+            warehouseCode: preRead.warehouse_code,
+        })
+        if (sellRes.ok) {
+            pushError = null
+            usedSellableApi = true
+        } else if (sellRes.error) {
+            pushError = `${pushError} | Sellable fallback: ${sellRes.error}`
+        }
     }
 
     if (pushError) {
@@ -654,7 +804,7 @@ export async function updateAndVerifyDarazStock(input: UpdateDarazStockInput) {
             seller_sku: input.sellerSku,
             product_id: input.productId,
             before: beforeSnapshot,
-            after: { quantity: qty },
+            after: { quantity: qty, reserved_order_qty: effectiveReserved },
             verified: false,
             success: false,
             error: pushError,
@@ -663,30 +813,86 @@ export async function updateAndVerifyDarazStock(input: UpdateDarazStockInput) {
         return { success: false, verified: false, before: beforeSnapshot, error: pushError, audit_id: audit.id }
     }
 
-    // Read-back verification from Daraz
-    const readBack = await readBackDarazSku(accessToken, input.sellerSku)
-    const verified = readBack.found && readBack.quantity === qty
+    // Brief pause for Daraz warehouse replication, then read-back verify
+    await new Promise((r) => setTimeout(r, 700))
+    let readBack = await readBackDarazSku(accessToken, input.sellerSku)
+
+    const isReadBackVerified = (rb: DarazSkuReadBack): boolean => {
+        if (!rb.found) return false
+        if (isStockOut) {
+            if (rb.sellable_quantity !== null) return rb.sellable_quantity === 0
+            return rb.quantity === qty
+        }
+        return rb.quantity === qty || (rb.sellable_quantity !== null && rb.sellable_quantity === qty)
+    }
+
+    let verified = isReadBackVerified(readBack)
+
+    // CRITICAL FIX: Sometimes Daraz returns code=0 on /product/price_quantity/update on multi-warehouse SKUs
+    // WITHOUT actually changing sellable stock! If read-back shows it didn't change, immediately retry via /product/stock/sellable/update!
+    if (!verified && !usedSellableApi && readBack.found) {
+        const targetSellable = isStockOut ? 0 : Math.max(0, qty - (readBack.occupy_quantity ?? effectiveReserved))
+        const sellRes = await tryDarazSellableStockUpdate(accessToken, {
+            itemId: readBack.item_id || resolvedItemId,
+            skuId: readBack.sku_id || resolvedSkuId,
+            sellerSku: readBack.seller_sku || input.sellerSku,
+            sellableQuantity: targetSellable,
+            warehouseCode: readBack.warehouse_code || preRead.warehouse_code,
+        })
+        if (sellRes.ok) {
+            usedSellableApi = true
+            await new Promise((r) => setTimeout(r, 700))
+            readBack = await readBackDarazSku(accessToken, input.sellerSku)
+            verified = isReadBackVerified(readBack)
+        }
+    }
+
+    // If Daraz read-back CONFIRMS stock is still NOT out of stock (e.g. still 79 sellable!), do NOT falsely report success!
+    const actualStillNonZeroOnStockOut =
+        isStockOut &&
+        readBack.found &&
+        !verified &&
+        ((readBack.sellable_quantity !== null && readBack.sellable_quantity > 0) ||
+            (readBack.sellable_quantity === null && readBack.quantity !== null && readBack.quantity > effectiveReserved))
+
+    const finalQty = readBack.found && readBack.quantity !== null ? readBack.quantity : qty
+    const finalSellable = readBack.found ? readBack.sellable_quantity : (isStockOut ? 0 : qty)
+    const finalOccupy = readBack.found && readBack.occupy_quantity != null ? readBack.occupy_quantity : effectiveReserved
+
     const verificationNote = verified
-        ? `Verified live on Daraz: stock = ${readBack.quantity}`
-        : readBack.found
-            ? `Daraz returned stock ${readBack.quantity} (expected ${qty}; warehouse cache may lag briefly)`
-            : `Read-back unavailable: ${readBack.raw_error || 'not found'}`
+        ? isStockOut && finalOccupy > 0
+            ? `Verified live on Daraz: Sellable = 0 (Total = ${finalQty}, ${finalOccupy} Pending/Packed reserved)`
+            : `Verified live on Daraz: stock = ${finalQty}`
+        : actualStillNonZeroOnStockOut
+            ? `Daraz did NOT stock out! Live stock is still ${finalQty}${finalSellable !== null ? ` (Sellable: ${finalSellable})` : ''}${finalOccupy > 0 ? `, Reserved: ${finalOccupy}` : ''}`
+            : readBack.found
+                ? `Daraz returned stock ${readBack.quantity} (expected ${qty}; warehouse cache may lag briefly)`
+                : `Read-back unavailable: ${readBack.raw_error || 'not found'}`
 
     const nowIso = new Date().toISOString()
-    await supabase
-        .from('daraz_live_prices')
-        .update({
-            quantity: readBack.found && readBack.quantity !== null ? readBack.quantity : qty,
+    await supabase.from('daraz_live_prices').upsert(
+        {
+            store_id: input.storeId,
+            store_name: input.storeName,
+            seller_sku: input.sellerSku,
+            sku_id: readBack.sku_id || resolvedSkuId || null,
+            price: readBack.price ?? liveRow?.price ?? null,
+            special_price: readBack.special_price ?? liveRow?.special_price ?? null,
+            quantity: finalQty,
             updated_at: nowIso,
-        })
-        .eq('store_id', input.storeId)
-        .ilike('seller_sku', input.sellerSku)
+        },
+        { onConflict: 'store_id,seller_sku' }
+    )
 
     await revalidateDarazAvgPricesCache()
 
+    const succeeded = !actualStillNonZeroOnStockOut
     const afterSnapshot = {
         quantity: qty,
+        reserved_order_qty: finalOccupy,
         verified_live_quantity: readBack.quantity,
+        verified_sellable_quantity: readBack.sellable_quantity,
+        used_sellable_api: usedSellableApi,
     }
 
     const audit = await appendDailyAuditEntry(supabase, {
@@ -702,17 +908,20 @@ export async function updateAndVerifyDarazStock(input: UpdateDarazStockInput) {
         after: afterSnapshot,
         verified,
         verification_note: verificationNote,
-        success: true,
+        success: succeeded,
+        error: succeeded ? null : verificationNote,
         report_id: input.reportId,
     })
 
     const result = {
-        success: true,
+        success: succeeded,
         verified,
         verification_note: verificationNote,
+        error: succeeded ? undefined : verificationNote,
         store_id: input.storeId,
         store_name: input.storeName,
         seller_sku: input.sellerSku,
+        reserved_order_qty: finalOccupy,
         before: beforeSnapshot,
         after: afterSnapshot,
         read_back: readBack,
@@ -720,6 +929,6 @@ export async function updateAndVerifyDarazStock(input: UpdateDarazStockInput) {
         updated_at: nowIso,
     }
 
-    await saveActionIdempotency(supabase, idemKey, result)
+    if (succeeded) await saveActionIdempotency(supabase, idemKey, result)
     return result
 }

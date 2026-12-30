@@ -162,11 +162,16 @@ function ActionConfirmCard({
                     )}
                     <span className="text-xs font-bold text-slate-900 dark:text-zinc-100 truncate">
                         {isStockOut
-                            ? 'Confirm Stock Out (0) on Daraz'
+                            ? 'Confirm Stock Out on Daraz'
                             : isPrice
                                 ? 'Confirm Daraz Price Update'
                                 : 'Confirm Daraz Restock'}
                     </span>
+                    {action.locked_single_sku && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 border border-rose-200">
+                            Loss Order SKU Only
+                        </span>
+                    )}
                 </div>
                 <span
                     className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
@@ -247,7 +252,19 @@ function ActionConfirmCard({
                                                 </a>
                                             )}
                                         </div>
-                                        <div className="text-[10px] font-mono text-slate-400">{t.seller_sku}</div>
+                                        <div className="text-[10px] font-mono text-slate-400">
+                                            {t.seller_sku}
+                                            {!isPrice && t.current_price != null && (
+                                                <span className="ml-1.5 font-sans font-semibold text-slate-500">
+                                                    · Live Rs. {t.current_price}
+                                                </span>
+                                            )}
+                                            {isStockOut && (t.reserved_order_qty || 0) > 0 && (
+                                                <span className="ml-1.5 font-sans font-bold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded">
+                                                    {t.reserved_order_qty} Pending/Packed → Sellable = 0
+                                                </span>
+                                            )}
+                                        </div>
                                     </div>
                                 </label>
 
@@ -350,7 +367,7 @@ function ActionConfirmCard({
                                 }`}
                             >
                                 {busy ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
-                                {isStockOut ? 'Confirm Stock Out (0) & Verify' : 'Confirm & Push to Daraz'}
+                                {isStockOut ? 'Confirm Stock Out & Verify' : 'Confirm & Push to Daraz'}
                             </button>
                         )}
                     </div>

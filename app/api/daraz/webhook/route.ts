@@ -4,6 +4,7 @@ import crypto from 'crypto'
 import { syncSingleDarazOrderAction } from '@/features/sales/actions/daraz-sync-order'
 import { processIncomingMessageAutoReply, generateSessionAiAnalysisAction } from '@/features/chat/actions/chat-actions'
 import { getStoreSyncModesMap, StoreSyncMode } from '@/lib/daraz/store-sync-config'
+import { checkAndAlertSingleLossOrder } from '@/lib/daraz/loss-order-monitor-service'
 
 /** Derive order-sync enabled flag from the modes map (defaults true for existing stores) */
 function isOrderSyncOn(mode: StoreSyncMode | undefined): boolean {
@@ -137,6 +138,23 @@ export async function POST(request: NextRequest) {
             try {
                 const result = await syncSingleDarazOrderAction(String(tradeOrderId), store.id)
                 console.log(`[Webhook] ✅ Order ${tradeOrderId} auto-synced. Status: ${result.newStatus}`)
+
+                // Instant Loss Order Telegram Alert: if this Pending / Packed / Ready to Ship order shows loss (< Rs. 0),
+                // alert ERP Support Telegram immediately in the background without delaying the webhook ACK.
+                const syncedStatusLower = String(result.newStatus || '').trim().toLowerCase()
+                if (['pending', 'packed', 'ready to ship'].includes(syncedStatusLower)) {
+                    after(async () => {
+                        try {
+                            const bgSupabase = await createAdminClient()
+                            const lossRes = await checkAndAlertSingleLossOrder(bgSupabase, String(tradeOrderId))
+                            if (lossRes && lossRes.telegram_sent_count > 0) {
+                                console.log(`[Webhook] 🔴 Sent instant Telegram Loss Order Alert for #${tradeOrderId}`)
+                            }
+                        } catch (lossErr: any) {
+                            console.error(`[Webhook] Loss order alert check failed for #${tradeOrderId}:`, lossErr?.message || lossErr)
+                        }
+                    })
+                }
 
                 // Queue automated chat message if it is a new order (Pending) AND chat_review_enabled is on
                 const isPendingOrder = String(result.newStatus || '').toLowerCase() === 'pending'

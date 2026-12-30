@@ -12,9 +12,11 @@ import {
     matchExactCategoryCommission,
 } from '@/lib/daraz/category-commission-service'
 import {
+    readBackDarazSku,
     updateAndVerifyDarazPrice,
     updateAndVerifyDarazStock,
 } from '@/lib/daraz/daraz-live-updater'
+import { getValidAccessToken } from '@/lib/daraz/client'
 import { resolveGeminiApiKeys } from '@/lib/daraz/ai-generate-service'
 import { REGULAR_PRICE_MARKUP } from '@/lib/daraz/pricing-constants'
 import { roundToFive } from '@/lib/connector-v1/serializer'
@@ -90,6 +92,7 @@ export interface PendingActionTarget {
     new_campaign_price?: number | null
     new_m_campaign_price?: number | null
     new_stock?: number | null
+    reserved_order_qty?: number | null
     daraz_url?: string | null
     new_profit_rs?: number | null
     new_profit_pct?: number | null
@@ -103,6 +106,7 @@ export interface VerificationResultItem {
     verified: boolean
     live_price?: number | null
     live_stock?: number | null
+    reserved_order_qty?: number | null
     daraz_url?: string | null
     note?: string
     error?: string
@@ -119,12 +123,18 @@ export interface PendingSupportAction {
     new_breakeven: number | null
     new_regular_20: number | null
     targets: PendingActionTarget[]
+    selected_target_keys?: string[]
+    locked_single_sku?: boolean
     status: 'pending' | 'applied' | 'cancelled' | 'failed'
     update_erp_cost?: boolean
     loss_alert_id?: string | null
     created_at: string
     applied_at?: string | null
     verification_results?: VerificationResultItem[]
+}
+
+export function getTargetKey(t: { store_id: string; seller_sku: string }): string {
+    return `${t.store_id}|${String(t.seller_sku || '').trim().toLowerCase()}`
 }
 
 export interface SupportChatMessage {
@@ -269,12 +279,12 @@ export async function searchSupportProducts(
     const [listingsRes, liveRes] = await Promise.all([
         supabase
             .from('daraz_listings')
-            .select('product_id, slot, store_id, seller_account, seller_sku, daraz_url, daraz_item_id, daraz_sku_id')
+            .select('product_id, slot, store_id, seller_account, seller_sku, daraz_url, daraz_item_id, daraz_sku_id, price, special_price, status')
             .in('product_id', productIds),
         allSkus.length > 0
             ? supabase
                   .from('daraz_live_prices')
-                  .select('store_id, store_name, seller_sku, price, special_price, quantity, status')
+                  .select('store_id, store_name, seller_sku, sku_id, price, special_price, quantity, updated_at')
                   .in('seller_sku', allSkus)
             : Promise.resolve({ data: [] }),
     ])
@@ -300,10 +310,13 @@ export async function searchSupportProducts(
             const l = listingByProdSlot.get(`${p.id}|${i}`)
             const lpList = liveBySku.get(sku.toLowerCase()) || []
             const lp =
+                (l?.store_id ? lpList.find((x) => x.store_id === l.store_id) : null) ||
                 (acc ? lpList.find((x) => storeNamesRoughMatch(x.store_name, acc)) : null) ||
                 lpList[0] ||
                 null
-            const effectivePrice = lp ? Number(lp.special_price || lp.price || 0) || null : null
+            const effectivePrice =
+                (lp ? Number(lp.special_price || lp.price || 0) || null : null) ??
+                (l ? Number(l.special_price || l.price || 0) || null : null)
             skus.push({
                 slot: i,
                 store_name: lp?.store_name || l?.seller_account || acc || 'Store',
@@ -320,6 +333,279 @@ export async function searchSupportProducts(
             skus,
         }
     })
+}
+
+// ── Fast Single-Product ERP Stock Ledger Calculation (matches stock_ledger_view without full-table timeout!) ─
+
+async function computeSingleProductLedgerStock(supabase: any, productId: string): Promise<number | null> {
+    try {
+        const [
+            openingRes,
+            manualRes,
+            damageRes,
+            damageResolvedRes,
+            purchaseRes,
+            darazRes,
+            mktRes,
+            webRes,
+            storeRes,
+            parentCombosRes,
+        ] = await Promise.all([
+            supabase.from('opening_stocks').select('quantity').eq('product_id', productId),
+            supabase.from('manual_adjustments').select('quantity').eq('product_id', productId),
+            supabase.from('damaged_stocks').select('quantity').eq('product_id', productId).eq('status', 'Damaged'),
+            supabase
+                .from('damage_resolutions')
+                .select('resolved_qty')
+                .eq('product_id', productId)
+                .in('resolution_type', ['Repaired', 'Exchanged']),
+            supabase.from('purchases').select('quantity').eq('product_id', productId),
+            supabase
+                .from('daraz_order_items')
+                .select('quantity, item_status, daraz_orders!inner(order_status)')
+                .eq('product_id', productId),
+            supabase
+                .from('marketplace_order_items')
+                .select('quantity, marketplace_orders!inner(order_status)')
+                .eq('product_id', productId),
+            supabase
+                .from('website_order_items')
+                .select('quantity, website_orders!inner(order_status)')
+                .eq('product_id', productId),
+            supabase.from('store_sales_items').select('qty').eq('product_id', productId),
+            supabase.from('product_combos').select('parent_product_id, quantity').eq('child_product_id', productId),
+        ])
+
+        const sumCol = (rows: any[] | null | undefined, col: string) =>
+            (rows || []).reduce((acc, r) => acc + (Number(r?.[col]) || 0), 0)
+
+        const opening = sumCol(openingRes.data, 'quantity')
+        const manual = sumCol(manualRes.data, 'quantity')
+        const grossDamage = (damageRes.data || []).reduce((acc: number, r: any) => acc + Math.abs(Number(r?.quantity) || 0), 0)
+        const resolvedDamage = sumCol(damageResolvedRes.data, 'resolved_qty')
+        const netDamage = Math.max(0, grossDamage - resolvedDamage)
+        const purchase = sumCol(purchaseRes.data, 'quantity')
+        const storeSales = sumCol(storeRes.data, 'qty')
+
+        const darazSalesStatuses = new Set([
+            'shipped', 'delivered', 'returning to seller', 'returning_to_seller',
+            'shipped_back', 'failed_delivery', 'delivery_failed', 'customer return',
+            'customer_return', 'returned', 'returned delivered', 'returned_delivered',
+            'shipped_back_success', 'customer return delivered', 'customer_return_delivered',
+            'return delivered', 'fail delivered', 'delivery failed',
+        ])
+        const darazReturnStatuses = new Set([
+            'returned delivered', 'returned_delivered', 'shipped_back_success',
+            'customer return delivered', 'customer_return_delivered', 'return delivered',
+            'returned', 'fail delivered', 'delivery failed',
+        ])
+
+        let darazSales = 0
+        let darazReturns = 0
+        for (const r of darazRes.data || []) {
+            const ord = Array.isArray(r.daraz_orders) ? r.daraz_orders[0] : r.daraz_orders
+            const st = String(r.item_status || ord?.order_status || '').trim().toLowerCase()
+            const q = Number(r.quantity) || 0
+            if (darazSalesStatuses.has(st)) darazSales += q
+            if (darazReturnStatuses.has(st)) darazReturns += q
+        }
+
+        const mktSalesStatuses = new Set(['shipped', 'delivered', 'fail delivered', 'delivery failed', 'returning to seller'])
+        const mktReturnStatuses = new Set(['fail delivered', 'delivery failed', 'returning to seller'])
+        let mktSales = 0
+        let mktReturns = 0
+        for (const r of mktRes.data || []) {
+            const ord = Array.isArray(r.marketplace_orders) ? r.marketplace_orders[0] : r.marketplace_orders
+            const st = String(ord?.order_status || '').trim().toLowerCase()
+            const q = Number(r.quantity) || 0
+            if (mktSalesStatuses.has(st)) mktSales += q
+            if (mktReturnStatuses.has(st)) mktReturns += q
+        }
+
+        const webExcluded = new Set([
+            'returned delivered', 'returned_delivered', 'shipped_back_success',
+            'customer return delivered', 'customer_return_delivered', 'return delivered',
+            'returned', 'fail delivered', 'delivery failed', 'cancelled', 'canceled',
+        ])
+        let webOut = 0
+        for (const r of webRes.data || []) {
+            const ord = Array.isArray(r.website_orders) ? r.website_orders[0] : r.website_orders
+            const st = String(ord?.order_status || '').trim().toLowerCase()
+            if (!webExcluded.has(st)) webOut += Number(r.quantity) || 0
+        }
+
+        // Auto-adjust for parent combos using this product as a child component
+        let autoAdjust = 0
+        const parentCombos = parentCombosRes.data || []
+        if (parentCombos.length > 0) {
+            const comboShipped = new Set(['shipped', 'delivered', 'returning to seller', 'returning_to_seller'])
+            const parentIds = parentCombos.map((c: any) => c.parent_product_id).filter(Boolean)
+            const multByParent = new Map<string, number>()
+            for (const c of parentCombos) {
+                multByParent.set(String(c.parent_product_id), (multByParent.get(String(c.parent_product_id)) || 0) + (Number(c.quantity) || 1))
+            }
+            const [cDaraz, cMkt, cWeb, cStore] = await Promise.all([
+                supabase.from('daraz_order_items').select('product_id, quantity, daraz_orders!inner(order_status)').in('product_id', parentIds),
+                supabase.from('marketplace_order_items').select('product_id, quantity, marketplace_orders!inner(order_status)').in('product_id', parentIds),
+                supabase.from('website_order_items').select('product_id, quantity, website_orders!inner(order_status)').in('product_id', parentIds),
+                supabase.from('store_sales_items').select('product_id, qty').in('product_id', parentIds),
+            ])
+            for (const r of cDaraz.data || []) {
+                const ord = Array.isArray(r.daraz_orders) ? r.daraz_orders[0] : r.daraz_orders
+                if (comboShipped.has(String(ord?.order_status || '').trim().toLowerCase())) {
+                    autoAdjust -= (Number(r.quantity) || 0) * (multByParent.get(String(r.product_id)) || 1)
+                }
+            }
+            for (const r of cMkt.data || []) {
+                const ord = Array.isArray(r.marketplace_orders) ? r.marketplace_orders[0] : r.marketplace_orders
+                if (comboShipped.has(String(ord?.order_status || '').trim().toLowerCase())) {
+                    autoAdjust -= (Number(r.quantity) || 0) * (multByParent.get(String(r.product_id)) || 1)
+                }
+            }
+            for (const r of cWeb.data || []) {
+                const ord = Array.isArray(r.website_orders) ? r.website_orders[0] : r.website_orders
+                if (comboShipped.has(String(ord?.order_status || '').trim().toLowerCase())) {
+                    autoAdjust -= (Number(r.quantity) || 0) * (multByParent.get(String(r.product_id)) || 1)
+                }
+            }
+            for (const r of cStore.data || []) {
+                autoAdjust -= (Number(r.qty) || 0) * (multByParent.get(String(r.product_id)) || 1)
+            }
+        }
+
+        return opening + manual + autoAdjust - netDamage + purchase - (darazSales + mktSales + storeSales) + (darazReturns + mktReturns) - webOut
+    } catch {
+        return null
+    }
+}
+
+// ── Pending / Packed Active Order Qty per SKU & Store (same logic as Average Sales Price "Out of Stock") ─
+
+export async function computeActiveReservedOrderQtyBySku(
+    supabase: any,
+    productId: string,
+    skus: string[] = []
+): Promise<{ bySku: Record<string, number>; byStoreId: Record<string, number>; byAccount: Record<string, number> }> {
+    const bySku: Record<string, number> = {}
+    const byStoreId: Record<string, number> = {}
+    const byAccount: Record<string, number> = {}
+    if (!productId && skus.length === 0) return { bySku, byStoreId, byAccount }
+
+    try {
+        const activeStatuses = ['Pending', 'Packed', 'pending', 'packed']
+        const seenItemIds = new Set<string>()
+        const selectCols = 'id, quantity, seller_sku, seller_account, daraz_orders!inner(order_status, store_id, deleted, online_stores(seller_account))'
+        const cleanSkus = Array.from(new Set(skus.map((s) => String(s || '').trim()).filter(Boolean)))
+
+        const accumulate = (rows: any[], multiplier = 1) => {
+            for (const row of rows || []) {
+                if (row.id && seenItemIds.has(row.id)) continue
+                if (row.id) seenItemIds.add(row.id)
+
+                const order = Array.isArray(row.daraz_orders) ? row.daraz_orders[0] : row.daraz_orders
+                if (!order || order.deleted === true) continue
+                const qty = (Number(row.quantity) || 0) * multiplier
+                if (qty <= 0) continue
+
+                if (row.seller_sku) {
+                    const s = String(row.seller_sku).trim().toLowerCase()
+                    if (s) bySku[s] = (bySku[s] || 0) + qty
+                }
+                if (order.store_id) {
+                    const sid = String(order.store_id)
+                    byStoreId[sid] = (byStoreId[sid] || 0) + qty
+                }
+                const storeObj = Array.isArray(order.online_stores) ? order.online_stores[0] : order.online_stores
+                const accRaw = row.seller_account || storeObj?.seller_account || ''
+                if (accRaw) {
+                    const acc = String(accRaw).trim().toLowerCase()
+                    if (acc) byAccount[acc] = (byAccount[acc] || 0) + qty
+                }
+            }
+        }
+
+        const queries: PromiseLike<any>[] = []
+        if (productId) {
+            queries.push(
+                supabase
+                    .from('daraz_order_items')
+                    .select(selectCols)
+                    .eq('product_id', productId)
+                    .in('daraz_orders.order_status', activeStatuses)
+            )
+            queries.push(
+                supabase
+                    .from('product_combos')
+                    .select('parent_product_id, quantity')
+                    .eq('child_product_id', productId)
+            )
+        }
+        if (cleanSkus.length > 0) {
+            queries.push(
+                supabase
+                    .from('daraz_order_items')
+                    .select(selectCols)
+                    .in('seller_sku', cleanSkus)
+                    .in('daraz_orders.order_status', activeStatuses)
+            )
+        }
+
+        const results = await Promise.all(queries)
+        let idx = 0
+        if (productId) {
+            const directRes = results[idx++]
+            const comboRes = results[idx++]
+            accumulate(directRes?.data || [], 1)
+
+            const parentCombos = comboRes?.data || []
+            if (parentCombos.length > 0) {
+                await Promise.all(
+                    parentCombos.map(async (combo: any) => {
+                        const { data: comboItems } = await supabase
+                            .from('daraz_order_items')
+                            .select(selectCols)
+                            .eq('product_id', combo.parent_product_id)
+                            .in('daraz_orders.order_status', activeStatuses)
+                        accumulate(comboItems || [], Number(combo.quantity) || 1)
+                    })
+                )
+            }
+        }
+        if (cleanSkus.length > 0) {
+            const skuRes = results[idx++]
+            accumulate(skuRes?.data || [], 1)
+        }
+    } catch (err) {
+        console.warn('[AiSupport] computeActiveReservedOrderQtyBySku error:', err)
+    }
+
+    return { bySku, byStoreId, byAccount }
+}
+
+function resolveSlotReservedQty(
+    slot: { seller_sku: string; store_id: string; store_name: string },
+    reserved: { bySku: Record<string, number>; byStoreId: Record<string, number>; byAccount: Record<string, number> }
+): number {
+    const skuKey = String(slot.seller_sku || '').trim().toLowerCase()
+    if (skuKey && reserved.bySku[skuKey] !== undefined) return reserved.bySku[skuKey]
+    if (slot.store_id && reserved.byStoreId[slot.store_id] !== undefined) return reserved.byStoreId[slot.store_id]
+    if (slot.store_name) {
+        const storeKey = slot.store_name.trim().toLowerCase()
+        const firstWord = storeKey.split(/\s+/)[0]
+        let sum = 0
+        for (const [accKey, accQty] of Object.entries(reserved.byAccount)) {
+            if (
+                accKey === storeKey ||
+                accKey.includes(storeKey) ||
+                storeKey.includes(accKey) ||
+                (firstWord && accKey.includes(firstWord))
+            ) {
+                sum += accQty
+            }
+        }
+        return sum
+    }
+    return 0
 }
 
 // ── Complete Product 360° Snapshot (fast single-product queries) ────────────
@@ -369,18 +655,18 @@ export async function getProductSnapshot(
         wsRes,
         otherFeesRaw,
         commCache,
-        ledgerRes,
+        ledgerStockVal,
         orderItemsRes,
     ] = await Promise.all([
         supabase.from('online_stores').select('id, seller_account').eq('is_active', true),
         supabase
             .from('daraz_listings')
-            .select('id, slot, store_id, seller_account, seller_sku, daraz_url, daraz_item_id, daraz_sku_id, content_score, category_path')
+            .select('id, slot, store_id, seller_account, seller_sku, daraz_url, daraz_item_id, daraz_sku_id, content_score, category_path, price, special_price, status')
             .eq('product_id', productId),
         rawSkus.length > 0
             ? supabase
                   .from('daraz_live_prices')
-                  .select('store_id, store_name, seller_sku, price, special_price, quantity, status')
+                  .select('store_id, store_name, seller_sku, sku_id, price, special_price, quantity, updated_at')
                   .in('seller_sku', rawSkus)
             : Promise.resolve({ data: [] }),
         supabase.from('daraz_sku_prices').select('*').eq('product_id', productId),
@@ -402,14 +688,8 @@ export async function getProductSnapshot(
         getDarazOtherFees().catch(() => []),
         loadAllCategoryCommissions(supabase).catch(() => []),
         includeSlow
-            ? withTimeout(
-                  Promise.resolve(
-                      supabase.from('stock_ledger_view').select('total_stock').eq('id', productId).maybeSingle()
-                  ),
-                  2500,
-                  { data: null }
-              )
-            : Promise.resolve({ data: null }),
+            ? withTimeout(computeSingleProductLedgerStock(supabase, productId), 3500, null)
+            : Promise.resolve(null),
         includeSlow
             ? withTimeout(
                   Promise.resolve(
@@ -500,6 +780,25 @@ export async function getProductSnapshot(
         liveBySku.get(key)!.push(lp)
     }
 
+    // Case-insensitive fallback if any SKU didn't match exact case in daraz_live_prices
+    const unmatchedSkus = rawSkus.filter((s) => !liveBySku.has(s.toLowerCase()))
+    if (unmatchedSkus.length > 0) {
+        const orExpr = unmatchedSkus
+            .map((s) => `seller_sku.ilike.${s.replace(/[,()]/g, '')}`)
+            .join(',')
+        if (orExpr) {
+            const { data: ciRows } = await supabase
+                .from('daraz_live_prices')
+                .select('store_id, store_name, seller_sku, sku_id, price, special_price, quantity, updated_at')
+                .or(orExpr)
+            for (const lp of ciRows || []) {
+                const key = String(lp.seller_sku || '').trim().toLowerCase()
+                if (!liveBySku.has(key)) liveBySku.set(key, [])
+                liveBySku.get(key)!.push(lp)
+            }
+        }
+    }
+
     const slots: SupportProductSlot[] = []
     let sampleTotalCommPct: number | null = null
 
@@ -527,28 +826,14 @@ export async function getProductSnapshot(
         const store_id = matchedStore?.id || lp?.store_id || l?.store_id || ''
         const store_name = matchedStore?.seller_account || lp?.store_name || l?.seller_account || accName || 'Store'
 
-        const live_mrp = lp?.price != null ? Number(lp.price) : null
-        const live_special = lp?.special_price != null && Number(lp.special_price) > 0 ? Number(lp.special_price) : null
+        const live_mrp =
+            (lp?.price != null ? Number(lp.price) : null) ??
+            (l?.price != null ? Number(l.price) : null)
+        const live_special =
+            (lp?.special_price != null && Number(lp.special_price) > 0 ? Number(lp.special_price) : null) ??
+            (l?.special_price != null && Number(l.special_price) > 0 ? Number(l.special_price) : null)
         const live_price = live_special ?? live_mrp
         const live_stock = lp?.quantity != null ? Number(lp.quantity) : null
-
-        let profit_rs: number | null = null
-        let profit_pct: number | null = null
-        if (live_price && live_price > 0 && purchasing_price > 0) {
-            const pr = calculateExactProductProfit({
-                sellingPrice: live_price,
-                purchasingPrice: purchasing_price,
-                categoryCommissionRate: rawComm,
-                otherFees,
-            })
-            if (pr.profit !== null) {
-                profit_rs = Number(pr.profit.toFixed(2))
-                profit_pct = Number(((pr.profit / purchasing_price) * 100).toFixed(1))
-            }
-            if (pr.breakdown && sampleTotalCommPct === null) {
-                sampleTotalCommPct = Number(pr.breakdown.totalEffectiveFeePercent.toFixed(2))
-            }
-        }
 
         const spRow = skuPricesBySlot.get(slot)
         slots.push({
@@ -559,16 +844,77 @@ export async function getProductSnapshot(
             live_price,
             live_mrp,
             live_stock,
-            live_status: lp?.status || null,
+            live_status: l?.status || null,
             daraz_url: normalizeDarazUrl(l?.daraz_url, l?.daraz_item_id, l?.daraz_sku_id),
             daraz_item_id: l?.daraz_item_id ? String(l.daraz_item_id) : null,
             saved_daraz_price: spRow?.market_price != null ? Number(spRow.market_price) : (avgRow?.market_price != null ? Number(avgRow.market_price) : null),
             saved_campaign_price: spRow?.campaign_price != null ? Number(spRow.campaign_price) : (avgRow?.campaign_price != null ? Number(avgRow.campaign_price) : null),
             saved_m_campaign_price: spRow?.mega_campaign_price != null ? Number(spRow.mega_campaign_price) : (avgRow?.mega_campaign_price != null ? Number(avgRow.mega_campaign_price) : null),
-            profit_rs,
-            profit_pct,
+            profit_rs: null,
+            profit_pct: null,
             content_score: l?.content_score || null,
         })
+    }
+
+    // Best-effort live Daraz API fallback ONLY for slots still missing cached live_price or live_stock
+    const missingLiveSlots = slots.filter((s) => s.store_id && (s.live_price === null || s.live_stock === null))
+    if (missingLiveSlots.length > 0 && missingLiveSlots.length <= 4) {
+        await Promise.all(
+            missingLiveSlots.map(async (s) => {
+                try {
+                    const token = await withTimeout(getValidAccessToken(s.store_id, 'order'), 2000, '')
+                    if (!token) return
+                    const rb = await withTimeout(readBackDarazSku(token, s.seller_sku), 3000, null)
+                    if (rb && rb.found) {
+                        if (rb.effective_price !== null) s.live_price = rb.effective_price
+                        if (rb.price !== null) s.live_mrp = rb.price
+                        if (rb.quantity !== null) s.live_stock = rb.quantity
+                        if (rb.status) s.live_status = rb.status
+                        if (!s.daraz_url && rb.item_id) {
+                            s.daraz_url = normalizeDarazUrl(null, rb.item_id, rb.sku_id)
+                        }
+                        // Backfill cache so subsequent checks are instant
+                        await supabase
+                            .from('daraz_live_prices')
+                            .upsert(
+                                {
+                                    store_id: s.store_id,
+                                    store_name: s.store_name,
+                                    seller_sku: s.seller_sku,
+                                    sku_id: rb.sku_id || null,
+                                    price: rb.price,
+                                    special_price: rb.special_price,
+                                    quantity: rb.quantity ?? 0,
+                                    updated_at: new Date().toISOString(),
+                                },
+                                { onConflict: 'store_id,seller_sku' }
+                            )
+                            .catch(() => {})
+                    }
+                } catch {
+                    // non-fatal
+                }
+            })
+        )
+    }
+
+    // Compute exact profit Rs/% for each slot now that live_price is populated
+    for (const s of slots) {
+        if (s.live_price && s.live_price > 0 && purchasing_price > 0) {
+            const pr = calculateExactProductProfit({
+                sellingPrice: s.live_price,
+                purchasingPrice: purchasing_price,
+                categoryCommissionRate: rawComm,
+                otherFees,
+            })
+            if (pr.profit !== null) {
+                s.profit_rs = Number(pr.profit.toFixed(2))
+                s.profit_pct = Number(((pr.profit / purchasing_price) * 100).toFixed(1))
+            }
+            if (pr.breakdown && sampleTotalCommPct === null) {
+                sampleTotalCommPct = Number(pr.breakdown.totalEffectiveFeePercent.toFixed(2))
+            }
+        }
     }
 
     return {
@@ -584,7 +930,7 @@ export async function getProductSnapshot(
         regular_20_price,
         suggested_campaign_price,
         suggested_m_campaign_price,
-        ledger_stock: ledgerRes?.data?.total_stock != null ? Number(ledgerRes.data.total_stock) : null,
+        ledger_stock: ledgerStockVal !== null && Number.isFinite(ledgerStockVal) ? ledgerStockVal : null,
         sold_30d,
         sold_60d,
         slots,
@@ -660,19 +1006,106 @@ export async function saveSupportHistory(supabase: any, userId: string, messages
 
 // ── Build Confirmation Action Cards ─────────────────────────────────────────
 
+function filterSlotsByStoreAndSku(
+    slots: SupportProductSlot[],
+    storeFilter?: string | null,
+    skuFilter?: string | null
+): SupportProductSlot[] {
+    const active = slots.filter((s) => s.store_id)
+    const cleanSku = String(skuFilter || '').trim().toLowerCase()
+
+    if (cleanSku) {
+        const exactBoth = storeFilter
+            ? active.filter(
+                  (s) =>
+                      s.seller_sku.trim().toLowerCase() === cleanSku &&
+                      storeNamesRoughMatch(s.store_name, storeFilter)
+              )
+            : []
+        if (exactBoth.length > 0) return exactBoth
+
+        const exactSku = active.filter((s) => s.seller_sku.trim().toLowerCase() === cleanSku)
+        if (exactSku.length > 0) return exactSku
+    }
+
+    if (storeFilter) {
+        const byStore = active.filter((s) => storeNamesRoughMatch(s.store_name, storeFilter))
+        if (byStore.length > 0) return byStore
+    }
+
+    return active
+}
+
+export async function togglePendingActionTarget(
+    supabase: any,
+    actionId: string,
+    mode: { targetIndex?: number; selectAll?: boolean; onlyIndex?: number }
+): Promise<PendingSupportAction | null> {
+    const map = await loadPendingActionsMap(supabase)
+    const action = map[actionId]
+    if (!action || action.status !== 'pending') return action || null
+
+    const allKeys = action.targets.map((t) => getTargetKey(t))
+    let current = Array.isArray(action.selected_target_keys)
+        ? action.selected_target_keys.filter((k) => allKeys.includes(k))
+        : [...allKeys]
+
+    if (mode.selectAll) {
+        current = [...allKeys]
+    } else if (mode.onlyIndex !== undefined && action.targets[mode.onlyIndex]) {
+        current = [getTargetKey(action.targets[mode.onlyIndex])]
+    } else if (mode.targetIndex !== undefined && action.targets[mode.targetIndex]) {
+        const k = getTargetKey(action.targets[mode.targetIndex])
+        if (current.includes(k)) {
+            current = current.filter((x) => x !== k)
+        } else {
+            current = [...current, k]
+        }
+    }
+
+    action.selected_target_keys = current
+    map[actionId] = action
+    await savePendingActionsMap(supabase, map)
+    return action
+}
+
 export async function buildStockAction(
     supabase: any,
     snap: ProductSnapshot,
     qty: number,
     storeFilter?: string | null,
-    lossAlertId?: string | null
+    lossAlertId?: string | null,
+    skuFilter?: string | null
 ): Promise<PendingSupportAction> {
     const type: 'stock_out' | 'restock' = qty === 0 ? 'stock_out' : 'restock'
-    let matchedSlots = snap.slots.filter((s) => s.store_id)
-    if (storeFilter) {
-        const filtered = matchedSlots.filter((s) => storeNamesRoughMatch(s.store_name, storeFilter))
-        if (filtered.length > 0) matchedSlots = filtered
-    }
+    const matchedSlots = filterSlotsByStoreAndSku(snap.slots, storeFilter, skuFilter)
+
+    // When marking Out of Stock, calculate Pending + Packed active order qty per SKU/store
+    // (same logic as Average Sales Price "Out of Stock (Zero All)" — Daraz rejects total stock < pending+packed qty!)
+    const reserved =
+        type === 'stock_out' && matchedSlots.length > 0
+            ? await computeActiveReservedOrderQtyBySku(
+                  supabase,
+                  snap.product_id,
+                  matchedSlots.map((s) => s.seller_sku)
+              )
+            : { bySku: {}, byStoreId: {}, byAccount: {} }
+
+    const targets: PendingActionTarget[] = matchedSlots.map((s) => {
+        const reservedQty = type === 'stock_out' ? resolveSlotReservedQty(s, reserved) : 0
+        return {
+            store_id: s.store_id,
+            store_name: s.store_name,
+            seller_sku: s.seller_sku,
+            slot: s.slot,
+            current_price: s.live_price,
+            current_stock: s.live_stock,
+            new_stock: type === 'stock_out' ? reservedQty : qty,
+            reserved_order_qty: type === 'stock_out' ? reservedQty : null,
+            daraz_url: s.daraz_url,
+        }
+    })
+
     return createPendingAction(supabase, {
         type,
         product_id: snap.product_id,
@@ -683,23 +1116,22 @@ export async function buildStockAction(
         new_breakeven: null,
         new_regular_20: null,
         loss_alert_id: lossAlertId || null,
-        targets: matchedSlots.map((s) => ({
-            store_id: s.store_id,
-            store_name: s.store_name,
-            seller_sku: s.seller_sku,
-            slot: s.slot,
-            current_price: s.live_price,
-            current_stock: s.live_stock,
-            new_stock: qty,
-            daraz_url: s.daraz_url,
-        })),
+        locked_single_sku: Boolean(lossAlertId && skuFilter),
+        selected_target_keys: targets.map((t) => getTargetKey(t)),
+        targets,
     })
 }
 
 export async function buildPriceAction(
     supabase: any,
     snap: ProductSnapshot,
-    opts: { newCost?: number | null; explicitSellingPrice?: number | null; storeFilter?: string | null; lossAlertId?: string | null }
+    opts: {
+        newCost?: number | null
+        explicitSellingPrice?: number | null
+        storeFilter?: string | null
+        skuFilter?: string | null
+        lossAlertId?: string | null
+    }
 ): Promise<PendingSupportAction> {
     const otherFeesRaw = await getDarazOtherFees().catch(() => [])
     const otherFees: OtherFeeItem[] = otherFeesRaw && otherFeesRaw.length > 0 ? otherFeesRaw : DEFAULT_OTHER_FEES
@@ -734,11 +1166,21 @@ export async function buildPriceAction(
     const newProfitPct =
         newProfitRs !== null && effectiveCost > 0 ? Number(((newProfitRs / effectiveCost) * 100).toFixed(1)) : null
 
-    let matchedSlots = snap.slots.filter((s) => s.store_id)
-    if (opts.storeFilter) {
-        const filtered = matchedSlots.filter((s) => storeNamesRoughMatch(s.store_name, opts.storeFilter))
-        if (filtered.length > 0) matchedSlots = filtered
-    }
+    const matchedSlots = filterSlotsByStoreAndSku(snap.slots, opts.storeFilter, opts.skuFilter)
+    const targets: PendingActionTarget[] = matchedSlots.map((s) => ({
+        store_id: s.store_id,
+        store_name: s.store_name,
+        seller_sku: s.seller_sku,
+        slot: s.slot,
+        current_price: s.live_price,
+        current_stock: s.live_stock,
+        new_price: targetDarazPrice || null,
+        new_campaign_price: targetCampaign,
+        new_m_campaign_price: targetMCampaign,
+        daraz_url: s.daraz_url,
+        new_profit_rs: newProfitRs,
+        new_profit_pct: newProfitPct,
+    }))
 
     return createPendingAction(supabase, {
         type: 'price_update',
@@ -750,20 +1192,9 @@ export async function buildPriceAction(
         new_breakeven: newBreakeven || null,
         new_regular_20: newRegular20 || null,
         loss_alert_id: opts.lossAlertId || null,
-        targets: matchedSlots.map((s) => ({
-            store_id: s.store_id,
-            store_name: s.store_name,
-            seller_sku: s.seller_sku,
-            slot: s.slot,
-            current_price: s.live_price,
-            current_stock: s.live_stock,
-            new_price: targetDarazPrice || null,
-            new_campaign_price: targetCampaign,
-            new_m_campaign_price: targetMCampaign,
-            daraz_url: s.daraz_url,
-            new_profit_rs: newProfitRs,
-            new_profit_pct: newProfitPct,
-        })),
+        locked_single_sku: Boolean(opts.lossAlertId && opts.skuFilter),
+        selected_target_keys: targets.map((t) => getTargetKey(t)),
+        targets,
     })
 }
 
@@ -779,6 +1210,7 @@ export async function executeSupportAction(
         cancel?: boolean
         updateErpCost?: boolean
         selectedStoreIds?: string[]
+        selectedTargetKeys?: string[]
         overrides?: Record<string, { price?: number; stock?: number }> // keyed by store_id|sku
     }
 ): Promise<{
@@ -843,9 +1275,17 @@ export async function executeSupportAction(
     }
 
     const targets =
-        opts.selectedStoreIds && opts.selectedStoreIds.length > 0
-            ? action.targets.filter((t) => opts.selectedStoreIds!.includes(t.store_id))
-            : action.targets
+        opts.selectedTargetKeys && opts.selectedTargetKeys.length > 0
+            ? action.targets.filter((t) => opts.selectedTargetKeys!.includes(getTargetKey(t)))
+            : opts.selectedStoreIds && opts.selectedStoreIds.length > 0
+                ? action.targets.filter((t) => opts.selectedStoreIds!.includes(t.store_id))
+                : Array.isArray(action.selected_target_keys)
+                    ? action.targets.filter((t) => action.selected_target_keys!.includes(getTargetKey(t)))
+                    : action.targets
+
+    if (targets.length === 0) {
+        throw new Error('Select at least 1 store/SKU before confirming.')
+    }
 
     const results: VerificationResultItem[] = []
     for (const t of targets) {
@@ -859,6 +1299,8 @@ export async function executeSupportAction(
                 storeName: t.store_name,
                 sellerSku: t.seller_sku,
                 quantity: qty,
+                isStockOut: action.type === 'stock_out',
+                reservedOrderQty: t.reserved_order_qty ?? null,
                 productId: action.product_id,
                 actorId: opts.actorId,
                 actorName: opts.actorName,
@@ -874,6 +1316,7 @@ export async function executeSupportAction(
                 verified: Boolean(res.verified),
                 live_stock: res.read_back?.quantity ?? (res.success ? qty : t.current_stock),
                 live_price: res.read_back?.effective_price ?? t.current_price,
+                reserved_order_qty: res.reserved_order_qty ?? t.reserved_order_qty ?? null,
                 daraz_url: t.daraz_url,
                 note: res.verification_note || (res.verified ? `Verified on Daraz: Stock = ${qty}` : 'Updated on Daraz'),
                 error: res.error || undefined,
@@ -964,7 +1407,7 @@ Valid intents:
 - "stock_out": user wants to mark a product out of stock (quantity 0) on Daraz
 - "restock": user wants to set a specific Daraz stock quantity (put quantity in number_value)
 - "price_increase": user says a product's purchase/wholesale cost increased or wants a new 20% selling price based on a new cost (put new cost in number_value if mentioned)
-- "set_price": user explicitly gives a new Daraz selling price to set (put new selling price in number_value)
+- "set_price": user explicitly gives a new Daraz selling price to set, increase to, OR decrease/reduce/lower to (put new selling price in number_value)
 - "dead_stock": user asks about dead stock / unsold inventory
 - "loss_orders": user asks about orders in loss / negative profit orders in sales entry
 - "summary": user asks for today's analysis summary / health report / overview
@@ -1036,6 +1479,9 @@ function parseDirectCommand(raw: string): { cmd: string; rest: string } | null {
         checkproduct: 'check_product',
         product: 'check_product',
         check: 'check_product',
+        analysis: 'check_product',
+        analyze: 'check_product',
+        analyse: 'check_product',
         checkstock: 'check_stock',
         stock: 'check_stock',
         stockout: 'stock_out',
@@ -1044,6 +1490,8 @@ function parseDirectCommand(raw: string): { cmd: string; rest: string } | null {
         stockin: 'restock',
         priceincrease: 'price_increase',
         price: 'price_increase',
+        pricedecrease: 'set_price',
+        decreaseprice: 'set_price',
         setprice: 'set_price',
         deadstock: 'dead_stock',
         lowstock: 'low_stock',
@@ -1060,7 +1508,7 @@ function parseDirectCommand(raw: string): { cmd: string; rest: string } | null {
     if (!map[word]) return null
     // Require leading slash OR exact command keyword (don't swallow sentences starting with "check ...")
     const hasSlash = t.startsWith('/')
-    if (!hasSlash && ['check', 'stock', 'price', 'product', 'start', 'loss'].includes(word)) return null
+    if (!hasSlash && ['check', 'stock', 'price', 'product', 'start', 'loss', 'analysis', 'analyze', 'analyse'].includes(word)) return null
     return { cmd: map[word], rest: (m[2] || '').trim() }
 }
 
@@ -1421,8 +1869,9 @@ export async function handleSupportMessage(
             })
         }
         const action = await buildStockAction(supabase, snap, 0, intent.store_filter)
+        const hasReserved = action.targets.some((t) => (t.reserved_order_qty || 0) > 0)
         return reply({
-            text: `⚠️ Ready to mark **${snap.product_name}** as **Out of Stock (0)** on **${action.targets.length} store(s)**. Please review and tap **Confirm** to push & verify live on Daraz:`,
+            text: `⚠️ Ready to mark **${snap.product_name}** as **Out of Stock** on **${action.targets.length} store(s)**${hasReserved ? ' (automatically reserving Pending/Packed order qty so Daraz accepts sellable = 0)' : ''}. Select store(s) and tap **Confirm** to push & verify live on Daraz:`,
             pending_action: action,
         })
     }
