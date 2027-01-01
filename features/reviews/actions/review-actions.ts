@@ -1,6 +1,7 @@
 'use server'
 
 import { createAdminClient } from '@/lib/supabase/server'
+import { getValidAccessToken } from '@/lib/daraz/client'
 import { revalidatePath } from 'next/cache'
 import crypto from 'crypto'
 import axios from 'axios'
@@ -35,7 +36,7 @@ function signRequest(apiName: string, params: Record<string, unknown>, appSecret
     return crypto.createHmac('sha256', appSecret).update(str).digest('hex').toUpperCase()
 }
 
-// 1. Get Store Tokens & App Config (using order app keys)
+// 1. Get Store Tokens & App Config (using order app keys, with automatic token refresh)
 async function getStoreTokenAndSecret(storeId: string) {
     const appKey = process.env.NEXT_PUBLIC_DARAZ_APP_KEY?.trim()
     const appSecret = process.env.DARAZ_APP_SECRET?.trim()
@@ -44,19 +45,25 @@ async function getStoreTokenAndSecret(storeId: string) {
         throw new Error('Daraz API keys configuration missing on server env')
     }
 
-    const supabase = await createAdminClient()
-    const { data: tokenData, error } = await supabase
-        .from('daraz_api_tokens')
-        .select('*')
-        .eq('store_id', storeId)
-        .eq('app_type', 'order')
-        .maybeSingle()
+    let accessToken: string | null = null
+    try {
+        accessToken = await getValidAccessToken(storeId, 'order')
+    } catch {
+        const supabase = await createAdminClient()
+        const { data: tokenData } = await supabase
+            .from('daraz_api_tokens')
+            .select('access_token')
+            .eq('store_id', storeId)
+            .eq('app_type', 'order')
+            .maybeSingle()
+        accessToken = tokenData?.access_token || null
+    }
 
-    if (error || !tokenData) {
+    if (!accessToken) {
         throw new Error(`No active order connection or token found for store: ${storeId}. Please connect your Daraz account.`)
     }
 
-    return { appKey, appSecret, accessToken: tokenData.access_token }
+    return { appKey, appSecret, accessToken }
 }
 
 // 2. Retrieve Review Settings
@@ -357,7 +364,11 @@ export async function bulkReplyToReviews(storeId: string, reviewIds: string[], r
 }
 
 // 6. Sync Reviews from Daraz API for all active products
-export async function syncDarazReviews(storeId: string, daysLookback: number = 14) {
+export async function syncDarazReviews(
+    storeId: string,
+    daysLookback: number = 14,
+    opts?: { batchSize?: number; delayMs?: number }
+) {
     try {
         const { appKey, appSecret, accessToken } = await getStoreTokenAndSecret(storeId)
         const supabase = await createAdminClient()
@@ -430,7 +441,9 @@ export async function syncDarazReviews(storeId: string, daysLookback: number = 1
                 .from('daraz_orders')
                 .select('items_detail')
                 .eq('store_id', storeId)
-                .gte('order_date', ninetyDaysAgo.toISOString().split('T')[0])
+                .gte('created_at', ninetyDaysAgo.toISOString())
+                .order('created_at', { ascending: false })
+                .limit(600)
 
             for (const order of recentOrders || []) {
                 for (const item of order.items_detail || []) {
@@ -474,8 +487,8 @@ export async function syncDarazReviews(storeId: string, daysLookback: number = 1
             chunks.push({ start: Math.floor(chunkStart), end: Math.floor(chunkEnd) })
         }
 
-        const batchSize = 5  // Max 5 concurrent requests to avoid rate limiting
-        const delayMs = 800  // Delay in milliseconds between batches
+        const batchSize = Math.max(1, Math.min(opts?.batchSize ?? 5, 8))  // Max 5-8 concurrent requests to avoid rate limiting
+        const delayMs = Math.max(150, opts?.delayMs ?? 450)  // Delay in milliseconds between batches
         
         for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
             const chunk = chunks[chunkIdx]
@@ -484,7 +497,7 @@ export async function syncDarazReviews(storeId: string, daysLookback: number = 1
             for (let i = 0; i < activeProductIds.length; i += batchSize) {
                 const batch = activeProductIds.slice(i, i + batchSize)
                 await Promise.all(batch.map(async (itemId) => {
-                    try {
+                    const callHistory = async () => {
                         const params: Record<string, unknown> = {
                             app_key: appKey,
                             access_token: accessToken,
@@ -496,11 +509,18 @@ export async function syncDarazReviews(storeId: string, daysLookback: number = 1
                             page_size: 50,
                             current: 1
                         }
-
                         const apiPath = '/review/seller/history/list'
                         params.sign = signRequest(apiPath, params, appSecret)
+                        return axios.get(`${API_URL}${apiPath}`, { params, timeout: 10000 })
+                    }
 
-                        const response = await axios.get(`${API_URL}${apiPath}`, { params, timeout: 10000 })
+                    try {
+                        let response = await callHistory()
+                        const firstMsg = String(response.data?.message || response.data?.msg || '').toLowerCase()
+                        if (response.data?.code !== '0' && response.data?.code !== 0 && (firstMsg.includes('frequency') || firstMsg.includes('limit'))) {
+                            await new Promise(r => setTimeout(r, 1200))
+                            response = await callHistory()
+                        }
 
                         if (response.data.code === "0" || response.data.code === 0) {
                             const idList = response.data.data?.id_list || []
@@ -651,7 +671,11 @@ export async function syncDarazReviews(storeId: string, daysLookback: number = 1
             }
         }
 
-        revalidatePath('/dashboard/chat-ai/reviews')
+        try {
+            revalidatePath('/dashboard/chat-ai/reviews')
+        } catch {
+            // Safe to ignore inside background cron / after() context
+        }
         return { success: true, count: reviewsSyncedCount }
     } catch (err: any) {
         console.error(`[ReviewSync] Review sync process failed for store ${storeId}:`, err.message)

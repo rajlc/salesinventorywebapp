@@ -105,6 +105,7 @@ export async function POST(
                 productName: effectiveName,
                 price: toNumberOrNull(existing.special_price) ?? toNumberOrNull(existing.price) ?? 500,
                 imageUrl: images[0] || null,
+                imageUrls: images,
                 storeNames,
                 categoryPath: existing.category_path || 'General',
                 model: configuredModel,

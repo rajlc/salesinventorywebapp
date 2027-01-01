@@ -281,6 +281,7 @@ export async function GET(request: NextRequest) {
                     productName: effectiveName,
                     price: claimed.price || 500,
                     imageUrl: images[0] || null,
+                    imageUrls: images,
                     storeNames: storeNames.length > 0 ? storeNames : ['Default Store'],
                     categoryPath: claimed.category_path || 'General',
                 })

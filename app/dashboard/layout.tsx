@@ -506,7 +506,8 @@ function DashboardLayout({
                         pathname === '/dashboard/sales/daraz/dashboard' ||
                         pathname?.startsWith('/dashboard/sales/daraz/profit-tracker') ||
                         pathname === '/dashboard/inventory/daraz-product-management' ||
-                        pathname === '/dashboard/daraz-analysis/master-products'
+                        pathname === '/dashboard/daraz-analysis/master-products' ||
+                        pathname === '/dashboard/daraz-analysis/daily-summary'
                             ? 'p-0 h-full'
                             : pathname === '/dashboard'
                             ? 'px-3 py-3 md:px-5 md:py-4'

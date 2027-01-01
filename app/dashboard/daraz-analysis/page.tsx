@@ -2,12 +2,21 @@
 
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { BarChart2, Bot, BrainCircuit, Layers, Menu, Sparkles, TrendingUp } from 'lucide-react'
+import { BarChart2, Bot, BrainCircuit, CalendarCheck2, Layers, Menu, Sparkles, TrendingUp } from 'lucide-react'
 import { Card } from '@/components/ui-shim'
 import { useDashboard } from '../context'
 import { usePermissions } from '@/lib/permissions/PermissionContext'
 
 const ALL_DARAZ_ANALYSIS_MODULES = [
+    {
+        name: 'Daily Business Summary',
+        description: 'Live daily report of Daraz orders, returns, new listings, Buy/Sell purchases, delivered profit & 9 PM Telegram report.',
+        icon: CalendarCheck2,
+        href: '/dashboard/daraz-analysis/daily-summary',
+        color: 'bg-gradient-to-br from-blue-600 to-cyan-500',
+        check: (hasPermission: (m: string, s?: string) => boolean) =>
+            hasPermission('Daraz Listing') || hasPermission('Daraz', 'Average Sales Price') || hasPermission('Daraz', 'Profit Tracker'),
+    },
     {
         name: 'AI Product Analysis',
         description: 'AI health report: stock, product content, price variance, dead stock, with saved history and push to Daraz.',

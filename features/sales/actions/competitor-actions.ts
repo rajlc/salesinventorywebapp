@@ -157,6 +157,7 @@ export async function extractDarazCompetitorInfo(url: string): Promise<ExtractRe
     }
 
     // 2. Server HTML Scraper (Required if price or sales count missing from URL params)
+    let cachedHtml: string | null = null
     if (!extractedPrice || extractedSold === 0 || !extractedTitle) {
         try {
             const response = await axios.get(cleanUrl, {
@@ -169,6 +170,7 @@ export async function extractDarazCompetitorInfo(url: string): Promise<ExtractRe
             })
 
             const html = response.data
+            if (typeof html === 'string') cachedHtml = html
 
             // Price Extraction Hierarchy:
             if (!extractedPrice && typeof html === 'string') {
@@ -243,14 +245,17 @@ export async function extractDarazCompetitorInfo(url: string): Promise<ExtractRe
     // 3. Multi-variation price range calculation (e.g. "Rs 371 / Rs 449")
     let extractedPriceDisplay: string | null = null
     try {
-        const resHtml = await axios.get(cleanUrl, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-            },
-            timeout: 8000
-        })
-        const html = resHtml.data
+        let html: string | null = cachedHtml
+        if (!html) {
+            const resHtml = await axios.get(cleanUrl, {
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+                },
+                timeout: 8000
+            })
+            html = typeof resHtml.data === 'string' ? resHtml.data : null
+        }
         if (typeof html === 'string') {
             const moduleDataMatch = html.match(/var\s+__moduleData__\s*=\s*(\{[\s\S]*?\});/i) ||
                                     html.match(/window\.__moduleData__\s*=\s*(\{[\s\S]*?\});/i)
@@ -526,18 +531,24 @@ export async function getCompetitorDataForProducts(productIds?: string[]): Promi
 /**
  * Background / Manual sync action to refresh all active competitor listings in fast parallel batches.
  */
-export async function syncAllCompetitorsCron() {
-    const supabase = await createClient()
+export async function syncAllCompetitorsCron(opts?: { useAdminClient?: boolean }) {
+    const supabase = opts?.useAdminClient ? await createAdminClient() : await createClient()
 
     const { data: competitors, error } = await supabase
         .from('daraz_competitor_products')
         .select('*')
 
-    if (error || !competitors || competitors.length === 0) {
-        return { success: true, count: 0 }
+    if (error) {
+        console.error('[syncAllCompetitorsCron] fetch error:', error.message)
+        return { success: false, count: 0, total: 0, failed: 0, error: error.message }
+    }
+
+    if (!competitors || competitors.length === 0) {
+        return { success: true, count: 0, total: 0, failed: 0 }
     }
 
     let updatedCount = 0
+    let failedCount = 0
     const now = new Date().toISOString()
     const BATCH_SIZE = 5
 
@@ -547,58 +558,70 @@ export async function syncAllCompetitorsCron() {
         await Promise.all(batch.map(async (comp) => {
             if (!comp.competitor_url) return
 
-            const extracted = await extractDarazCompetitorInfo(comp.competitor_url)
-            if (!extracted.success) return
-
-            const newPrice = extracted.price ?? comp.current_price ?? 0
-            const newSold = extracted.total_sold || comp.total_sold || 0
-            const newReviews = extracted.review_count || comp.review_count || 0
-
-            let previousPrice = comp.previous_price
-            let priceChangedAt = comp.price_changed_at
-
-            if (comp.current_price && newPrice > 0 && Math.abs(comp.current_price - newPrice) >= 1) {
-                const pctDiff = Math.abs(comp.current_price - newPrice) / comp.current_price
-                if (pctDiff < 0.20) {
-                    previousPrice = comp.current_price
-                    priceChangedAt = now
-                } else {
-                    previousPrice = null
-                    priceChangedAt = null
+            try {
+                const extracted = await extractDarazCompetitorInfo(comp.competitor_url)
+                if (!extracted.success) {
+                    failedCount++
+                    return
                 }
-            }
 
-            await supabase
-                .from('daraz_competitor_products')
-                .update({
-                    current_price: newPrice,
-                    price_display: extracted.price_display || (newPrice > 0 ? `Rs ${newPrice.toLocaleString()}` : null),
-                    previous_price: previousPrice,
-                    price_changed_at: priceChangedAt,
-                    total_sold: newSold,
-                    review_count: newReviews,
-                    updated_at: now
-                })
-                .eq('id', comp.id)
+                const newPrice = extracted.price ?? comp.current_price ?? 0
+                const newSold = extracted.total_sold || comp.total_sold || 0
+                const newReviews = extracted.review_count || comp.review_count || 0
 
-            if (newPrice > 0) {
+                let previousPrice = comp.previous_price
+                let priceChangedAt = comp.price_changed_at
+
+                if (comp.current_price && newPrice > 0 && Math.abs(comp.current_price - newPrice) >= 1) {
+                    const pctDiff = Math.abs(comp.current_price - newPrice) / comp.current_price
+                    if (pctDiff < 0.20) {
+                        previousPrice = comp.current_price
+                        priceChangedAt = now
+                    } else {
+                        previousPrice = null
+                        priceChangedAt = null
+                    }
+                }
+
                 await supabase
-                    .from('daraz_competitor_snapshots')
-                    .insert([{
-                        competitor_id: comp.id,
-                        product_id: comp.product_id,
-                        competitor_index: comp.competitor_index,
-                        price: newPrice,
+                    .from('daraz_competitor_products')
+                    .update({
+                        current_price: newPrice,
+                        price_display: extracted.price_display || (newPrice > 0 ? `Rs ${newPrice.toLocaleString()}` : null),
+                        previous_price: previousPrice,
+                        price_changed_at: priceChangedAt,
                         total_sold: newSold,
                         review_count: newReviews,
-                        created_at: now
-                    }])
-            }
+                        updated_at: now
+                    })
+                    .eq('id', comp.id)
 
-            updatedCount++
+                if (newPrice > 0) {
+                    await supabase
+                        .from('daraz_competitor_snapshots')
+                        .insert([{
+                            competitor_id: comp.id,
+                            product_id: comp.product_id,
+                            competitor_index: comp.competitor_index,
+                            price: newPrice,
+                            total_sold: newSold,
+                            review_count: newReviews,
+                            created_at: now
+                        }])
+                }
+
+                updatedCount++
+            } catch (compErr: any) {
+                failedCount++
+                console.warn(`[syncAllCompetitorsCron] Failed for competitor ${comp.id}:`, compErr?.message)
+            }
         }))
     }
 
-    revalidatePath('/dashboard/sales/daraz/average-sales-price')
-    return { success: true, count: updatedCount }
+    try {
+        revalidatePath('/dashboard/sales/daraz/average-sales-price')
+    } catch {
+        // Safe to ignore when called inside after() / background cron context
+    }
+    return { success: true, total: competitors.length, count: updatedCount, failed: failedCount }
 }

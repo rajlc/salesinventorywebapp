@@ -19,6 +19,11 @@ import {
     resolveLossOrderAlert,
 } from '@/lib/daraz/loss-order-monitor-service'
 import {
+    findPurchasePriceAlert,
+    formatPurchasePriceAlertTelegramText,
+    resolvePurchasePriceAlert,
+} from '@/lib/daraz/purchase-price-alert-service'
+import {
     appendTelegramCommandAudit,
     markTelegramUpdateAckedInternal,
     recordAndDedupeTelegramUpdate,
@@ -1097,6 +1102,7 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
             data.startsWith('ask:') ||
             (data.startsWith('act:') && !data.startsWith('act:cp:')) ||
             (data.startsWith('lo:') && !data.startsWith('lo:cp:')) ||
+            (data.startsWith('pp:') && !data.startsWith('pp:cp:')) ||
             (data.startsWith('pk:') && !data.startsWith('pk:cp:') && !data.startsWith('pk:cs:'))
 
         if (isWriteCallback && !canConfirmOrWrite(fromId)) {
@@ -1179,6 +1185,99 @@ export async function processTelegramUpdate(supabase: any, update: any, settings
                         inline_keyboard: [[{ text: '📋 Open Menu', callback_data: 'mn:new' }]],
                     },
                 })
+            }
+            return
+        }
+
+        // Purchase Price Increase Alert interactive buttons: pp:pr|so|sk|cp:<shortId>
+        if (data.startsWith('pp:')) {
+            const [, kind, shortId] = data.split(':')
+            const alert = await findPurchasePriceAlert(supabase, shortId)
+            if (!alert) {
+                await sendTelegramSafe(token, {
+                    chat_id: chatId,
+                    text: '⚠️ This purchase price alert has expired or was already cleaned up.',
+                })
+                return
+            }
+
+            if (kind === 'sk') {
+                await resolvePurchasePriceAlert(supabase, shortId, {
+                    status: 'skipped',
+                    actorName: `${actorName} (Telegram)`,
+                    note: 'Skipped from Telegram alert',
+                })
+                const updatedText = formatPurchasePriceAlertTelegramText(
+                    alert,
+                    `⏭️ <b>Skipped</b> by ${escHtml(actorName)}`
+                )
+                if (messageId) {
+                    await callTelegramApi(token, 'editMessageText', {
+                        chat_id: chatId,
+                        message_id: messageId,
+                        text: updatedText,
+                        parse_mode: 'HTML',
+                        disable_web_page_preview: true,
+                    }).catch(() => {})
+                } else {
+                    await sendTelegramSafe(token, {
+                        chat_id: chatId,
+                        text: `⏭️ Purchase price alert for <b>${escHtml(alert.product_name)}</b> marked as <b>Skipped</b>.`,
+                        parse_mode: 'HTML',
+                    })
+                }
+                return
+            }
+
+            if (kind === 'cp') {
+                const replyMsg = await handleSupportMessage(supabase, {
+                    message: `/checkproduct #${alert.product_id}`,
+                    productId: alert.product_id,
+                })
+                await sendSupportReplyToTelegram(token, settings.bot_username, chatId, replyMsg, cqIsGroup)
+                return
+            }
+
+            const snap = await getProductSnapshot(supabase, alert.product_id, {
+                includeLedgerAndSales: false,
+            })
+            if (!snap || snap.slots.filter((s) => s.store_id).length === 0) {
+                await sendTelegramSafe(token, {
+                    chat_id: chatId,
+                    text: `⚠️ <b>${escHtml(alert.product_name)}</b> has no active Daraz store SKU linked.`,
+                    parse_mode: 'HTML',
+                })
+                return
+            }
+
+            if (kind === 'so') {
+                // Multi-SKU picker + reserved-order-safe Stock Out confirmation
+                const pendingAction = await buildStockAction(supabase, snap, 0)
+                await sendTelegramSafe(token, {
+                    chat_id: chatId,
+                    text: formatActionConfirmText(pendingAction),
+                    parse_mode: 'HTML',
+                    reply_markup: formatActionInlineKeyboard(pendingAction),
+                })
+                return
+            }
+
+            if (kind === 'pr') {
+                // Multi-SKU picker + new 20% target price based on the NEW purchase cost
+                const pendingAction = await buildPriceAction(supabase, snap, {
+                    newCost: alert.new_price,
+                })
+                const kb = formatActionInlineKeyboard(pendingAction)
+                kb.inline_keyboard.splice(kb.inline_keyboard.length - 1, 0, [
+                    { text: '🏷️ Custom Daraz Price', callback_data: `ask:sp:${snap.product_id}` },
+                ])
+                await sendTelegramSafe(token, {
+                    chat_id: chatId,
+                    text: formatActionConfirmText(pendingAction),
+                    parse_mode: 'HTML',
+                    reply_markup: kb,
+                })
+                return
             }
             return
         }

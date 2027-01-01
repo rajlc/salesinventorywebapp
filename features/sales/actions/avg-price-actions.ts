@@ -1574,7 +1574,7 @@ export async function syncLiveSellerPrices(opts?: { storeId?: string; useAdminCl
 
         // Trigger automatic website price push if discount settings are active
         try {
-            await autoUpdateWebsitePrices()
+            await autoUpdateWebsitePrices({ useAdminClient: opts?.useAdminClient })
         } catch (err: any) {
             console.error('[AUTO-PRICE] Auto update website prices error:', err.message)
         }
@@ -2508,8 +2508,8 @@ export async function recalculateAllProductCommissions() {
     return { success: true, count: productIds.length }
 }
 
-export async function autoUpdateWebsitePrices() {
-    const supabase = await createClient()
+export async function autoUpdateWebsitePrices(opts?: { useAdminClient?: boolean }) {
+    const supabase = opts?.useAdminClient ? await createAdminClient() : await createClient()
 
     // 1. Fetch settings from app_settings
     const { data: settingData } = await supabase

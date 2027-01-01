@@ -2,6 +2,7 @@
 
 import { createClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
+import { after } from 'next/server'
 import { completePlanForProduct } from './plan-actions'
 
 // ============================================================================
@@ -201,7 +202,7 @@ export async function createPurchase(data: CreatePurchaseData) {
             .from('purchases')
             .select('unit_amount')
             .eq('product_id', data.product_id)
-            .neq('purchase_type', 'Sell')
+            .or('purchase_type.is.null,purchase_type.neq.Sell')
             .order('purchase_date', { ascending: false })
             .order('created_at', { ascending: false })
             .limit(1)
@@ -259,21 +260,24 @@ export async function createPurchase(data: CreatePurchaseData) {
     // Auto-complete any pending plans for this product
     await completePlanForProduct(data.product_id)
 
-    // Log the purchase creation activity
-    try {
-        const { logActivity } = await import('@/features/activity/actions/log-activity')
-
-        // Get supplier name if available
-        let supplierName = undefined
-        if (data.supplier_id) {
+    // Lookup supplier name once (used for activity log & Telegram price increase alert)
+    let supplierName: string | undefined = undefined
+    if (data.supplier_id) {
+        try {
             const { data: supplier } = await supabase
                 .from('suppliers')
                 .select('supplier_name')
                 .eq('id', data.supplier_id)
                 .single()
             supplierName = supplier?.supplier_name
+        } catch {
+            // non-critical
         }
+    }
 
+    // Log the purchase creation activity
+    try {
+        const { logActivity } = await import('@/features/activity/actions/log-activity')
         await logActivity('purchase_created', {
             supplier_name: supplierName,
             amount: data.total_amount
@@ -282,7 +286,7 @@ export async function createPurchase(data: CreatePurchaseData) {
         console.error('Failed to log purchase creation:', logError)
     }
 
-    // Record purchase price change in Master Products cost log + fire webhook
+    // Record purchase price change in Master Products cost log + fire webhook + instant Telegram alert (>= Rs. 50 or >= 5%)
     if ((data.purchase_type || 'Buy').toLowerCase() !== 'sell' && data.product_id && Number(data.unit_amount) > 0) {
         try {
             const { createAdminClient } = await import('@/lib/supabase/server')
@@ -298,6 +302,28 @@ export async function createPurchase(data: CreatePurchaseData) {
             })
         } catch (costLogErr) {
             console.warn('[MasterCostLog] createPurchase log skipped:', costLogErr)
+        }
+
+        if (prevUnitAmount !== null && prevUnitAmount > 0 && Number(data.unit_amount) > prevUnitAmount) {
+            const alertArgs = {
+                purchaseId: purchase?.id ? String(purchase.id) : null,
+                productId: String(data.product_id),
+                productName: data.purchase_name || null,
+                supplierName: supplierName || null,
+                previousPrice: prevUnitAmount,
+                newPrice: Number(data.unit_amount),
+                createdBy: user.email || user.id,
+            }
+            after(async () => {
+                try {
+                    const { createAdminClient } = await import('@/lib/supabase/server')
+                    const { maybeSendPurchasePriceIncreaseAlert } = await import('@/lib/daraz/purchase-price-alert-service')
+                    const admin = await createAdminClient()
+                    await maybeSendPurchasePriceIncreaseAlert(admin, alertArgs)
+                } catch (alertErr) {
+                    console.warn('[PurchasePriceAlert] Background Telegram alert skipped:', alertErr)
+                }
+            })
         }
     }
 
@@ -364,6 +390,28 @@ export async function updatePurchase(id: string, data: CreatePurchaseData) {
             })
         } catch (costLogErr) {
             console.warn('[MasterCostLog] updatePurchase log skipped:', costLogErr)
+        }
+
+        if (oldUnitAmount !== null && oldUnitAmount > 0 && Number(data.unit_amount) > oldUnitAmount) {
+            const alertArgs = {
+                purchaseId: String(id),
+                productId: String(data.product_id),
+                productName: data.purchase_name || null,
+                supplierName: null as string | null,
+                previousPrice: oldUnitAmount,
+                newPrice: Number(data.unit_amount),
+                createdBy: user.email || user.id,
+            }
+            after(async () => {
+                try {
+                    const { createAdminClient } = await import('@/lib/supabase/server')
+                    const { maybeSendPurchasePriceIncreaseAlert } = await import('@/lib/daraz/purchase-price-alert-service')
+                    const admin = await createAdminClient()
+                    await maybeSendPurchasePriceIncreaseAlert(admin, alertArgs)
+                } catch (alertErr) {
+                    console.warn('[PurchasePriceAlert] Background edit Telegram alert skipped:', alertErr)
+                }
+            })
         }
     }
 

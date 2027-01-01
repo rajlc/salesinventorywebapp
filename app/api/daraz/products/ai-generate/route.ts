@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { generateDarazListingContent, AiGenerationError } from '@/lib/daraz/ai-generate-service'
 
+export const maxDuration = 60
+
 export async function POST(req: NextRequest) {
     try {
         const body = await req.json()
@@ -8,6 +10,7 @@ export async function POST(req: NextRequest) {
             productName: body.productName,
             price: body.price,
             imageUrl: body.imageUrl,
+            imageUrls: Array.isArray(body.imageUrls) ? body.imageUrls : undefined,
             storeNames: body.storeNames,
             categoryPath: body.categoryPath,
             attributesSchema: body.attributesSchema,

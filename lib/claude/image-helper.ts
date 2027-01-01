@@ -26,9 +26,29 @@ const imageCache = new Map<string, { data: OptimizedImage; expires: number }>()
  * Returns clean base64 data for Claude's vision model.
  */
 export async function fetchAndOptimizeImage(url: string, maxDim = 1024): Promise<OptimizedImage | null> {
-    if (!url || typeof url !== 'string' || !url.startsWith('http')) return null
+    if (!url || typeof url !== 'string') return null
 
-    const cached = imageCache.get(url)
+    // Support inline base64 data URLs (e.g. unsaved pasted/captured images)
+    if (url.startsWith('data:image/')) {
+        const match = url.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/)
+        if (!match) return null
+        const mimeType = match[1]
+        const base64 = match[2]
+        return {
+            url,
+            base64,
+            mimeType,
+            dataUrl: url,
+            width: maxDim,
+            height: maxDim,
+            sizeBytes: Math.floor((base64.length * 3) / 4),
+        }
+    }
+
+    if (!url.startsWith('http')) return null
+
+    const cacheKey = `${url}|${maxDim}`
+    const cached = imageCache.get(cacheKey)
     if (cached && cached.expires > Date.now()) {
         return cached.data
     }
@@ -66,14 +86,15 @@ export async function fetchAndOptimizeImage(url: string, maxDim = 1024): Promise
                 height: maxDim,
                 sizeBytes: buf.length
             }
-            imageCache.set(url, { data: result, expires: Date.now() + 30 * 60 * 1000 })
+            imageCache.set(cacheKey, { data: result, expires: Date.now() + 30 * 60 * 1000 })
             return result
         }
 
         const meta = await sharp(buf).metadata()
+        const quality = maxDim >= 1200 ? 86 : 80
         const optBuf = await sharp(buf)
             .resize(maxDim, maxDim, { fit: 'inside', withoutEnlargement: true })
-            .jpeg({ quality: 80, progressive: true })
+            .jpeg({ quality, progressive: true })
             .toBuffer()
 
         const base64 = optBuf.toString('base64')
@@ -88,7 +109,7 @@ export async function fetchAndOptimizeImage(url: string, maxDim = 1024): Promise
         }
 
         // Cache for 30 minutes
-        imageCache.set(url, { data: result, expires: Date.now() + 30 * 60 * 1000 })
+        imageCache.set(cacheKey, { data: result, expires: Date.now() + 30 * 60 * 1000 })
         return result
     } catch (err: any) {
         console.warn(`[ImageHelper] Failed to fetch/optimize image ${url}:`, err.message)

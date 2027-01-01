@@ -2356,6 +2356,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     productName: effectiveName,
                     price: sellingPrice || 500,
                     imageUrl: images[0] || null,
+                    imageUrls: images,
                     storeNames,
                     categoryPath: categoryPath || 'General',
                     attributesSchema,
@@ -2501,6 +2502,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                     productName: effectiveName,
                     price: draft.price || 500,
                     imageUrl: draft.images?.[0] || null,
+                    imageUrls: draft.images || [],
                     storeNames,
                     categoryPath: targetCategoryPath || 'General',
                     model: aiModel
@@ -2822,6 +2824,7 @@ export default function NewListingTab({ prefilledData, onClearPrefilled }: NewLi
                         productName: effectiveName,
                         price: item.price || 500,
                         imageUrl: item.images?.[0] || null,
+                        imageUrls: item.images || [],
                         storeNames,
                         categoryPath: targetCategoryPath || 'General',
                         model: aiModel

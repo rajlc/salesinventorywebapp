@@ -16,6 +16,8 @@ export interface GenerateDarazListingInput {
     productName?: string | null
     price?: number | string | null
     imageUrl?: string | null
+    /** Optional full list of product / packaging raw images (up to 8) so Vision AI can read specs across every photo. */
+    imageUrls?: string[] | null
     storeNames?: string[]
     categoryPath?: string | null
     attributesSchema?: CategoryAttributeSchema[]
@@ -101,6 +103,7 @@ async function getMandatoryAttributes(categoryId: number, accessToken: string): 
 async function fillMandatoryAttributes(
     productName: string,
     description: string,
+    highlights: string[],
     mandatoryAttrs: CategoryAttributeSchema[],
     apiKeys: string[],
     model: string,
@@ -119,18 +122,22 @@ async function fillMandatoryAttributes(
         2
     )
 
+    const highlightsSummary = (highlights || []).slice(0, 12).join('\n')
+
     const prompt = `You are a product attribute extraction expert for Daraz Nepal.
-Given the product name and description, select or fill the correct value for each of the following required attributes.
+Given the product name, highlights (including specifications read from product/box photos), and description, select or fill the correct value for each of the following required attributes.
 
 PRODUCT: ${productName}
-DESCRIPTION SUMMARY: ${description.replace(/<[^>]*>/g, '').slice(0, 500)}
+HIGHLIGHTS & EXTRACTED SPECS:
+${highlightsSummary || 'None'}
+DESCRIPTION SUMMARY: ${description.replace(/<[^>]*>/g, '').slice(0, 600)}
 
 REQUIRED ATTRIBUTES SCHEMA:
 ${schemaStr}
 
 INSTRUCTIONS:
-1. For singleSelect attributes, ONLY choose an option from the provided options array if it is clearly supported by the product name/description. If completely unknown, OMIT the key.
-2. For text attributes, ONLY fill values explicitly present in the product name/description. NEVER invent or guess wattage, power, voltage, capacity (L/ml), material, battery mAh, dimensions, weight, or model numbers.
+1. For singleSelect attributes, ONLY choose an option from the provided options array if it is clearly supported by the product name/highlights/description. If completely unknown, OMIT the key.
+2. For text attributes, ONLY fill values explicitly present in the product name/highlights/description. NEVER invent or guess wattage, power, voltage, capacity (L/ml), material, battery mAh, dimensions, weight, or model numbers.
 3. Return ONLY a valid JSON object mapping the attribute "name" to its verified value (omit uncertain keys):
 {
   "attribute_name_1": "verified_value"
@@ -376,13 +383,33 @@ export async function generateDarazListingContent(
         productName,
         price,
         imageUrl,
+        imageUrls,
         storeNames,
         categoryPath,
         attributesSchema,
         model
     } = input
 
-    if (!productName && !imageUrl) {
+    // Collect & deduplicate ALL product/packaging images (up to 8) so Vision AI reads specs from every photo
+    const MAX_VISION_IMAGES = 8
+    const allImageUrls: string[] = []
+    const seenUrls = new Set<string>()
+    const addUrl = (u?: string | null) => {
+        if (typeof u !== 'string') return
+        const clean = u.trim()
+        if (!clean || seenUrls.has(clean)) return
+        if (!clean.startsWith('http') && !clean.startsWith('data:image/')) return
+        seenUrls.add(clean)
+        allImageUrls.push(clean)
+    }
+    if (Array.isArray(imageUrls)) {
+        for (const u of imageUrls) addUrl(u)
+    }
+    addUrl(imageUrl)
+    const visionImageUrls = allImageUrls.slice(0, MAX_VISION_IMAGES)
+    const primaryImageUrl = visionImageUrls[0] || (typeof imageUrl === 'string' && imageUrl.trim() ? imageUrl.trim() : null)
+
+    if (!productName && visionImageUrls.length === 0) {
         throw new AiGenerationError('productName or imageUrl is required', 400)
     }
 
@@ -482,8 +509,8 @@ export async function generateDarazListingContent(
         .replace(/{storeNames}/g, storeNamesStr)
         .replace(/{categoryPath}/g, categoryPath || 'General')
         .replace(/{attributesSchema}/g, attributesSchemaStr)
-        .replace(/{hasImage}/g, imageUrl ? 'Yes' : 'No')
-        .replace(/{imageUrl}/g, imageUrl || '')
+        .replace(/{hasImage}/g, visionImageUrls.length > 0 ? `Yes (${visionImageUrls.length} image${visionImageUrls.length === 1 ? '' : 's'} attached)` : 'No')
+        .replace(/{imageUrl}/g, primaryImageUrl || '')
 
     if (Array.isArray(storeNames) && storeNames.length > 1) {
         filledPrompt += `\n\nMULTI-STORE REQUIREMENT:
@@ -510,21 +537,41 @@ If the input product name contains a forbidden word (such as "Police" or "Gun"),
         filledPrompt += `\n\n${input.extraContext.trim()}`
     }
 
-    // Always append strict anti-hallucination specification guard (even when a custom saved prompt is active)
-    filledPrompt += `\n\nSTRICT SPECIFICATION & BRAND ACCURACY RULES (MANDATORY):
-- "attributes.brand" MUST ALWAYS be "No Brand".
-- NEVER invent, guess, or fabricate technical specifications (wattage, power, voltage, capacity, liters/ml, material, weight, dimensions, battery mAh, warranty, or model numbers) that are NOT explicitly written in the product name or clearly readable on the attached product/box photo.
-- Only include attribute keys from CATEGORY ATTRIBUTES SCHEMA (plus "brand": "No Brand", and "model" ONLY if a model code is explicitly written in the product name or box photo). Omit any uncertain or unverified attribute.`
+    // Always append strict anti-hallucination + multi-image specification reading rules
+    filledPrompt += `\n\nMULTI-IMAGE INSPECTION & SPECIFICATION EXTRACTION INTO HIGHLIGHTS (MANDATORY):
+- ${visionImageUrls.length > 1
+        ? `ALL ${visionImageUrls.length} uploaded raw/product images are attached below (Image 1 through Image ${visionImageUrls.length}). Carefully inspect AND read EVERY SINGLE image — including box backs, side panels, packaging labels, size/dimension diagrams, spec tables, stickers, and close-up photos.`
+        : visionImageUrls.length === 1
+            ? 'Carefully inspect AND read all visible text, labels, packaging prints, and markings on the attached product image.'
+            : 'Use only the verified product details provided above.'}
+- Extract every clearly readable specification from the attached image(s), including when visible:
+  • Size / Dimensions (e.g. L × W × H in cm/mm/inches, length, diameter)
+  • Weight (g / kg)
+  • Material / Build (e.g. ABS plastic, 304 Stainless Steel, Silicone, Glass, Aluminum, Cotton)
+  • Power / Wattage / Voltage / Frequency (W, V, Hz)
+  • Capacity / Volume (ml, L, pcs)
+  • Battery / Charging / Runtime (mAh, USB-C, AA/AAA, charging time)
+  • Model Number / Code, Color / Finish, Package Contents / What's in the box, Age Rating / Care specs
+- HIGHLIGHTS REQUIREMENT: Every readable specification found in ANY of the attached images MUST be explicitly included inside "highlights" (and "highlights_per_store" when multi-store) with its exact numbers and units (for example: "• Compact Size & Lightweight: Measures 22 × 14 × 8 cm and weighs 450 g for convenient storage and portability.", "• Durable Material: Built with food-grade 304 stainless steel and heat-resistant ABS body.", "• Powerful Performance: Rated at 1200W / 220V for quick and consistent operation."). Also weave these verified specs naturally into the "description".
+- STRICT SPECIFICATION & BRAND ACCURACY RULES:
+  • "attributes.brand" MUST ALWAYS be "No Brand".
+  • NEVER invent, guess, or fabricate technical specifications (dimensions, weight, material, wattage, power, voltage, capacity, liters/ml, battery mAh, warranty, or model numbers) that are NOT explicitly written in the product name or clearly readable on at least one of the attached product/packaging images.
+  • Only include attribute keys from CATEGORY ATTRIBUTES SCHEMA (plus "brand": "No Brand", and "model" ONLY if a model code is explicitly written in the product name or visibly readable on a photo). Omit any uncertain or unverified attribute.`
 
-    // ── Optimize image if provided for multimodal vision ─────────────────
-    let optImg = null
-    if (imageUrl) {
-        try {
-            optImg = await fetchAndOptimizeImage(imageUrl)
-        } catch (imgErr) {
-            console.warn('[DarazAIGenerate] Image fetch warning:', imgErr)
-        }
-    }
+    // ── Fetch & optimize ALL attached images in parallel (1280px crisp for reading box text/specs) ──
+    const fetchedImages = visionImageUrls.length > 0
+        ? await Promise.all(
+            visionImageUrls.map(async (u, idx) => {
+                try {
+                    const opt = await fetchAndOptimizeImage(u, 1280)
+                    return { index: idx + 1, url: u, opt }
+                } catch (imgErr) {
+                    console.warn(`[DarazAIGenerate] Image #${idx + 1} fetch warning:`, imgErr)
+                    return { index: idx + 1, url: u, opt: null }
+                }
+            })
+        )
+        : []
 
     let rawContent = '{}'
     let workingGeminiKey = geminiKeys[0] || ''
@@ -533,12 +580,20 @@ If the input product name contains a forbidden word (such as "Police" or "Gun"),
     // ── Call AI Provider (Strict Provider Isolation) ─────────────────────
     if (isGemini) {
         const geminiParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [{ text: filledPrompt }]
-        if (optImg) {
+        const validGeminiImgs = fetchedImages.filter((item) => item.opt !== null)
+        for (const item of validGeminiImgs) {
+            if (validGeminiImgs.length > 1) {
+                geminiParts.push({
+                    text: item.index === 1
+                        ? `Image 1 of ${validGeminiImgs.length} (Primary / Front View):`
+                        : `Image ${item.index} of ${validGeminiImgs.length} (Additional View / Packaging / Specifications):`,
+                })
+            }
             geminiParts.push({
                 inlineData: {
-                    mimeType: optImg.mimeType,
-                    data: optImg.base64
-                }
+                    mimeType: item.opt!.mimeType,
+                    data: item.opt!.base64,
+                },
             })
         }
 
@@ -633,18 +688,26 @@ If the input product name contains a forbidden word (such as "Police" or "Gun"),
     } else {
         // Strictly OpenAI — NEVER calls Gemini API
         const systemMessage = `You are a professional Daraz Nepal product listing expert. You ALWAYS respond with valid JSON only — no markdown code fences, no extra commentary. Your JSON keys for "titles" must exactly match the store account names provided.`
-        const userContent: Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string; detail: 'low' } }> = [{ type: 'text', text: filledPrompt }]
+        const userContent: Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string; detail: 'high' | 'low' | 'auto' } }> = [{ type: 'text', text: filledPrompt }]
 
-        if (optImg && preferredModel.includes('gpt-4o')) {
-            userContent.push({
-                type: 'image_url',
-                image_url: { url: optImg.dataUrl, detail: 'low' }
-            })
-        } else if (imageUrl && preferredModel.includes('gpt-4o')) {
-            userContent.push({
-                type: 'image_url',
-                image_url: { url: imageUrl, detail: 'low' }
-            })
+        const supportsOpenAiVision = /gpt-4o|gpt-4\.1|gpt-5|o3|o4|vision/i.test(preferredModel)
+        if (supportsOpenAiVision && fetchedImages.length > 0) {
+            for (const item of fetchedImages) {
+                const imgTarget = item.opt?.dataUrl || (item.url.startsWith('http') ? item.url : null)
+                if (!imgTarget) continue
+                if (fetchedImages.length > 1) {
+                    userContent.push({
+                        type: 'text',
+                        text: item.index === 1
+                            ? `Image 1 of ${fetchedImages.length} (Primary / Front View):`
+                            : `Image ${item.index} of ${fetchedImages.length} (Additional View / Packaging / Specifications):`,
+                    })
+                }
+                userContent.push({
+                    type: 'image_url',
+                    image_url: { url: imgTarget, detail: 'high' },
+                })
+            }
         }
 
         const response = await fetch('https://api.openai.com/v1/chat/completions', {
@@ -840,6 +903,7 @@ If the input product name contains a forbidden word (such as "Police" or "Gun"),
                     mandatoryAttributesFilled = await fillMandatoryAttributes(
                         primaryTitle,
                         parsed.description || '',
+                        parsed.highlights || [],
                         mandatoryAttrs,
                         orderedKeys,
                         preferredModel,
