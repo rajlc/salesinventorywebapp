@@ -355,16 +355,39 @@ export async function getAllDarazOrders(params: {
         const supabase = await createClient()
         const { page = 1, limit = 50, search, status, fromDate, toDate, fiscalYearId, timestampField = 'order_date', sellerAccount, ignoreStatusFilter } = params
 
+        const [{ disabledStoreIds }, storeRowsRes, fyRes] = await Promise.all([
+            getDisabledOrderSyncStores(supabase),
+            supabase.from('online_stores').select('id, seller_account'),
+            fiscalYearId
+                ? withMemoryCache(`fiscal_year:dates:${fiscalYearId}`, 300_000, async () => {
+                    const { data: fy } = await supabase.from('fiscal_years').select('start_date, end_date').eq('id', fiscalYearId).single()
+                    return fy
+                })
+                : Promise.resolve(null),
+        ])
+
+        const storeNameById = new Map<string, string>()
+        const matchingStoreIdsForFilter: string[] = []
+        for (const st of storeRowsRes.data || []) {
+            storeNameById.set(String(st.id), String(st.seller_account || ''))
+            if (
+                sellerAccount &&
+                sellerAccount !== 'all' &&
+                String(st.seller_account || '').trim().toLowerCase() === sellerAccount.trim().toLowerCase()
+            ) {
+                matchingStoreIdsForFilter.push(String(st.id))
+            }
+        }
+
+        // Query indexed daraz_orders table directly instead of daraz_orders_with_totals view
+        // (eliminates full-table GROUP BY + correlated subqueries that caused 57014 statement timeouts)
         let query = supabase
-            .from('daraz_orders_with_totals')
+            .from('daraz_orders')
             .select('*', { count: 'exact' })
             .or('deleted.is.null,deleted.eq.false')
 
-        const { disabledAccounts } = await getDisabledOrderSyncStores(supabase)
-        if (disabledAccounts.length > 0) {
-            for (const acc of disabledAccounts) {
-                query = query.neq('seller_account', acc)
-            }
+        if (disabledStoreIds.length > 0) {
+            query = query.not('store_id', 'in', `(${disabledStoreIds.map((id) => `"${id}"`).join(',')})`)
         }
 
         if (!ignoreStatusFilter) {
@@ -380,29 +403,41 @@ export async function getAllDarazOrders(params: {
         }
 
         if (sellerAccount && sellerAccount !== 'all') {
-            query = query.eq('seller_account', sellerAccount)
+            if (matchingStoreIdsForFilter.length > 0) {
+                query = query.in('store_id', matchingStoreIdsForFilter)
+            } else {
+                // Unknown store filter -> empty result fast
+                return {
+                    orders: [],
+                    pagination: { page, limit, total: 0, totalPages: 0 },
+                }
+            }
         }
 
-        // Search Logic
+        // Search Logic (order fields + optional fast product_name lookup via daraz_order_items)
         if (search && search.trim()) {
             const term = search.trim()
-            const searchFilter = `order_number.ilike.%${term}%,tracking_number.ilike.%${term}%,customer_name.ilike.%${term}%,first_product_name.ilike.%${term}%`
-            query = query.or(searchFilter)
+            const { data: matchedItemRows } = await supabase
+                .from('daraz_order_items')
+                .select('order_id')
+                .ilike('product_name', `%${term}%`)
+                .limit(200)
+            const matchedOrderIds = Array.from(
+                new Set((matchedItemRows || []).map((r: any) => r.order_id).filter(Boolean))
+            )
+            const baseSearch = `order_number.ilike.%${term}%,tracking_number.ilike.%${term}%,customer_name.ilike.%${term}%`
+            if (matchedOrderIds.length > 0) {
+                query = query.or(`${baseSearch},id.in.(${matchedOrderIds.join(',')})`)
+            } else {
+                query = query.or(baseSearch)
+            }
         }
 
         // Fiscal Year Filter (takes precedence over fromDate/toDate)
-        if (fiscalYearId) {
-            const { data: fy } = await supabase
-                .from('fiscal_years')
-                .select('start_date, end_date')
-                .eq('id', fiscalYearId)
-                .single()
-
-            if (fy) {
-                query = query
-                    .gte('order_date', fy.start_date)
-                    .lte('order_date', fy.end_date)
-            }
+        if (fyRes) {
+            query = query
+                .gte('order_date', fyRes.start_date)
+                .lte('order_date', fyRes.end_date)
         } else {
             if (fromDate) {
                 query = query.gte(timestampField, fromDate)
@@ -436,12 +471,16 @@ export async function getAllDarazOrders(params: {
                     supabase
                         .from('daraz_order_items')
                         .select(`
+                            id,
                             order_id,
                             item_sequence,
                             product_id,
                             product_name,
+                            seller_account,
                             item_status,
                             quantity,
+                            amount,
+                            total_amount,
                             product:products(product_id)
                         `)
                         .in('order_id', chunk)
@@ -471,17 +510,33 @@ export async function getAllDarazOrders(params: {
             const orderItems = orderItemsGroup.get(order.id) || []
 
             const itemStatuses: string[] = []
+            let totalQuantity = 0
+            let grandTotal = 0
             orderItems.forEach((i: any) => {
                 const st = i.item_status || order.order_status
-                const qty = i.quantity || 1
+                const qty = Number(i.quantity) || 1
+                const amt = Number(i.amount) || 0
+                totalQuantity += qty
+                grandTotal += qty * amt
                 for (let k = 0; k < qty; k++) {
                     itemStatuses.push(st)
                 }
             })
 
+            const resolvedSellerAccount =
+                firstItem?.seller_account ||
+                storeNameById.get(String(order.store_id || '')) ||
+                null
+            const firstProdName = firstItem?.product_name || null
+
             return {
                 ...order,
-                product_name: firstItem?.product_name || 'N/A',
+                total_quantity: totalQuantity,
+                grand_total: grandTotal,
+                item_count: orderItems.length,
+                first_product_name: firstProdName,
+                seller_account: resolvedSellerAccount,
+                product_name: firstProdName || 'N/A',
                 first_product_code: (firstItem?.product as any)?.product_id || null,
                 item_statuses: itemStatuses
             }
@@ -1701,6 +1756,11 @@ export async function getOrderSummaryReport(params?: { forceRefresh?: boolean } 
         // We assume 'statuses' column exists in standard table/view or we need to fetch it.
         // If 'statuses' is not in the view, we might miss item-level statuses. 
         // Let's safe-guard: select * or at least commonly needed columns.
+        const storeNameById = new Map<string, string>()
+        enrichedStores.forEach((s: any) => {
+            if (s.id) storeNameById.set(String(s.id), String(s.seller_account || 'Unknown'))
+        })
+
         let allOrders: any[] = []
         let page = 0
         const pageSize = 1000
@@ -1710,17 +1770,21 @@ export async function getOrderSummaryReport(params?: { forceRefresh?: boolean } 
             const to = from + pageSize - 1
 
             const { data: orders, error } = await supabase
-                .from('daraz_orders_with_totals')
-                .select('order_status, price, seller_account, statuses') // Request 'statuses' array
+                .from('daraz_orders')
+                .select('order_status, price, store_id, statuses')
                 .or('deleted.is.null,deleted.eq.false')
-                // Remove the .in() filter to get generic 'Shipped' orders that might have 'Returning' items
                 .range(from, to)
 
             if (error) throw error
 
             if (!orders || orders.length === 0) break
 
-            allOrders = allOrders.concat(orders)
+            allOrders = allOrders.concat(
+                orders.map((o: any) => ({
+                    ...o,
+                    seller_account: storeNameById.get(String(o.store_id || '')) || 'Unknown',
+                }))
+            )
 
             if (orders.length < pageSize) break
             page++
@@ -2748,21 +2812,42 @@ export async function getDarazCustomerDetails(params: {
     const { page = 1, limit = 50, search, sellerAccount, status, all = false } = params
 
     try {
-        let query = supabase
-            .from('daraz_orders_with_totals')
-            .select('id, customer_name, order_number, order_id, seller_account, shipping_phone, order_status, order_date, items_detail', { count: 'exact' })
-            .not('shipping_phone', 'is', null)
-            .or('deleted.is.null,deleted.eq.false')
-
-        const { disabledAccounts } = await getDisabledOrderSyncStores(supabase)
-        if (disabledAccounts.length > 0) {
-            for (const acc of disabledAccounts) {
-                query = query.neq('seller_account', acc)
+        const [{ disabledStoreIds }, storeRowsRes] = await Promise.all([
+            getDisabledOrderSyncStores(supabase),
+            supabase.from('online_stores').select('id, seller_account'),
+        ])
+        const storeNameById = new Map<string, string>()
+        const matchingStoreIds: string[] = []
+        for (const st of storeRowsRes.data || []) {
+            storeNameById.set(String(st.id), String(st.seller_account || ''))
+            if (
+                sellerAccount &&
+                sellerAccount !== 'all' &&
+                String(st.seller_account || '').trim().toLowerCase() === sellerAccount.trim().toLowerCase()
+            ) {
+                matchingStoreIds.push(String(st.id))
             }
         }
 
+        let query = supabase
+            .from('daraz_orders')
+            .select('id, customer_name, order_number, order_id, store_id, shipping_phone, order_status, order_date, items_detail', { count: 'exact' })
+            .not('shipping_phone', 'is', null)
+            .or('deleted.is.null,deleted.eq.false')
+
+        if (disabledStoreIds.length > 0) {
+            query = query.not('store_id', 'in', `(${disabledStoreIds.map((id) => `"${id}"`).join(',')})`)
+        }
+
         if (sellerAccount && sellerAccount !== 'all') {
-            query = query.eq('seller_account', sellerAccount)
+            if (matchingStoreIds.length > 0) {
+                query = query.in('store_id', matchingStoreIds)
+            } else {
+                return {
+                    customers: [],
+                    pagination: { page, limit, total: 0, totalPages: 0 },
+                }
+            }
         }
 
         if (status && status !== 'all') {
@@ -2785,8 +2870,13 @@ export async function getDarazCustomerDetails(params: {
 
         if (error) throw error
 
+        const customers = (data || []).map((row: any) => ({
+            ...row,
+            seller_account: storeNameById.get(String(row.store_id || '')) || null,
+        }))
+
         return {
-            customers: data || [],
+            customers,
             pagination: {
                 page,
                 limit,

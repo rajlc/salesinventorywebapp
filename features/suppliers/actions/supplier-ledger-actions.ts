@@ -754,13 +754,14 @@ export async function createLedgerShare({
 }
 
 export async function getLedgerByToken(token: string) {
-    const supabase = await createClient()
+    if (!token || !token.trim()) return { error: 'Invalid or expired share link' }
+    const supabase = await createAdminClient()
 
-    // 1. Get Share Info
+    // 1. Get Share Info (validated strictly by secret token)
     const { data: share, error: shareError } = await supabase
         .from('supplier_ledger_shares')
         .select('*, supplier:suppliers(supplier_name)')
-        .eq('token', token)
+        .eq('token', token.trim())
         .single()
 
     if (shareError || !share) return { error: 'Invalid or expired share link' }
@@ -790,7 +791,8 @@ export async function addLedgerComment({
     content: string
     author: 'Supplier' | 'Admin'
 }) {
-    const supabase = await createClient()
+    if (!supplierId || !content?.trim()) return { error: 'Missing required fields' }
+    const supabase = await createAdminClient()
 
     // Verify 15-day rule (if supplier)
     if (author === 'Supplier') {
