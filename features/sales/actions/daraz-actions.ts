@@ -956,8 +956,9 @@ export async function exportDarazOrders(filters?: {
     const supabase = await createClient()
 
     let query = supabase
-        .from('daraz_orders_with_totals')
-        .select('*')
+        .from('daraz_orders')
+        .select('*, online_stores(seller_account), daraz_order_items(quantity, amount, total_amount, product_name, seller_account)')
+        .or('deleted.is.null,deleted.eq.false')
 
     if (filters?.status && filters.status !== 'all') {
         query = query.eq('order_status', filters.status)
@@ -971,11 +972,24 @@ export async function exportDarazOrders(filters?: {
         query = query.lte('order_date', filters.dateTo)
     }
 
-    const { data, error } = await query.order('created_at', { ascending: false })
+    const { data, error } = await query.order('created_at', { ascending: false }).limit(5000)
 
     if (error) throw error
 
-    return data || []
+    return (data || []).map((order: any) => {
+        const items = Array.isArray(order.daraz_order_items) ? order.daraz_order_items : []
+        const total_quantity = items.reduce((s: number, i: any) => s + (Number(i.quantity) || 1), 0)
+        const grand_total = items.reduce((s: number, i: any) => s + ((Number(i.quantity) || 1) * (Number(i.amount) || 0)), 0) || Number(order.price) || 0
+        const { daraz_order_items: _i, online_stores: _s, ...clean } = order
+        return {
+            ...clean,
+            total_quantity,
+            grand_total,
+            item_count: items.length,
+            first_product_name: items[0]?.product_name || null,
+            seller_account: items[0]?.seller_account || order.online_stores?.seller_account || null,
+        }
+    })
 }
 // Bulk import Daraz orders from CSV
 export async function bulkImportDarazOrders(rows: any[]) {
@@ -1223,244 +1237,154 @@ export async function getFiscalYearById(id: string) {
     return data
 }
 
-// Get sales summary by fiscal year (Scaled for large datasets)
+// Get sales summary by fiscal year (Fast SQL aggregate RPC)
 export async function getDarazSalesByFiscalYear(fiscalYearId: string) {
-    try {
-        const supabase = await createClient()
+    return withMemoryCache(`daraz_fy:summary:${fiscalYearId}`, 60_000, async () => {
+        try {
+            const supabase = await createClient()
 
-        const { data: fiscalYear, error: fyError } = await supabase
-            .from('fiscal_years')
-            .select('start_date, end_date, name')
-            .eq('id', fiscalYearId)
-            .single()
+            const { data: fiscalYear, error: fyError } = await supabase
+                .from('fiscal_years')
+                .select('start_date, end_date, name')
+                .eq('id', fiscalYearId)
+                .single()
 
-        if (fyError || !fiscalYear) {
-            console.error('Fiscal year error:', fyError)
+            if (fyError || !fiscalYear) {
+                console.error('Fiscal year error:', fyError)
+                return {
+                    fiscalYear: 'Unknown',
+                    totalOrders: 0,
+                    totalQuantity: 0,
+                    totalAmount: 0,
+                    activeSellerAccounts: 0
+                }
+            }
+
+            const { data, error } = await supabase.rpc('get_daraz_fiscal_year_summary', {
+                p_start_date: fiscalYear.start_date,
+                p_end_date: fiscalYear.end_date,
+            })
+
+            if (error) {
+                console.error('Orders summary RPC error:', error)
+                return {
+                    fiscalYear: fiscalYear.name,
+                    totalOrders: 0,
+                    totalQuantity: 0,
+                    totalAmount: 0,
+                    activeSellerAccounts: 0
+                }
+            }
+
+            const row = Array.isArray(data) ? data[0] : data
             return {
-                fiscalYear: 'Unknown',
+                fiscalYear: fiscalYear.name,
+                totalOrders: Number(row?.total_orders) || 0,
+                totalQuantity: Number(row?.total_quantity) || 0,
+                totalAmount: Number(row?.total_amount) || 0,
+                activeSellerAccounts: Number(row?.active_seller_accounts) || 0
+            }
+        } catch (error: any) {
+            console.error('getDarazSalesByFiscal error:', error)
+            return {
+                fiscalYear: 'Error',
                 totalOrders: 0,
                 totalQuantity: 0,
                 totalAmount: 0,
                 activeSellerAccounts: 0
             }
         }
-
-        let totalOrders = 0
-        let totalQuantity = 0
-        let totalAmount = 0
-        const sellerAccounts = new Set<string>()
-
-        let page = 0
-        const pageSize = 1000
-
-        while (true) {
-            const { data, error } = await supabase
-                .from('daraz_orders')
-                .select(`
-                    id,
-                    order_status,
-                    items:daraz_order_items(
-                        quantity,
-                        amount,
-                        seller_account
-                    )
-                `)
-                .gte('order_date', fiscalYear.start_date)
-                .lte('order_date', fiscalYear.end_date)
-                .range(page * pageSize, (page + 1) * pageSize - 1)
-
-            if (error) {
-                console.error('Orders query error:', error)
-                break
-            }
-
-            if (!data || data.length === 0) break
-
-            const orders = data
-            totalOrders += orders.length
-
-            orders.forEach(order => {
-                // Sum items for this order
-                const orderQty = order.items?.reduce((itemSum: number, item: any) => itemSum + (item.quantity || 0), 0) || 0
-                const orderAmt = order.items?.reduce((itemSum: number, item: any) => itemSum + ((item.quantity || 0) * (item.amount || 0)), 0) || 0
-
-                totalQuantity += orderQty
-                totalAmount += orderAmt
-
-                // Collect seller accounts
-                order.items?.forEach((item: any) => {
-                    if (item.seller_account) sellerAccounts.add(item.seller_account)
-                })
-            })
-
-            if (data.length < pageSize) break
-            page++
-        }
-
-        return {
-            fiscalYear: fiscalYear.name,
-            totalOrders,
-            totalQuantity,
-            totalAmount,
-            activeSellerAccounts: sellerAccounts.size
-        }
-    } catch (error: any) {
-        console.error('getDarazSalesByFiscal error:', error)
-        return {
-            fiscalYear: 'Error',
-            totalOrders: 0,
-            totalQuantity: 0,
-            totalAmount: 0,
-            activeSellerAccounts: 0
-        }
-    }
+    })
 }
 
-// Get monthly sales breakdown by fiscal year (Scaled)
-export async function getMonthlySalesByFiscalYear(fiscalYearId: string) {
-    try {
-        const supabase = await createClient()
+// Get monthly sales breakdown by fiscal year (Fast SQL aggregate RPC)
+export async function getMonthlySalesByFiscalYear(fiscalYearId: string): Promise<Array<{
+    month: string
+    orderCount: number
+    totalAmount: number
+}>> {
+    return withMemoryCache(`daraz_fy:monthly:${fiscalYearId}`, 60_000, async () => {
+        try {
+            const supabase = await createClient()
 
-        const { data: fiscalYear, error: fyError } = await supabase
-            .from('fiscal_years')
-            .select('start_date, end_date')
-            .eq('id', fiscalYearId)
-            .single()
+            const { data: fiscalYear, error: fyError } = await supabase
+                .from('fiscal_years')
+                .select('start_date, end_date')
+                .eq('id', fiscalYearId)
+                .single()
 
-        if (fyError || !fiscalYear) {
-            console.error('Fiscal year error in monthly:', fyError)
-            return []
-        }
-
-        const monthlyData: { [key: string]: { count: number, total: number } } = {}
-        let page = 0
-        const pageSize = 1000
-
-        while (true) {
-            const { data, error } = await supabase
-                .from('daraz_orders')
-                .select(`
-                    order_date,
-                    items:daraz_order_items(
-                        quantity,
-                        amount
-                    )
-                `)
-                .gte('order_date', fiscalYear.start_date)
-                .lte('order_date', fiscalYear.end_date)
-                .range(page * pageSize, (page + 1) * pageSize - 1)
-
-            if (error) {
-                console.error('Monthly orders error:', error)
-                break
+            if (fyError || !fiscalYear) {
+                console.error('Fiscal year error in monthly:', fyError)
+                return []
             }
 
-            if (!data || data.length === 0) break
-
-            data.forEach(order => {
-                const month = new Date(order.order_date).toISOString().substring(0, 7) // YYYY-MM
-                if (!monthlyData[month]) {
-                    monthlyData[month] = { count: 0, total: 0 }
-                }
-                monthlyData[month].count++
-                // Calculate total from items
-                const orderTotal = order.items?.reduce((sum: number, item: any) => sum + ((item.quantity || 0) * (item.amount || 0)), 0) || 0
-                monthlyData[month].total += orderTotal
+            const { data, error } = await supabase.rpc('get_daraz_monthly_sales', {
+                p_start_date: fiscalYear.start_date,
+                p_end_date: fiscalYear.end_date,
             })
 
-            if (data.length < pageSize) break
-            page++
-        }
+            if (error) {
+                console.error('Monthly orders RPC error:', error)
+                return []
+            }
 
-        return Object.entries(monthlyData)
-            .map(([month, data]) => ({
-                month,
-                orderCount: data.count,
-                totalAmount: data.total
+            return (data || []).map((r: any) => ({
+                month: String(r.month),
+                orderCount: Number(r.order_count) || 0,
+                totalAmount: Number(r.total_amount) || 0,
             }))
-            .sort((a, b) => a.month.localeCompare(b.month))
-    } catch (error: any) {
-        console.error('getMonthlySalesByFiscalYear error:', error)
-        return []
-    }
-}
-
-// Get sales by seller account for fiscal year (Scaled)
-export async function getSalesBySellerAccount(fiscalYearId: string) {
-    try {
-        const supabase = await createClient()
-
-        const { data: fiscalYear, error: fyError } = await supabase
-            .from('fiscal_years')
-            .select('start_date, end_date')
-            .eq('id', fiscalYearId)
-            .single()
-
-        if (fyError || !fiscalYear) {
-            console.error('Fiscal year error:', fyError)
+        } catch (error: any) {
+            console.error('getMonthlySalesByFiscalYear error:', error)
             return []
         }
+    })
+}
 
-        const accountData: { [key: string]: { orders: number, quantity: number, totalAmount: number } } = {}
-        let page = 0
-        const pageSize = 1000
+// Get sales by seller account for fiscal year (Fast SQL aggregate RPC)
+export async function getSalesBySellerAccount(fiscalYearId: string): Promise<Array<{
+    sellerAccount: string
+    companyName: string
+    orders: number
+    quantity: number
+    totalAmount: number
+}>> {
+    return withMemoryCache(`daraz_fy:seller:${fiscalYearId}`, 60_000, async () => {
+        try {
+            const supabase = await createClient()
 
-        while (true) {
-            const { data, error } = await supabase
-                .from('daraz_orders')
-                .select(`
-                    items:daraz_order_items(
-                        seller_account,
-                        product_name,
-                        quantity,
-                        amount
-                    )
-                `)
-                .gte('order_date', fiscalYear.start_date)
-                .lte('order_date', fiscalYear.end_date)
-                .range(page * pageSize, (page + 1) * pageSize - 1)
+            const { data: fiscalYear, error: fyError } = await supabase
+                .from('fiscal_years')
+                .select('start_date, end_date')
+                .eq('id', fiscalYearId)
+                .single()
 
-            if (error) {
-                console.error('Seller sales error:', error)
-                break
+            if (fyError || !fiscalYear) {
+                console.error('Fiscal year error:', fyError)
+                return []
             }
 
-            if (!data || data.length === 0) break
-
-            data.forEach(order => {
-                order.items?.forEach((item: any) => {
-                    const account = item.seller_account || 'Unknown'
-                    if (!accountData[account]) {
-                        accountData[account] = { orders: 0, quantity: 0, totalAmount: 0 }
-                    }
-                    accountData[account].orders++
-                    accountData[account].quantity += item.quantity || 0
-                    accountData[account].totalAmount += (item.quantity || 0) * (item.amount || 0)
-                })
+            const { data, error } = await supabase.rpc('get_daraz_seller_sales', {
+                p_start_date: fiscalYear.start_date,
+                p_end_date: fiscalYear.end_date,
             })
 
-            if (data.length < pageSize) break
-            page++
+            if (error) {
+                console.error('Seller sales RPC error:', error)
+                return []
+            }
+
+            return (data || []).map((r: any) => ({
+                sellerAccount: String(r.seller_account || 'Unknown'),
+                companyName: String(r.company_name || r.seller_account || 'Unknown'),
+                orders: Number(r.orders) || 0,
+                quantity: Number(r.quantity) || 0,
+                totalAmount: Number(r.total_amount) || 0,
+            }))
+        } catch (error: any) {
+            console.error('getSalesBySellerAccount error:', error)
+            return []
         }
-
-        // Fetch company names from online_stores
-        const { data: stores } = await supabase
-            .from('online_stores')
-            .select('seller_account, company_name')
-
-        const storeMap = new Map(stores?.map(s => [s.seller_account, s.company_name]) || [])
-
-        return Object.entries(accountData).map(([account, data]) => ({
-            sellerAccount: account,
-            companyName: storeMap.get(account) || account,
-            orders: data.orders,
-            quantity: data.quantity,
-            totalAmount: data.totalAmount
-        }))
-    } catch (error: any) {
-        console.error('getSalesBySellerAccount error:', error)
-        return []
-    }
+    })
 }
 
 // Get stats for status summary
@@ -1650,7 +1574,7 @@ let cachedOrderSummaryReportTime = 0
 
 const DARAZ_REPORT_CACHE_TTL = 2 * 60 * 1000 // 2 minutes
 
-// Get Daily Sales Report - aggregated by date and seller account
+// Get Daily Sales Report - aggregated by date and seller account (Fast SQL RPC)
 export async function getDailySalesReport(params?: { forceRefresh?: boolean } | boolean): Promise<DailySalesRow[]> {
     const forceRefresh = typeof params === 'boolean' ? params : !!params?.forceRefresh
     const now = Date.now()
@@ -1661,158 +1585,39 @@ export async function getDailySalesReport(params?: { forceRefresh?: boolean } | 
     const supabase = await createClient()
 
     try {
-        // Fetch all non-deleted orders with relevant statuses using BATCH FETCHING
-        let allOrders: any[] = []
-        let page = 0
-        const pageSize = 1000
+        const [{ disabledAccounts }, rpcRows] = await Promise.all([
+            getDisabledOrderSyncStores(supabase),
+            (async () => {
+                const PAGE = 1000
+                const collected: any[] = []
+                for (let page = 0; page < 20; page++) {
+                    const { data, error } = await supabase
+                        .rpc('get_daraz_daily_sales_report')
+                        .range(page * PAGE, (page + 1) * PAGE - 1)
+                    if (error) throw error
+                    if (!data || data.length === 0) break
+                    collected.push(...data)
+                    if (data.length < PAGE) break
+                }
+                return collected
+            })()
+        ])
 
-        while (true) {
-            const from = page * pageSize
-            const to = from + pageSize - 1
-
-            const { data: orders, error } = await supabase
-                .from('daraz_orders')
-                .select(`
-                    id,
-                    order_id,
-                    order_number,
-                    store_id,
-                    order_status,
-                    order_date,
-                    price,
-                    updated_at,
-                    shipped_at,
-                    delivered_at,
-                    online_stores!inner(seller_account)
-                `)
-                .eq('deleted', false)
-                .in('order_status', ['Shipped', 'Delivered', 'Returning to Seller', 'Returned Delivered', 'Customer Return', 'Customer Return Delivered'])
-                .order('updated_at', { ascending: false })
-                .range(from, to)
-
-            if (error) throw error
-
-            if (!orders || orders.length === 0) break
-
-            allOrders = allOrders.concat(orders)
-
-            // If we got less than pageSize, we've reached the end
-            if (orders.length < pageSize) break
-
-            page++
-        }
-
-        // Group by date and seller account
-        const reportMap = new Map<string, Map<string, {
-            shipped_qty: number
-            shipped_amount: number
-            delivered_qty: number
-            delivered_amount: number
-            returning_to_seller_qty: number
-            returned_delivered_qty: number
-            return_qty: number
-            customer_return_delivered_qty: number
-        }>>()
-
-        const getStats = (dateStr: string, sellerAccount: string) => {
-            if (!reportMap.has(dateStr)) {
-                reportMap.set(dateStr, new Map())
-            }
-
-            const dateMap = reportMap.get(dateStr)!
-            if (!dateMap.has(sellerAccount)) {
-                dateMap.set(sellerAccount, {
-                    shipped_qty: 0,
-                    shipped_amount: 0,
-                    delivered_qty: 0,
-                    delivered_amount: 0,
-                    returning_to_seller_qty: 0,
-                    returned_delivered_qty: 0,
-                    return_qty: 0,
-                    customer_return_delivered_qty: 0
-                })
-            }
-            return dateMap.get(sellerAccount)!
-        }
-
-        const { disabledAccounts } = await getDisabledOrderSyncStores(supabase)
         const disabledSet = new Set(disabledAccounts)
-
-        allOrders?.forEach((order: any) => {
-            const sellerAccount = order.online_stores?.seller_account || 'Unknown'
-            if (disabledSet.has(sellerAccount)) return
-            const price = parseFloat(order.price) || 0
-
-            // 1. Handle Shipped Metric (independent check)
-            // Use shipped_at timestamp if available
-            if (order.shipped_at) {
-                const shippedDate = new Date(order.shipped_at).toISOString().split('T')[0]
-                const stats = getStats(shippedDate, sellerAccount)
-                stats.shipped_qty++
-                stats.shipped_amount += price
-            } else if (order.order_status === 'Shipped') {
-                // Fallback: If status is 'Shipped' but no shipped_at (legacy?), use updated_at
-                const dateStr = new Date(order.updated_at).toISOString().split('T')[0]
-                const stats = getStats(dateStr, sellerAccount)
-                stats.shipped_qty++
-                stats.shipped_amount += price
-            }
-
-            // 2. Handle Delivered Metric (independent check)
-            // Use delivered_at timestamp if available
-            if (order.delivered_at) {
-                const deliveredDate = new Date(order.delivered_at).toISOString().split('T')[0]
-                const stats = getStats(deliveredDate, sellerAccount)
-                stats.delivered_qty++
-                stats.delivered_amount += price
-            }
-
-            // 3. Handle Other Statuses (based on current status & updated_at)
-            const dateStr = new Date(order.updated_at).toISOString().split('T')[0]
-            const stats = getStats(dateStr, sellerAccount)
-
-            switch (order.order_status) {
-                case 'Returning to Seller':
-                    stats.returning_to_seller_qty++
-                    break
-                case 'Returned Delivered':
-                    stats.returned_delivered_qty++
-                    break
-                case 'Customer Return':
-                    stats.return_qty++
-                    break
-                case 'Customer Return Delivered':
-                    stats.customer_return_delivered_qty++
-                    break
-            }
-        })
-
-        // Convert to array format, sorted by date descending
-        const result: Array<{
-            date: string
-            seller_account: string
-            shipped_qty: number
-            shipped_amount: number
-            delivered_qty: number
-            delivered_amount: number
-            returning_to_seller_qty: number
-            returned_delivered_qty: number
-            return_qty: number
-            customer_return_delivered_qty: number
-        }> = []
-
-        const sortedDates = Array.from(reportMap.keys()).sort((a, b) => b.localeCompare(a))
-
-        sortedDates.forEach(date => {
-            const dateMap = reportMap.get(date)!
-            dateMap.forEach((stats, sellerAccount) => {
-                result.push({
-                    date,
-                    seller_account: sellerAccount,
-                    ...stats
-                })
-            })
-        })
+        const result: DailySalesRow[] = rpcRows
+            .filter((r: any) => !disabledSet.has(String(r.seller_account || '')))
+            .map((r: any) => ({
+                date: String(r.date),
+                seller_account: String(r.seller_account || 'Unknown'),
+                shipped_qty: Number(r.shipped_qty) || 0,
+                shipped_amount: Number(r.shipped_amount) || 0,
+                delivered_qty: Number(r.delivered_qty) || 0,
+                delivered_amount: Number(r.delivered_amount) || 0,
+                returning_to_seller_qty: Number(r.returning_to_seller_qty) || 0,
+                returned_delivered_qty: Number(r.returned_delivered_qty) || 0,
+                return_qty: Number(r.return_qty) || 0,
+                customer_return_delivered_qty: Number(r.customer_return_delivered_qty) || 0,
+            }))
 
         cachedDailySalesReport = result
         cachedDailySalesReportTime = now
@@ -1823,7 +1628,7 @@ export async function getDailySalesReport(params?: { forceRefresh?: boolean } | 
     }
 }
 
-// Get Order Summary Report - aggregated by seller account
+// Get Order Summary Report - aggregated by seller account (Fast SQL RPC)
 export async function getOrderSummaryReport(params?: { forceRefresh?: boolean } | boolean): Promise<OrderSummaryRow[]> {
     const forceRefresh = typeof params === 'boolean' ? params : !!params?.forceRefresh
     const now = Date.now()
@@ -1834,188 +1639,52 @@ export async function getOrderSummaryReport(params?: { forceRefresh?: boolean } 
     const supabase = await createClient()
 
     try {
-        // 1. Get ALL Seller Accounts (excluding Product-Listing-Only stores)
-        const { data: rawStores, error: storeError } = await supabase
-            .from('online_stores')
-            .select('id, seller_account')
-            .order('seller_account')
+        const [{ data: rawStores, error: storeError }, { data: rpcData, error: rpcError }] = await Promise.all([
+            supabase.from('online_stores').select('id, seller_account').order('seller_account'),
+            supabase.rpc('get_daraz_order_summary_report')
+        ])
 
         if (storeError) throw storeError
+        if (rpcError) throw rpcError
+
         const enrichedStores = await enrichStoresWithSyncModes((rawStores || []) as any[], supabase)
         const disabledSet = new Set(enrichedStores.filter((s: any) => s.order_sync_enabled === false).map((s: any) => s.seller_account))
-        const stores = enrichedStores.filter((s: any) => s.order_sync_enabled !== false)
+        const activeStores = enrichedStores.filter((s: any) => s.order_sync_enabled !== false)
 
-        // Initialize map
-        const summaryMap = new Map<string, {
-            shipped_qty: number
-            shipped_amount: number
-            delivered_qty: number
-            delivered_amount: number
-            returning_to_seller_qty: number
-            returned_delivered_qty: number
-            return_qty: number
-            customer_return_delivered_qty: number
-            remain_qty: number
-        }>()
-
-        stores?.forEach((store: any) => {
+        const summaryMap = new Map<string, OrderSummaryRow>()
+        activeStores.forEach((store: any) => {
             if (store.seller_account) {
                 summaryMap.set(store.seller_account, {
+                    seller_account: store.seller_account,
                     shipped_qty: 0,
                     shipped_amount: 0,
                     delivered_qty: 0,
-                    delivered_amount: 0,
                     returning_to_seller_qty: 0,
                     returned_delivered_qty: 0,
                     return_qty: 0,
                     customer_return_delivered_qty: 0,
-                    remain_qty: 0
+                    remain_qty: 0,
                 })
             }
         })
 
-        // 2. Fetch ALL non-deleted orders (Removing strict status filter to catch everything)
-        // We select 'statuses' array column if available, or just use order_status
-        // Note: daraz_orders_with_totals view should ideally have 'statuses' array. 
-        // If not, we rely on order_status. 
-        // Checking previous code: getAllDarazOrders uses "statuses.cs.{...}". 
-        // We assume 'statuses' column exists in standard table/view or we need to fetch it.
-        // If 'statuses' is not in the view, we might miss item-level statuses. 
-        // Let's safe-guard: select * or at least commonly needed columns.
-        const storeNameById = new Map<string, string>()
-        enrichedStores.forEach((s: any) => {
-            if (s.id) storeNameById.set(String(s.id), String(s.seller_account || 'Unknown'))
-        })
-
-        let allOrders: any[] = []
-        let page = 0
-        const pageSize = 1000
-
-        while (true) {
-            const from = page * pageSize
-            const to = from + pageSize - 1
-
-            const { data: orders, error } = await supabase
-                .from('daraz_orders')
-                .select('order_status, price, store_id, statuses')
-                .or('deleted.is.null,deleted.eq.false')
-                .range(from, to)
-
-            if (error) throw error
-
-            if (!orders || orders.length === 0) break
-
-            allOrders = allOrders.concat(
-                orders.map((o: any) => ({
-                    ...o,
-                    seller_account: storeNameById.get(String(o.store_id || '')) || 'Unknown',
-                }))
-            )
-
-            if (orders.length < pageSize) break
-            page++
+        for (const r of (rpcData || []) as any[]) {
+            const acc = String(r.seller_account || 'Unknown')
+            if (disabledSet.has(acc)) continue
+            summaryMap.set(acc, {
+                seller_account: acc,
+                shipped_qty: Number(r.shipped_qty) || 0,
+                shipped_amount: Number(r.shipped_amount) || 0,
+                delivered_qty: Number(r.delivered_qty) || 0,
+                returning_to_seller_qty: Number(r.returning_to_seller_qty) || 0,
+                returned_delivered_qty: Number(r.returned_delivered_qty) || 0,
+                return_qty: Number(r.return_qty) || 0,
+                customer_return_delivered_qty: Number(r.customer_return_delivered_qty) || 0,
+                remain_qty: Number(r.remain_qty) || 0,
+            })
         }
 
-        // 3. Aggregate Data with Hybrid Matching Priority
-        allOrders?.forEach((order: any) => {
-            const sellerAccount = order.seller_account || 'Unknown'
-            if (disabledSet.has(sellerAccount)) return
-            const price = parseFloat(order.price) || 0
-            const mainStatus = order.order_status
-            const itemStatuses = order.statuses || [] // Array of strings
-
-            // Helper to check if status exists in Main OR Items
-            const hasStatus = (target: string) => {
-                return mainStatus === target || itemStatuses.includes(target)
-            }
-
-            if (!summaryMap.has(sellerAccount)) {
-                summaryMap.set(sellerAccount, {
-                    shipped_qty: 0,
-                    shipped_amount: 0,
-                    delivered_qty: 0,
-                    delivered_amount: 0,
-                    returning_to_seller_qty: 0,
-                    returned_delivered_qty: 0,
-                    return_qty: 0,
-                    customer_return_delivered_qty: 0,
-                    remain_qty: 0
-                })
-            }
-
-            const stats = summaryMap.get(sellerAccount)!
-
-            // Priority Logic: Assign to ONE bucket (mutually exclusive columns) based on significance
-            let assigned = false
-
-            // 1. Customer Return Delivered
-            if (hasStatus('Customer Return Delivered')) {
-                stats.customer_return_delivered_qty++
-                assigned = true
-            }
-            // 2. Customer Return
-            else if (hasStatus('Customer Return')) {
-                stats.return_qty++
-                assigned = true
-            }
-            // 3. Returned Delivered
-            else if (hasStatus('Returned Delivered')) {
-                stats.returned_delivered_qty++
-                assigned = true
-            }
-            // 4. Returning to Seller
-            else if (hasStatus('Returning to Seller')) {
-                stats.returning_to_seller_qty++
-                assigned = true
-            }
-            // 5. Delivered
-            else if (hasStatus('Delivered')) {
-                stats.delivered_qty++
-                // Only add amount to Delivered Amount if it's actually Delivered
-                stats.delivered_amount += price
-                assigned = true
-            }
-            // 6. Shipped (Remain) - Catch-all for "Shipped" but not yet final
-            // Also explicitly check for 'Shipped' status
-            else if (mainStatus === 'Shipped') {
-                stats.remain_qty++
-                assigned = true
-            }
-
-            // "Shipped Qty" (Total Dispatched)
-            // Increment for ANY of the above categories, plus 'Ready to Ship' if we wanted, 
-            // but usually this report tracks post-dispatch.
-            // If it was assigned to any category OR it is 'Shipped', count it.
-            // Also include 'Delivery Failed' in the Total count if we want them to appear in the grand total 
-            // even if they don't have a specific column (user asked to fix discrepancies).
-            // Currently, 'Delivery Failed' falls through 'assigned=false'.
-
-            // LOGIC: If it was assigned to a bucket, OR matches generic Shipped/Failed Dispatched states
-            // We want to match the "Total" of 1174 from before roughly, which included:
-            // Delivered + Returning + Returned + Return + ReturnDelivered + Remain.
-            // If 'Delivery Failed' was missing before, adding it to Shipped Total might increase the total vs before.
-            // Let's stick to: If it's a "Dispatched" status, increment Shipped Qty/Amount.
-
-            const dispatchedStatuses = [
-                'Shipped', 'Delivered', 'Returning to Seller', 'Returned Delivered',
-                'Customer Return', 'Customer Return Delivered', 'Delivery Failed',
-                'Fail Delivered', 'Lost', 'Damaged'
-            ]
-
-            // Check if order is roughly "Post-Dispatch" logic
-            const isDispatched = dispatchedStatuses.includes(mainStatus) || dispatchedStatuses.some(s => itemStatuses.includes(s))
-
-            if (isDispatched) {
-                stats.shipped_qty++
-                stats.shipped_amount += price
-            }
-        })
-
-        // 4. Convert and Sort
-        const result = Array.from(summaryMap.entries()).map(([seller_account, stats]) => ({
-            seller_account,
-            ...stats
-        })).sort((a, b) => a.seller_account.localeCompare(b.seller_account))
+        const result = Array.from(summaryMap.values()).sort((a, b) => a.seller_account.localeCompare(b.seller_account))
 
         cachedOrderSummaryReport = result
         cachedOrderSummaryReportTime = now

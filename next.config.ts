@@ -58,9 +58,7 @@ const nextConfig: NextConfig = {
     optimizePackageImports: [
       'lucide-react', 
       'date-fns', 
-      'lodash', 
       '@radix-ui/react-dialog', 
-      'recharts',
       'react-select',
       'zod',
       'axios',

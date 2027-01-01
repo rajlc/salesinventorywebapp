@@ -1,8 +1,12 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 import { revalidatePath } from 'next/cache'
 
 export async function POST(req: Request) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const body = await req.json()
         const items: Array<{

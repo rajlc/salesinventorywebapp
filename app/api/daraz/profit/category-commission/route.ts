@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 import {
     loadAllCategoryCommissions,
     getActiveDarazOtherFees,
@@ -9,6 +10,9 @@ import {
 
 // GET /api/daraz/profit/category-commission?path=Sports & Outdoors > ... > Fitness Gloves
 export async function GET(req: NextRequest) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const { searchParams } = new URL(req.url)
         const path = searchParams.get('path')
@@ -41,6 +45,9 @@ export async function GET(req: NextRequest) {
 // POST /api/daraz/profit/category-commission
 // Body: { paths: string[] } — Batch lookup
 export async function POST(req: NextRequest) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const body = await req.json()
         const paths: string[] = Array.isArray(body.paths) ? body.paths : []

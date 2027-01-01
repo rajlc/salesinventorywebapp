@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { replyToReview } from '@/features/reviews/actions/review-actions'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 
 export async function POST(request: NextRequest) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const body = await request.json()
         const { storeId, reviewId, replyContent } = body

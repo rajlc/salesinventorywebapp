@@ -179,57 +179,42 @@ export async function getProductsStock(productIds: string[]): Promise<Record<str
     return Object.fromEntries(map)
 }
 
-async function getAllStockTotalsMap(): Promise<Map<string, number>> {
-    return withMemoryCache('stock_ledger:all_totals_map_v2', 60_000, async () => {
+async function calculateProductStocks(rawProductIds: string[]): Promise<Map<string, number>> {
+    const stockMap = new Map<string, number>()
+    const productIds = Array.from(new Set(rawProductIds.filter(Boolean)))
+    if (productIds.length === 0) return stockMap
+
+    const cacheKey = `stock_rpc:v1:${[...productIds].sort().join(',')}`
+    return withMemoryCache(cacheKey, 60_000, async () => {
         const supabase = await createClient()
         const map = new Map<string, number>()
-        const BATCH_SIZE = 1000
-
-        // Fetch first 2 pages (up to 2,000 products) in parallel for speed, then continue if needed
-        const [page0, page1] = await Promise.all([
-            supabase.from('stock_ledger_view').select('id, total_stock').range(0, BATCH_SIZE - 1),
-            supabase.from('stock_ledger_view').select('id, total_stock').range(BATCH_SIZE, BATCH_SIZE * 2 - 1)
-        ])
-
-        if (page0.error) console.error('Error fetching stock_ledger_view page 0:', page0.error)
-        if (page1.error) console.error('Error fetching stock_ledger_view page 1:', page1.error)
-
-        page0.data?.forEach((item: any) => {
-            map.set(item.id, Number(item.total_stock) || 0)
-        })
-        page1.data?.forEach((item: any) => {
-            map.set(item.id, Number(item.total_stock) || 0)
-        })
-
-        let page = 2
-        let lastLen = page1.data?.length || 0
-        while (lastLen === BATCH_SIZE && page < 20) {
-            const { data, error } = await supabase
-                .from('stock_ledger_view')
-                .select('id, total_stock')
-                .range(page * BATCH_SIZE, (page + 1) * BATCH_SIZE - 1)
-
-            if (error || !data || data.length === 0) break
-            data.forEach((item: any) => {
-                map.set(item.id, Number(item.total_stock) || 0)
-            })
-            lastLen = data.length
-            page++
+        const CHUNK_SIZE = 400
+        const chunks: string[][] = []
+        for (let i = 0; i < productIds.length; i += CHUNK_SIZE) {
+            chunks.push(productIds.slice(i, i + CHUNK_SIZE))
         }
+
+        const results = await Promise.all(
+            chunks.map(async (chunk) => {
+                const { data, error } = await supabase.rpc('get_product_stocks', { p_product_ids: chunk })
+                if (error) {
+                    console.error('[getOrdersStockInfo] get_product_stocks RPC error:', error.message)
+                    return []
+                }
+                return Array.isArray(data) ? data : []
+            })
+        )
+
+        for (const rows of results) {
+            for (const item of rows) {
+                map.set(String(item.id), Number(item.total_stock) || 0)
+            }
+        }
+
+        productIds.forEach(id => {
+            if (!map.has(id)) map.set(id, 0)
+        })
 
         return map
     })
-}
-
-async function calculateProductStocks(rawProductIds: string[]): Promise<Map<string, number>> {
-    const stockMap = new Map<string, number>()
-    const productIds = rawProductIds.filter(Boolean)
-    if (productIds.length === 0) return stockMap
-
-    const fullMap = await getAllStockTotalsMap()
-    productIds.forEach(id => {
-        stockMap.set(id, fullMap.get(id) ?? 0)
-    })
-
-    return stockMap
 }

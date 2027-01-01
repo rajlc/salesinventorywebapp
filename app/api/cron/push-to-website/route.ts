@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import { revalidatePath } from 'next/cache'
+import { authorizeCronRequest } from '@/lib/cron/cron-helpers'
 
 function getEcommerceSupabaseClient() {
     const url = process.env.NEXT_PUBLIC_ECOMMERCE_SUPABASE_URL
@@ -46,6 +47,11 @@ function parseHighlights(html: string | null): string[] {
 }
 
 export async function GET(request: NextRequest) {
+    const authorized = await authorizeCronRequest(request)
+    if (!authorized) {
+        return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 })
+    }
+
     const startTime = Date.now()
 
     try {

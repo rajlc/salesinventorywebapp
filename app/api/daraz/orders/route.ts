@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse, after } from 'next/server'
 import { createClient, createAdminClient } from '@/lib/supabase/server'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 import crypto from 'crypto'
 import axios from 'axios'
 import { syncOrderPurchaseCost } from '@/features/sales/actions/report-actions'
@@ -58,6 +59,9 @@ function getProminentStatus(statuses: string[]): string {
 }
 
 export async function GET(request: NextRequest) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     const searchParams = request.nextUrl.searchParams
     const storeId = searchParams.get('storeId')
 
@@ -89,13 +93,15 @@ export async function GET(request: NextRequest) {
     const source = searchParams.get('source')
     if (source === 'db') {
         try {
-            const payload = await withMemoryCache(`daraz_orders:api_db:${storeId}`, 30_000, async () => {
+            const limitParam = Math.min(Math.max(parseInt(searchParams.get('limit') || '250', 10) || 250, 1), 1000)
+            const payload = await withMemoryCache(`daraz_orders:api_db:${storeId}:${limitParam}`, 30_000, async () => {
                 const { data: localOrders, error: localError } = await supabase
                     .from('daraz_orders')
                     .select('order_id, order_number, store_id, order_status, statuses, items_detail, price, items_count, daraz_created_at, tracking_code, invoice_number, shipping_name, customer_first_name, customer_last_name, deleted, updated_at')
                     .eq('store_id', storeId)
                     .or('deleted.is.null,deleted.eq.false')
                     .order('daraz_created_at', { ascending: false })
+                    .limit(limitParam)
 
                 if (localError) throw localError
                 return { orders: localOrders || [], count: localOrders?.length || 0 }

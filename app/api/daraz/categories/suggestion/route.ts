@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import axios from 'axios'
 import { createAdminClient } from '@/lib/supabase/server'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 import { getValidAccessToken, buildSignedParams, API_URL } from '@/lib/daraz/client'
 import { searchDarazCategories, type DarazCategoryLeaf } from '@/lib/daraz/category-service'
 
@@ -41,6 +42,9 @@ async function tryDarazSuggestion(productName: string): Promise<Array<{ id: numb
 }
 
 export async function GET(request: NextRequest) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const productName = new URL(request.url).searchParams.get('productName')?.trim()
         if (!productName || productName.startsWith('[Image Only]') || productName.length < 2) {

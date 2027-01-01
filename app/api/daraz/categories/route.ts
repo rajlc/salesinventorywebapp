@@ -2,12 +2,16 @@ import { NextRequest, NextResponse } from 'next/server'
 import axios from 'axios'
 import { getValidAccessToken, buildSignedParams, API_URL } from '@/lib/daraz/client'
 import { createAdminClient } from '@/lib/supabase/server'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 
 // GET /api/daraz/categories
 // Returns the full Daraz category tree for Nepal
 // Client caches this in sessionStorage
 
 export async function GET(request: NextRequest) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         // Get first active store's token (category tree is not account-specific)
         const supabase = await createAdminClient()

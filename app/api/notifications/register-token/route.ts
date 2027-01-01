@@ -13,8 +13,8 @@ export async function POST(request: NextRequest) {
         const body = await request.json().catch(() => ({}))
         const { pushToken, platform, deviceName } = body
 
-        if (!pushToken || typeof pushToken !== 'string') {
-            return NextResponse.json({ error: 'pushToken is required' }, { status: 400 })
+        if (!pushToken || typeof pushToken !== 'string' || pushToken.length > 512 || !/^[A-Za-z0-9_\-:.\[\]]+$/.test(pushToken)) {
+            return NextResponse.json({ error: 'Valid pushToken is required' }, { status: 400 })
         }
 
         const supabase = await createAdminClient()

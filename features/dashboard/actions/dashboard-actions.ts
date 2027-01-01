@@ -77,23 +77,6 @@ export interface DashboardMetrics {
     }
 }
 
-// Helper for Daraz order status counting directly from indexed daraz_orders table
-const getDarazCount = async (supabase: any, status: string, todayOnlyDateField?: string, todayStartIso?: string, todayStr?: string) => {
-    let query = supabase
-        .from('daraz_orders')
-        .select('id', { count: 'exact', head: true })
-        .or('deleted.is.null,deleted.eq.false')
-        .or(`order_status.eq."${status}",statuses.cs.{${status}}`)
-
-    if (todayOnlyDateField && todayStartIso && todayStr) {
-        query = query.or(`${todayOnlyDateField}.gte.${todayStartIso},order_date.eq.${todayStr}`)
-    }
-
-    const { count, error } = await query
-    if (error) return 0
-    return count || 0
-}
-
 // GlobalThis-backed cached aggregate metrics for instant dashboard rendering (survives HMR & coalesces concurrent requests)
 const fetchDashboardAggregateMetrics = async (
     todayStr: string,
@@ -110,12 +93,7 @@ const fetchDashboardAggregateMetrics = async (
         const supabase = await createAdminClient()
 
         const [
-            darazPending,
-            darazPacked,
-            darazReadyToShip,
-            darazShipped,
-            darazReturnedDelivered,
-            darazCustomerReturnDelivered,
+            darazCountsRes,
             websiteTodayRes,
             storeTodayRes,
             purchaseTodayRes,
@@ -130,13 +108,11 @@ const fetchDashboardAggregateMetrics = async (
             openRemindersRes,
             pendingSupplierDue
         ] = await Promise.all([
-            // Daraz Status Counts from indexed daraz_orders table (2ms vs 1500ms on view)
-            getDarazCount(supabase, 'Pending'),
-            getDarazCount(supabase, 'Packed'),
-            getDarazCount(supabase, 'Ready to Ship'),
-            getDarazCount(supabase, 'Shipped', 'shipped_at', todayStartIso, todayStr),
-            getDarazCount(supabase, 'Returned Delivered', 'returned_delivered_at', todayStartIso, todayStr),
-            getDarazCount(supabase, 'Customer Return Delivered', 'customer_return_delivered_at', todayStartIso, todayStr),
+            // All 6 Daraz Status Counts in a single indexed RPC pass (replaces 6 parallel full-table scans)
+            supabase.rpc('get_dashboard_daraz_counts', {
+                p_today_start: todayStartIso,
+                p_today_str: todayStr
+            }),
 
             // Website Sales Today
             supabase
@@ -235,6 +211,13 @@ const fetchDashboardAggregateMetrics = async (
             getPendingSupplierDue({ fiscalYearId: fyId, endDate: fyEnd }).catch(() => 0)
         ])
 
+        const darazRow = Array.isArray(darazCountsRes?.data) ? darazCountsRes.data[0] : darazCountsRes?.data
+        const darazPending = Number(darazRow?.pending_count) || 0
+        const darazPacked = Number(darazRow?.packed_count) || 0
+        const darazReadyToShip = Number(darazRow?.ready_to_ship_count) || 0
+        const darazShipped = Number(darazRow?.shipped_today_count) || 0
+        const darazReturnedDelivered = Number(darazRow?.returned_delivered_today_count) || 0
+        const darazCustomerReturnDelivered = Number(darazRow?.customer_return_delivered_today_count) || 0
         const darazTotal = darazPending + darazPacked + darazReadyToShip + darazShipped + darazReturnedDelivered + darazCustomerReturnDelivered
 
         // --- Process Website Today ---

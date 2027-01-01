@@ -1,7 +1,11 @@
 import { NextResponse } from 'next/server'
 import { pushPriceToDaraz } from '@/features/sales/actions/avg-price-actions'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 
 export async function POST(request: Request) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const body = await request.json()
         const { productId, storeIds, price, customPrice } = body

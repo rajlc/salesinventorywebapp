@@ -324,8 +324,24 @@ async function _getDarazAvgPricesInner(days: number | string = 60) {
     // 1. Fetch soldQtyMap concurrently
     const soldQtyMapPromise = getSoldQuantitiesMap(daysNum)
 
-    // 2. Fetch inventory products from the reports view concurrently (PAGINATED FOR ALL 1000+ PRODUCTS)
-    const productsPromise = fetchAllRows(supabase, 'inventory_price_reports_view', '*')
+    // 2. Fetch inventory products & latest purchase prices via fast RPC (skips slow 8-CTE stock calculation)
+    const productsPromise = (async () => {
+        const PAGE = 1000
+        const out: any[] = []
+        for (let page = 0; page < 40; page++) {
+            const { data, error } = await supabase
+                .rpc('get_latest_product_prices')
+                .range(page * PAGE, (page + 1) * PAGE - 1)
+            if (error) {
+                console.warn('[getDarazAvgPrices] get_latest_product_prices RPC fallback:', error.message)
+                return fetchAllRows(supabase, 'inventory_price_reports_view', 'product_id, product_code, product_name, image_url, product_type, est_price, seller_sku, updated_at, last_price')
+            }
+            if (!data || data.length === 0) break
+            out.push(...data)
+            if (data.length < PAGE) break
+        }
+        return out
+    })()
 
     // 3. Fetch MRP prices concurrently (PAGINATED)
     const mrpPricesPromise = fetchAllRows(supabase, 'mrp_prices', 'inventory_id, product_name, mrp_price', [

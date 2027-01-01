@@ -195,13 +195,52 @@ function calculateOrderFinancials(order: any, priceMap: Record<string, any>) {
 const getCachedPriceReportCatalog = unstable_cache(
     async () => {
         const supabase = await createAdminClient()
-        const { data } = await supabase
-            .from('inventory_price_reports_view')
-            .select('product_id, product_code, product_name, seller_sku1, seller_sku2, seller_sku3, seller_sku4, last_price, est_price')
-            .limit(5000)
-        return data || []
+        const PAGE = 1000
+        const [prices, skus] = await Promise.all([
+            (async () => {
+                const out: any[] = []
+                for (let page = 0; page < 10; page++) {
+                    const { data } = await supabase
+                        .rpc('get_latest_product_prices')
+                        .range(page * PAGE, (page + 1) * PAGE - 1)
+                    if (!data || data.length === 0) break
+                    out.push(...data)
+                    if (data.length < PAGE) break
+                }
+                return out
+            })(),
+            (async () => {
+                const out: any[] = []
+                for (let page = 0; page < 10; page++) {
+                    const { data } = await supabase
+                        .from('products')
+                        .select('id, seller_sku1, seller_sku2, seller_sku3, seller_sku4')
+                        .eq('is_deleted', false)
+                        .range(page * PAGE, (page + 1) * PAGE - 1)
+                    if (!data || data.length === 0) break
+                    out.push(...data)
+                    if (data.length < PAGE) break
+                }
+                return out
+            })()
+        ])
+        const skuById = new Map(skus.map((s: any) => [s.id, s]))
+        return prices.map((p: any) => {
+            const s = skuById.get(p.product_id)
+            return {
+                product_id: p.product_id,
+                product_code: p.product_code,
+                product_name: p.product_name,
+                seller_sku1: s?.seller_sku1 ?? null,
+                seller_sku2: s?.seller_sku2 ?? null,
+                seller_sku3: s?.seller_sku3 ?? null,
+                seller_sku4: s?.seller_sku4 ?? null,
+                last_price: p.last_price,
+                est_price: p.est_price,
+            }
+        })
     },
-    ['inventory-price-reports-catalog-cache'],
+    ['inventory-price-reports-catalog-cache-v2'],
     { revalidate: 60 }
 )
 

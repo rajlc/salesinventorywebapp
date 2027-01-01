@@ -588,9 +588,12 @@ Deno.serve(async (req) => {
         const resolvedBuyerId = (buyerId && buyerId !== 'undefined') ? buyerId : (existingSession?.buyer_id || buyerId);
         
         if (isGenericTitle && resolvedBuyerId && resolvedBuyerId !== 'undefined') {
+            const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
             const { data: orderData } = await supabase
                 .from('daraz_orders')
                 .select('customer_name, shipping_name, customer_first_name, customer_last_name')
+                .eq('store_id', store.id)
+                .gte('order_date', ninetyDaysAgo)
                 .contains('items_detail', JSON.stringify([{ buyer_id: Number(resolvedBuyerId) }]))
                 .limit(1)
                 .maybeSingle();

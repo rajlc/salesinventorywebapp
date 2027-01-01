@@ -1,8 +1,12 @@
 import { NextResponse } from 'next/server'
 import { pushStockToDaraz } from '@/features/sales/actions/avg-price-actions'
 import { createAdminClient } from '@/lib/supabase/server'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 
 export async function POST(request: Request) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const body = await request.json()
         const { updates } = body // Expected: { updates: [{ sku, store_id, quantity }] }

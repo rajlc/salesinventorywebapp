@@ -21,6 +21,7 @@ import {
     runLossOrderMonitor,
 } from '@/lib/daraz/loss-order-monitor-service'
 import { getTelegramBotSettings } from '@/lib/daraz/telegram-bot-service'
+import { withMemoryCache, invalidateMemoryCachePrefix } from '@/lib/cache/memory-cache'
 
 export const maxDuration = 120
 
@@ -55,15 +56,15 @@ export async function GET(req: NextRequest) {
             return NextResponse.json({ success: true, products })
         }
 
-        const [history, tg, lossState] = await Promise.all([
-            getSupportHistory(supabase, scope.userId),
-            getTelegramBotSettings(supabase),
-            getLossOrderAlertsState(supabase),
-        ])
+        const userId = scope.userId
+        const payload = await withMemoryCache(`ai_support:init:${userId}`, 5_000, async () => {
+            const [history, tg, lossState] = await Promise.all([
+                getSupportHistory(supabase, userId),
+                getTelegramBotSettings(supabase),
+                getLossOrderAlertsState(supabase),
+            ])
 
-        return NextResponse.json({
-            success: true,
-            data: {
+            return {
                 messages: history,
                 commands: SUPPORT_COMMANDS,
                 loss_alerts: {
@@ -82,7 +83,12 @@ export async function GET(req: NextRequest) {
                         ? `${tg.bot_token.slice(0, 6)}•••${tg.bot_token.slice(-4)}`
                         : '',
                 },
-            },
+            }
+        })
+
+        return NextResponse.json({
+            success: true,
+            data: payload,
         })
     } catch (err: any) {
         console.error('[API GET /api/daraz/ai-support] Error:', err)
@@ -104,6 +110,7 @@ export async function POST(req: NextRequest) {
 
         const body = await req.json().catch(() => ({}))
         const supabase = await createAdminClient()
+        invalidateMemoryCachePrefix(`ai_support:init:${scope.userId}`)
 
         if (body.action === 'clear') {
             await saveSupportHistory(supabase, scope.userId, [])

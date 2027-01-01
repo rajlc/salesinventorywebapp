@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
+import { isAllowedProxyImageUrl } from '@/lib/auth/api-auth'
 import sharp from 'sharp'
 
 export async function GET(req: NextRequest) {
@@ -34,6 +35,14 @@ export async function GET(req: NextRequest) {
                 'Access-Control-Allow-Origin': '*',
                 'Content-Type': 'text/plain'
             }
+        })
+    }
+
+    // SSRF guard: when proxying an arbitrary ?url= param, restrict to trusted public image CDNs
+    if (directUrl && !isAllowedProxyImageUrl(imageUrl)) {
+        return new NextResponse('Blocked upstream image host', {
+            status: 403,
+            headers: { 'Content-Type': 'text/plain' }
         })
     }
 

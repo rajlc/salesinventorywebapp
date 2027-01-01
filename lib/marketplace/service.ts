@@ -109,40 +109,40 @@ export async function saveSettings(
 // ── Stock Ledger & External Ecommerce Prices (cached safely) ───────────────
 
 async function loadPositiveStockLedgerMapSafe(
-    supabase: any
+    supabase: any,
+    productIds: string[]
 ): Promise<{ ok: boolean; map: Map<string, { name: string; stock: number }> }> {
-    return withMemoryCache('mp_stock_ledger_map_v1', 90_000, async () => {
+    const uniqueIds = Array.from(new Set(productIds.filter(Boolean)))
+    if (uniqueIds.length === 0) return { ok: true, map: new Map() }
+    const cacheKey = `mp_stock_rpc_v2:${uniqueIds.length}:${uniqueIds[0] || ''}:${uniqueIds[uniqueIds.length - 1] || ''}`
+    return withMemoryCache(cacheKey, 90_000, async () => {
         const map = new Map<string, { name: string; stock: number }>()
         try {
-            const PAGE = 1000
-            for (let from = 0; from < 10000; from += PAGE) {
-                const res = await withTimeout(
-                    Promise.resolve(
-                        supabase
-                            .from('stock_ledger_view')
-                            .select('id, product_name, total_stock')
-                            .gt('total_stock', 0)
-                            .range(from, from + PAGE - 1)
-                    ),
-                    5500,
-                    { data: null, error: { message: 'timeout' } } as any
+            const parts = chunk(uniqueIds, 400)
+            const results = await Promise.all(
+                parts.map((part) =>
+                    withTimeout(
+                        Promise.resolve(supabase.rpc('get_product_stocks', { p_product_ids: part })),
+                        8000,
+                        { data: null, error: { message: 'timeout' } } as any
+                    )
                 )
+            )
+            for (const res of results) {
                 if (res.error) {
-                    console.warn('[MasterProducts] stock_ledger_view warning:', res.error.message)
+                    console.warn('[MasterProducts] get_product_stocks warning:', res.error.message)
                     return { ok: false, map }
                 }
-                const rows = res.data || []
-                for (const r of rows) {
-                    map.set(String(r.id), {
-                        name: String(r.product_name || ''),
-                        stock: Number(r.total_stock || 0),
-                    })
+                for (const r of res.data || []) {
+                    const qty = Number(r.total_stock || 0)
+                    if (qty > 0) {
+                        map.set(String(r.id), { name: '', stock: qty })
+                    }
                 }
-                if (rows.length < PAGE) break
             }
             return { ok: true, map }
         } catch (err: any) {
-            console.warn('[MasterProducts] stock_ledger_view error:', err?.message)
+            console.warn('[MasterProducts] get_product_stocks error:', err?.message)
             return { ok: false, map }
         }
     })
@@ -352,14 +352,13 @@ export async function buildBaseProducts(supabase: any, onlyIds?: string[]): Prom
     const allValidProdIds = Array.from(prodMap.keys())
     const allSkus = Array.from(skuOwner.keys())
 
-    // 3. Load supporting data in parallel: SKU prices, Daraz live prices/stock, Purchases, Wholesale prices, Combos, Stock Ledger, Manual Cost Logs
+    // 3. Load supporting data in parallel: SKU prices, Daraz live prices/stock, Purchases, Wholesale prices, Combos, Manual Cost Logs
     const [
         priceByKey,
         liveBySku,
         purchasesByProd,
         wholesaleByProd,
         combosByParent,
-        stockLedgerRes,
         manualCostLogs,
     ] = await Promise.all([
         // 3a. daraz_sku_prices
@@ -476,11 +475,16 @@ export async function buildBaseProducts(supabase: any, onlyIds?: string[]): Prom
             }
             return map
         })(),
-        // 3f. Stock Ledger total_stock map (cached & timeout-safe)
-        loadPositiveStockLedgerMapSafe(supabase),
         // 3g. Manual purchase price change logs
         getManualPurchasePriceLogsMap(supabase),
     ])
+
+    // 3f. Load targeted stock totals via fast get_product_stocks RPC (includes combo child IDs!)
+    const stockTargetIds = new Set<string>(allValidProdIds)
+    combosByParent.forEach((children) => {
+        for (const c of children) if (c.child_product_id) stockTargetIds.add(c.child_product_id)
+    })
+    const stockLedgerRes = await loadPositiveStockLedgerMapSafe(supabase, Array.from(stockTargetIds))
 
     const groups = new Map<string, BaseProduct & { _len: number; _hlLen: number; _titleLen: number }>()
     const ensure = (rep: string) => {

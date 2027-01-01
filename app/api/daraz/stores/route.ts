@@ -2,32 +2,35 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
 import { enrichStoresWithSyncModes } from '@/lib/daraz/store-sync-config'
 import { getRequestListingScope, filterStoresForScope } from '@/lib/daraz/listing-access'
+import { withMemoryCache } from '@/lib/cache/memory-cache'
 
 // GET /api/daraz/stores
 // Returns the list of all active online stores (seller accounts) enriched with sync mode flags
 
 export async function GET(request: NextRequest) {
     try {
+        const scope = await getRequestListingScope()
+        if (!scope.userId) {
+            return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 })
+        }
+
         const searchParams = request.nextUrl.searchParams
         const onlyOrderSync = searchParams.get('onlyOrderSync') === 'true'
         const onlyChatReview = searchParams.get('onlyChatReview') === 'true'
 
-        const supabase = await createAdminClient()
+        const allEnriched = await withMemoryCache('daraz_stores:active_enriched_v1', 60_000, async () => {
+            const supabase = await createAdminClient()
+            const { data: stores, error } = await supabase
+                .from('online_stores')
+                .select('id, seller_account, seller_id, company_name, is_active')
+                .eq('is_active', true)
 
-        const { data: stores, error } = await supabase
-            .from('online_stores')
-            .select('id, seller_account, seller_id, company_name, is_active')
-            .eq('is_active', true)
-
-        if (error) {
-            return NextResponse.json({ error: error.message }, { status: 500 })
-        }
-
-        let enriched = await enrichStoresWithSyncModes(stores || [], supabase)
+            if (error) throw new Error(error.message)
+            return enrichStoresWithSyncModes(stores || [], supabase)
+        })
 
         // Daraz Listing staff only ever see the stores they were given permission for
-        const scope = await getRequestListingScope()
-        enriched = filterStoresForScope(scope, enriched)
+        let enriched = filterStoresForScope(scope, allEnriched)
 
         if (onlyOrderSync) {
             enriched = enriched.filter(s => s.order_sync_enabled !== false)

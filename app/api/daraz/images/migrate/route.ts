@@ -2,12 +2,16 @@ import { NextRequest, NextResponse } from 'next/server'
 import { getValidAccessToken } from '@/lib/daraz/client'
 import { migrateImageToDaraz } from '@/lib/daraz/image-migrate'
 import { createAdminClient } from '@/lib/supabase/server'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 
 // POST /api/daraz/images/migrate
 // Body: { imageUrl: string, storeId?: string }
 // Migrates a Supabase image URL to Daraz CDN (slatic.net)
 
 export async function POST(request: NextRequest) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const { imageUrl, storeId } = await request.json()
 

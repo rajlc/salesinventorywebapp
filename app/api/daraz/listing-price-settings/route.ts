@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
 import { getRequestListingScope } from '@/lib/daraz/listing-access'
+import { requireApiAuth } from '@/lib/auth/api-auth'
+import { withMemoryCache, invalidateMemoryCachePrefix } from '@/lib/cache/memory-cache'
 
 export interface ListingPriceSettings {
     salesProfitPercent: number
@@ -32,15 +34,20 @@ function sanitizeSettings(raw: any): ListingPriceSettings {
 
 // GET /api/daraz/listing-price-settings
 export async function GET() {
-    try {
-        const supabase = await createAdminClient()
-        const { data } = await supabase
-            .from('app_settings')
-            .select('value')
-            .eq('key', SETTINGS_KEY)
-            .maybeSingle()
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
 
-        const settings = sanitizeSettings(data?.value)
+    try {
+        const settings = await withMemoryCache('daraz_listing_price_settings:v1', 60_000, async () => {
+            const supabase = await createAdminClient()
+            const { data } = await supabase
+                .from('app_settings')
+                .select('value')
+                .eq('key', SETTINGS_KEY)
+                .maybeSingle()
+
+            return sanitizeSettings(data?.value)
+        })
         return NextResponse.json({ success: true, settings })
     } catch (err: any) {
         console.warn('[ListingPriceSettings] GET fallback to defaults:', err?.message || err)
@@ -76,6 +83,7 @@ export async function POST(request: NextRequest) {
 
         if (error) throw error
 
+        invalidateMemoryCachePrefix('daraz_listing_price_settings:')
         return NextResponse.json({ success: true, settings })
     } catch (err: any) {
         console.error('[ListingPriceSettings] POST error:', err?.message || err)

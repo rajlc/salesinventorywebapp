@@ -15,6 +15,7 @@ import {
     deterministicImageId,
     normalizeDraftImages,
 } from '@/lib/connector-v1/serializer'
+import { withMemoryCache, invalidateMemoryCachePrefix } from '@/lib/cache/memory-cache'
 
 const unauthorized = () => NextResponse.json({ error: 'Not authenticated' }, { status: 401 })
 const readOnly = () => NextResponse.json({ error: 'You have view-only access to Daraz Listing' }, { status: 403 })
@@ -25,15 +26,18 @@ export async function GET() {
         const scope = await getRequestListingScope()
         if (!scope.userId) return unauthorized()
 
-        const supabase = await createAdminClient()
-        const { data, error } = await supabase
-            .from('daraz_draft_listings')
-            .select('*')
-            .order('created_at', { ascending: false })
+        const rawDrafts = await withMemoryCache('daraz_drafts:all_v1', 8_000, async () => {
+            const supabase = await createAdminClient()
+            const { data, error } = await supabase
+                .from('daraz_draft_listings')
+                .select('*')
+                .order('created_at', { ascending: false })
 
-        if (error) throw error
+            if (error) throw error
+            return data || []
+        })
 
-        const normalized = filterVisibleDrafts(scope, data || []).map((item: any) => ({
+        const normalized = filterVisibleDrafts(scope, rawDrafts).map((item: any) => ({
             ...item,
             product_link: item.attributes?.product_link || null,
             draft_type: item.attributes?.draft_type || null,
@@ -237,6 +241,7 @@ export async function POST(req: NextRequest) {
         }
 
         if (error) throw error
+        invalidateMemoryCachePrefix('daraz_drafts:')
 
         const normalizedData = data ? {
             ...data,
@@ -505,6 +510,7 @@ export async function PATCH(req: NextRequest) {
                 : (data.attributes?.mega_campaign_price !== undefined && data.attributes?.mega_campaign_price !== null ? Number(data.attributes.mega_campaign_price) : null)
         } : data
 
+        invalidateMemoryCachePrefix('daraz_drafts:')
         return NextResponse.json({ success: true, data: normalizedData })
     } catch (err: any) {
         return NextResponse.json({ error: err.message }, { status: 500 })
@@ -547,6 +553,7 @@ export async function DELETE(req: NextRequest) {
             await deleteUnusedMobileCaptureUrls(supabase, draftImageUrls, { ignoreDraftId: id }).catch(() => {})
         }
 
+        invalidateMemoryCachePrefix('daraz_drafts:')
         return NextResponse.json({ success: true })
     } catch (err: any) {
         return NextResponse.json({ error: err.message }, { status: 500 })

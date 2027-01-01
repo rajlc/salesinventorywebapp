@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse, after } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 import { syncSingleDarazOrderAction } from '@/features/sales/actions/daraz-sync-order'
 import {
     enqueueReturnOrderAlerts,
@@ -10,6 +11,9 @@ import {
 export const maxDuration = 60
 
 export async function POST(request: NextRequest) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const body = await request.json()
         const { orderId, storeId } = body

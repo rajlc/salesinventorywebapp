@@ -2,11 +2,15 @@ import { NextRequest, NextResponse } from 'next/server'
 import axios from 'axios'
 import { getValidAccessToken, buildSignedParams, API_URL } from '@/lib/daraz/client'
 import { createAdminClient } from '@/lib/supabase/server'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 
 // GET /api/daraz/categories/attributes?category_id=8704
 // Returns dynamic attributes for a specific Daraz category
 
 export async function GET(request: NextRequest) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     const searchParams = request.nextUrl.searchParams
     const categoryId = searchParams.get('category_id')
 

@@ -1,7 +1,11 @@
 import { createAdminClient } from '@/lib/supabase/server'
+import { requireApiAuth } from '@/lib/auth/api-auth'
 import { NextResponse } from 'next/server'
 
 export async function GET() {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const supabase = await createAdminClient()
 
@@ -33,6 +37,9 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+    const authErr = await requireApiAuth()
+    if (authErr) return authErr
+
     try {
         const supabase = await createAdminClient()
         const body = await request.json()
