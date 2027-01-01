@@ -156,6 +156,10 @@ export interface SerializedPanVatInvoice {
     gmail_message_id: string | null
     gmail_account: string | null
     notes: string | null
+    fee_breakdown: {
+        commission_fee: { taxable: number; vat: number; grand: number }
+        payment_fee: { taxable: number; vat: number; grand: number }
+    } | null
     created_at: string | null
     updated_at: string | null
 }
@@ -449,6 +453,7 @@ export function serializePanVatInvoice(
         gmail_message_id: row.gmail_message_id || null,
         gmail_account: row.gmail_account || null,
         notes: row.notes || null,
+        fee_breakdown: row.fee_breakdown || null,
         created_at: row.created_at || null,
         updated_at: row.updated_at || null,
     }
@@ -707,8 +712,11 @@ export async function materializeLiveStatementsForFilter(
 
         if (matchingStmts.length === 0) return
 
-        // Check which (statement_number, store_name) already have DB rows so we only compute/insert missing ones
+        // Check which (statement_number, store_name, description) AND which
+        // (store_name, overlapping period, canonical description) already have DB rows
+        // (protects verified gmail/manual Listing Fees rows whose statement_number is null).
         const stmtNos = Array.from(new Set(matchingStmts.map((m) => m.statementNumber)))
+        const matchedStoreNames = Array.from(new Set(matchingStmts.map((m) => m.storeName)))
         const existingKeySet = new Set<string>()
         for (let i = 0; i < stmtNos.length; i += 80) {
             const batch = stmtNos.slice(i, i + 80)
@@ -718,8 +726,35 @@ export async function materializeLiveStatementsForFilter(
                 .in('statement_number', batch)
             for (const r of rows || []) {
                 existingKeySet.add(
-                    `${String(r.statement_number || '').trim().toLowerCase()}|${String(r.store_name || '').trim().toLowerCase()}|${String(r.description || '').trim().toLowerCase()}`
+                    `${String(r.statement_number || '').trim().toLowerCase()}|${String(r.store_name || '').trim().toLowerCase()}|${toCanonicalDescription(r.description).toLowerCase()}`
                 )
+            }
+        }
+
+        const existingPeriodRows: Array<{
+            storeLower: string
+            canonicalDescLower: string
+            datePeriodLower: string
+            period_start: string
+            period_end: string
+            is_verified: boolean
+        }> = []
+        if (matchedStoreNames.length > 0) {
+            const { data: storeRows } = await supabase
+                .from('daraz_tax_invoices')
+                .select('store_name, description, date_period, period_start, period_end, date, is_verified')
+                .in('store_name', matchedStoreNames)
+                .eq('is_verified', true)
+            for (const r of storeRows || []) {
+                const b = parseRowPeriodBounds(r)
+                existingPeriodRows.push({
+                    storeLower: String(r.store_name || '').trim().toLowerCase(),
+                    canonicalDescLower: toCanonicalDescription(r.description).toLowerCase(),
+                    datePeriodLower: String(r.date_period || '').trim().toLowerCase(),
+                    period_start: b.period_start,
+                    period_end: b.period_end,
+                    is_verified: Boolean(r.is_verified),
+                })
             }
         }
 
@@ -738,8 +773,20 @@ export async function materializeLiveStatementsForFilter(
 
             for (const tItem of taxItems) {
                 if (tItem.net <= 0) continue
-                const key = `${stmtLower}|${storeLower}|${tItem.desc.trim().toLowerCase()}`
+                const canonicalLower = toCanonicalDescription(tItem.desc).toLowerCase()
+                const key = `${stmtLower}|${storeLower}|${canonicalLower}`
                 if (existingKeySet.has(key)) continue
+
+                // Skip if a verified row for the same store + overlapping period + fee already exists
+                // (e.g., Gmail-verified Listing Fees with statement_number = null)
+                const alreadyVerifiedForPeriod = existingPeriodRows.some(
+                    (er) =>
+                        er.storeLower === storeLower &&
+                        er.canonicalDescLower === canonicalLower &&
+                        (er.datePeriodLower === st.date_period.toLowerCase() ||
+                            periodsOverlap(er.period_start, er.period_end, st.period_start, st.period_end))
+                )
+                if (alreadyVerifiedForPeriod) continue
 
                 existingKeySet.add(key)
                 toInsert.push({
@@ -760,6 +807,7 @@ export async function materializeLiveStatementsForFilter(
                     locked: false,
                     source: 'auto',
                     fiscal_year_id: matchedFy?.id || null,
+                    fee_breakdown: tItem.feeBreakdown || null,
                     updated_at: nowIso,
                 })
             }

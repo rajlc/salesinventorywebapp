@@ -28,7 +28,9 @@ import {
     Lock,
     Unlock,
     Edit3,
-    ShieldCheck
+    ShieldCheck,
+    Search,
+    FileSpreadsheet
 } from 'lucide-react'
 import Link from 'next/link'
 import { Card, Table, TableHeader, TableBody, TableHead, TableRow, TableCell, TableFooter, Button, Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui-shim'
@@ -40,7 +42,11 @@ import { getSalesBills } from '@/features/sales/actions/sales-bill-actions'
 import { getDailyDarazReportData } from '@/features/account/actions/daraz-transaction-actions'
 import { useOnlineStores } from '@/features/settings/hooks/useStores'
 import { formatNepaliCurrency } from '@/lib/utils/date-converter'
-import { getStatementBreakdown, extractTaxInvoicesFromBreakdown } from '@/features/sales/utils/daraz-statement-calculator'
+import {
+    getStatementBreakdown,
+    extractTaxInvoicesFromBreakdown,
+    type TaxInvoiceFeeBreakdown
+} from '@/features/sales/utils/daraz-statement-calculator'
 import { fetchDarazPayoutStatus } from '@/features/sales/actions/daraz-finance-service'
 import {
     getStoredDarazTaxInvoices,
@@ -67,6 +73,7 @@ export default function PanVatReportPage() {
     const [selectedCompanyId, setSelectedCompanyId] = useState<string>('all')
     const [selectedStoreFilter, setSelectedStoreFilter] = useState<string>('all')
     const [verificationFilter, setVerificationFilter] = useState<'all' | 'verified' | 'unverified'>('all')
+    const [descriptionSearch, setDescriptionSearch] = useState<string>('')
 
     // Modal state for "Add Invoice"
     const [isAddModalOpen, setIsAddModalOpen] = useState(false)
@@ -118,7 +125,7 @@ export default function PanVatReportPage() {
         storeName: 'Bagmati Traders',
         companyName: 'Bagmati Traders',
         invoiceNumber: '',
-        description: 'Tax Invoice - Commission Fee',
+        description: 'Tax Invoice - Listing Fees',
         taxableAmount: '',
         vatAmount: 0,
         grandTotal: 0,
@@ -163,7 +170,7 @@ export default function PanVatReportPage() {
     useEffect(() => {
         setCurrentPage(1)
         setDarazTaxPage(1)
-    }, [fiscalYearId, startDate, endDate, selectedCompanyId, selectedStoreFilter])
+    }, [fiscalYearId, startDate, endDate, selectedCompanyId, selectedStoreFilter, verificationFilter, descriptionSearch])
 
     // Fetch Companies
     const { data: companies = [], isLoading: isLoadingCompanies } = useQuery({
@@ -221,16 +228,16 @@ export default function PanVatReportPage() {
         }))
     }, [payoutData])
 
-    // Fetch Stored Tax Invoices from DB — must come BEFORE liveTaxMap useMemo
+    // Fetch Stored Tax Invoices from DB (always 'all' so dbMap knows about verified rows even when filtering Pending)
     const { data: storedInvoices = [], refetch: refetchStoredInvoices } = useQuery({
-        queryKey: ['daraz-stored-tax-invoices', fiscalYearId, startDate, endDate, selectedCompanyId, selectedStoreFilter, verificationFilter],
+        queryKey: ['daraz-stored-tax-invoices', fiscalYearId, startDate, endDate, selectedCompanyId, selectedStoreFilter],
         queryFn: () => getStoredDarazTaxInvoices({
             fiscalYearId: fiscalYearId !== 'all' ? fiscalYearId : undefined,
             startDate: startDate || undefined,
             endDate: endDate || undefined,
             companyName: selectedCompanyId !== 'all' ? (companyMap[selectedCompanyId] || selectedCompanyId) : undefined,
             storeName: selectedStoreFilter !== 'all' ? selectedStoreFilter : undefined,
-            verificationStatus: verificationFilter
+            verificationStatus: 'all'
         }),
         staleTime: 0,           // Always fetch fresh — amounts are updated by Statement Overview
         refetchOnWindowFocus: true  // Refetch when user switches back to this tab
@@ -240,7 +247,14 @@ export default function PanVatReportPage() {
     // Accurate amounts are written to DB by the Statement Overview page when it loads.
     // This removes the expensive 89-second fetchStatementTaxInvoicesBatch API call.
     const liveTaxMap = useMemo(() => {
-        const map: Record<string, Array<{ desc: string; net: number; taxableAmt: number; vatAmt: number; grandTotal: number }>> = {}
+        const map: Record<string, Array<{
+            desc: string
+            net: number
+            taxableAmt: number
+            vatAmt: number
+            grandTotal: number
+            feeBreakdown?: TaxInvoiceFeeBreakdown | null
+        }>> = {}
         const seen = new Set<string>()
 
         storedInvoices.forEach((s: any) => {
@@ -256,6 +270,7 @@ export default function PanVatReportPage() {
                 taxableAmt: parseFloat(s.taxable_amount) || 0,
                 vatAmt: parseFloat(s.vat_amount) || 0,
                 grandTotal: parseFloat(s.grand_total) || 0,
+                feeBreakdown: s.fee_breakdown || null,
             }
 
             if (stmtKey && storeKey) {
@@ -554,7 +569,28 @@ export default function PanVatReportPage() {
             notes?: string
             pdfUrl?: string | null
             pdfFilename?: string | null
+            feeBreakdown?: TaxInvoiceFeeBreakdown | null
         }> = []
+
+        const normDescKey = (d?: string | null) =>
+            String(d || '')
+                .trim()
+                .toLowerCase()
+                .replace(/^tax\s*invoice\s*[-–—:]\s*/i, '')
+                .replace(/^listing\s+fee$/, 'listing fees')
+
+        // Track DB records already emitted in Loop 1 so Loop 2 never duplicates them
+        const consumedDbIds = new Set<string>()
+
+        // Index verified manual/gmail Listing Fees rows by store + period bounds so Loop 1
+        // never creates a duplicate pending Listing Fees row when a verified PDF already covers that period
+        // (including Fiscal Year split periods like 13-15 Jul & 16-19 Jul).
+        const verifiedListingRowsByStore: Record<string, Array<{
+            id: string
+            datePeriodLower: string
+            startMs: number
+            endMs: number
+        }>> = {}
 
         // Map DB stored records by unique key (statement_store_desc)
         const dbMap: Record<string, any> = {}
@@ -562,22 +598,47 @@ export default function PanVatReportPage() {
             const stmtKey = (s.statement_number || '').trim().toLowerCase()
             const storeKey = (s.store_name || '').trim().toLowerCase()
             const descKey = (s.description || '').trim().toLowerCase()
+            const normKey = normDescKey(s.description)
             const periodKey = (s.date_period || '').trim().toLowerCase()
 
             if (stmtKey && storeKey && descKey) {
                 dbMap[`${stmtKey}_${storeKey}_${descKey}`] = s
+                dbMap[`${stmtKey}_${storeKey}_${normKey}`] = s
             }
             if (stmtKey && descKey) {
                 dbMap[`${stmtKey}_${descKey}`] = s
             }
             if (periodKey && storeKey && descKey) {
                 dbMap[`${periodKey}_${storeKey}_${descKey}`] = s
+                dbMap[`${periodKey}_${storeKey}_${normKey}`] = s
             }
             if (periodKey && descKey) {
                 dbMap[`${periodKey}_${descKey}`] = s
             }
             if (s.statement_number && s.store_name && s.description) {
                 dbMap[`${s.statement_number}_${s.store_name}_${s.description}`] = s
+            }
+
+            if (s.is_verified && normKey === 'listing fees' && (s.source === 'manual' || s.source === 'gmail')) {
+                let sMs = 0
+                let eMs = 0
+                if (s.period_start && s.period_end) {
+                    sMs = new Date(s.period_start).setHours(0, 0, 0, 0)
+                    eMs = new Date(s.period_end).setHours(23, 59, 59, 999)
+                } else if (periodKey.includes(' - ')) {
+                    const [a, b] = periodKey.split(' - ')
+                    const d1 = new Date(a.trim())
+                    const d2 = new Date(b.trim())
+                    if (!isNaN(d1.getTime())) sMs = d1.setHours(0, 0, 0, 0)
+                    if (!isNaN(d2.getTime())) eMs = d2.setHours(23, 59, 59, 999)
+                }
+                if (!verifiedListingRowsByStore[storeKey]) verifiedListingRowsByStore[storeKey] = []
+                verifiedListingRowsByStore[storeKey].push({
+                    id: s.id,
+                    datePeriodLower: periodKey,
+                    startMs: sMs,
+                    endMs: eMs,
+                })
             }
         })
 
@@ -603,8 +664,12 @@ export default function PanVatReportPage() {
             }
         }
 
+        // Fallback statement breakdown lookup by store+period so even manual/gmail Listing Fees rows
+        // without DB fee_breakdown can display the statement's Commission + Payment breakdown in modal
+        const statementListingBreakdownMap: Record<string, TaxInvoiceFeeBreakdown> = {}
+
         // 1. Process Live Statements
-        (payoutData || []).forEach((item: any) => {
+        ;(payoutData || []).forEach((item: any) => {
             const rawStr = (item.statement || item.created_at || '').trim()
             let pStart: Date | null = null
             let pEnd: Date | null = null
@@ -672,24 +737,58 @@ export default function PanVatReportPage() {
             }
 
             const taxItems = getTaxItemsForStatement(item, storeLabel)
-
             const displayPeriod = formatStatementPeriod(item)
             const dateStr = format(pEnd, 'yyyy-MM-dd')
+            const stmtKey = (item.statement_number || '').trim().toLowerCase()
+            const storeKey = (storeLabel || '').trim().toLowerCase()
+            const periodKey = (displayPeriod || '').trim().toLowerCase()
+
+            // Compute estimated Commission + Payment breakdown for fallback reference
+            const fallbackBreakdownItems = extractTaxInvoicesFromBreakdown(
+                getStatementBreakdown(item),
+                storeKey.includes('bagmati') || stmtKey.includes('npdznlue6t')
+            )
+            const fallbackListingBreakdown =
+                fallbackBreakdownItems.find((fi) => normDescKey(fi.desc) === 'listing fees')?.feeBreakdown || null
+            if (fallbackListingBreakdown && periodKey && storeKey) {
+                statementListingBreakdownMap[`${periodKey}_${storeKey}`] = fallbackListingBreakdown
+            }
+
+            const pStartMs = new Date(pStart).setHours(0, 0, 0, 0)
+            const pEndMs = new Date(pEnd).setHours(23, 59, 59, 999)
 
             taxItems.forEach((tItem: any) => {
                 if (tItem.net <= 0) return
 
-                const stmtKey = (item.statement_number || '').trim().toLowerCase()
-                const storeKey = (storeLabel || '').trim().toLowerCase()
                 const descKey = (tItem.desc || '').trim().toLowerCase()
-                const periodKey = (displayPeriod || '').trim().toLowerCase()
+                const normKey = normDescKey(tItem.desc)
 
-                const dbRecord = 
+                // If this statement period already has verified manual/gmail Listing Fees row(s),
+                // let Loop 2 render those exact verified & locked rows without duplicating them here.
+                if (normKey === 'listing fees') {
+                    const verifiedForStore = verifiedListingRowsByStore[storeKey] || []
+                    const coveredByVerifiedManualOrGmail = verifiedForStore.some(
+                        (v) =>
+                            v.datePeriodLower === periodKey ||
+                            (v.startMs > 0 && v.endMs > 0 && v.startMs <= pEndMs && v.endMs >= pStartMs)
+                    )
+                    if (coveredByVerifiedManualOrGmail) {
+                        return
+                    }
+                }
+
+                const dbRecord =
                     dbMap[`${stmtKey}_${storeKey}_${descKey}`] ||
+                    dbMap[`${stmtKey}_${storeKey}_${normKey}`] ||
                     dbMap[`${stmtKey}_${descKey}`] ||
                     (periodKey ? dbMap[`${periodKey}_${storeKey}_${descKey}`] : undefined) ||
+                    (periodKey ? dbMap[`${periodKey}_${storeKey}_${normKey}`] : undefined) ||
                     (periodKey ? dbMap[`${periodKey}_${descKey}`] : undefined) ||
                     dbMap[`${item.statement_number}_${storeLabel}_${tItem.desc}`]
+
+                if (dbRecord?.id) {
+                    consumedDbIds.add(dbRecord.id)
+                }
 
                 const isVerified = dbRecord ? !!dbRecord.is_verified : false
                 // Always use DB amounts when a record exists — DB is written by Statement Overview
@@ -697,6 +796,10 @@ export default function PanVatReportPage() {
                 const taxableAmt = dbRecord?.taxable_amount !== undefined ? Number(dbRecord.taxable_amount) : tItem.taxableAmt
                 const vatAmt = dbRecord?.vat_amount !== undefined ? Number(dbRecord.vat_amount) : tItem.vatAmt
                 const grandTotal = dbRecord?.grand_total !== undefined ? Number(dbRecord.grand_total) : tItem.grandTotal
+                const feeBreakdown =
+                    dbRecord?.fee_breakdown ||
+                    tItem.feeBreakdown ||
+                    (normKey === 'listing fees' ? fallbackListingBreakdown : null)
 
                 rows.push({
                     id: dbRecord?.id || `daraz-tax-${idxCounter++}`,
@@ -712,16 +815,19 @@ export default function PanVatReportPage() {
                     vatAmt,
                     grandTotal,
                     isVerified,
-                    source: 'auto',
+                    source: dbRecord && (dbRecord.source === 'manual' || dbRecord.source === 'gmail') ? 'manual' : 'auto',
                     notes: dbRecord?.notes,
                     pdfUrl: dbRecord?.pdf_url || null,
-                    pdfFilename: dbRecord?.pdf_filename || null
+                    pdfFilename: dbRecord?.pdf_filename || null,
+                    feeBreakdown
                 })
             })
         })
 
-        // 2. Include Manual & Gmail/API-added Invoices from DB
+        // 2. Include Manual & Gmail/API-added Invoices from DB (skipping any already emitted in Loop 1)
         storedInvoices.filter((s: any) => s.source === 'manual' || s.source === 'gmail').forEach((s: any) => {
+            if (s.id && consumedDbIds.has(s.id)) return
+
             // Filter by selected company
             if (selectedCompanyId !== 'all') {
                 const targetComp = (companyMap[selectedCompanyId] || selectedCompanyId).trim().toLowerCase()
@@ -737,6 +843,13 @@ export default function PanVatReportPage() {
                     return
                 }
             }
+
+            const sPeriodKey = (s.date_period || '').trim().toLowerCase()
+            const sStoreKey = (s.store_name || '').trim().toLowerCase()
+            const isListingRow = normDescKey(s.description) === 'listing fees'
+            const feeBreakdown =
+                s.fee_breakdown ||
+                (isListingRow ? statementListingBreakdownMap[`${sPeriodKey}_${sStoreKey}`] || null : null)
 
             rows.push({
                 id: s.id,
@@ -755,7 +868,8 @@ export default function PanVatReportPage() {
                 source: 'manual',
                 notes: s.notes,
                 pdfUrl: s.pdf_url || null,
-                pdfFilename: s.pdf_filename || null
+                pdfFilename: s.pdf_filename || null,
+                feeBreakdown
             })
         })
 
@@ -797,15 +911,27 @@ export default function PanVatReportPage() {
             return (a.description || '').localeCompare(b.description || '')
         })
 
-        // 4. Filter by Verification Status
+        // 4. Filter by Verification Status and Search Query (description / invoice no / store / period)
+        let filtered = rows
         if (verificationFilter === 'verified') {
-            return rows.filter(r => r.isVerified)
+            filtered = filtered.filter(r => r.isVerified)
         } else if (verificationFilter === 'unverified') {
-            return rows.filter(r => !r.isVerified)
+            filtered = filtered.filter(r => !r.isVerified)
         }
 
-        return rows
-    }, [payoutData, storedInvoices, selectedCompanyId, companies, startDate, endDate, selectedStoreFilter, verificationFilter, liveTaxMap])
+        const q = descriptionSearch.trim().toLowerCase()
+        if (q) {
+            filtered = filtered.filter(r =>
+                (r.description || '').toLowerCase().includes(q) ||
+                (r.invoiceNumber || '').toLowerCase().includes(q) ||
+                (r.storeName || '').toLowerCase().includes(q) ||
+                (r.datePeriod || '').toLowerCase().includes(q) ||
+                (r.notes || '').toLowerCase().includes(q)
+            )
+        }
+
+        return filtered
+    }, [payoutData, storedInvoices, selectedCompanyId, companies, startDate, endDate, selectedStoreFilter, verificationFilter, descriptionSearch, liveTaxMap])
 
     // State for Verify & Edit Modal
     const [isVerifyEditModalOpen, setIsVerifyEditModalOpen] = useState(false)
@@ -824,6 +950,7 @@ export default function PanVatReportPage() {
         grandTotal: number
         isVerified: boolean
         notes: string
+        feeBreakdown?: TaxInvoiceFeeBreakdown | null
     } | null>(null)
     const [isSavingVerify, setIsSavingVerify] = useState(false)
 
@@ -843,7 +970,8 @@ export default function PanVatReportPage() {
             vatAmount: row.vatAmt || 0,
             grandTotal: row.grandTotal || 0,
             isVerified: row.isVerified ?? false,
-            notes: row.notes || ''
+            notes: row.notes || '',
+            feeBreakdown: row.feeBreakdown || null
         })
         setIsVerifyEditModalOpen(true)
     }
@@ -884,7 +1012,8 @@ export default function PanVatReportPage() {
                 grand_total: activeVerifyRow.grandTotal,
                 is_verified: lockStatus,
                 notes: activeVerifyRow.notes,
-                fiscal_year_id: fiscalYearId !== 'all' ? fiscalYearId : undefined
+                fiscal_year_id: fiscalYearId !== 'all' ? fiscalYearId : undefined,
+                fee_breakdown: activeVerifyRow.feeBreakdown || null
             })
             setIsVerifyEditModalOpen(false)
             refetchStoredInvoices()
@@ -949,7 +1078,7 @@ export default function PanVatReportPage() {
                 storeName: availableStoresList[0] || 'Bagmati Traders',
                 companyName: 'Bagmati Traders',
                 invoiceNumber: '',
-                description: 'Tax Invoice - Commission Fee',
+                description: 'Tax Invoice - Listing Fees',
                 taxableAmount: '',
                 vatAmount: 0,
                 grandTotal: 0,
@@ -999,6 +1128,61 @@ export default function PanVatReportPage() {
         navigator.clipboard.writeText(lines.join('\n'))
         setCopiedFollowUp(true)
         setTimeout(() => setCopiedFollowUp(false), 3000)
+    }
+
+    const handleExportDarazExcel = async () => {
+        if (darazTaxInvoices.length === 0) {
+            alert('No Daraz Tax Invoices to export for the current filters.')
+            return
+        }
+
+        const XLSX = await import('xlsx')
+
+        const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100
+
+        const sheetRows: Array<Record<string, string | number>> = darazTaxInvoices.map((row) => ({
+            Date: row.datePeriod || row.date || '-',
+            Store: row.storeName || '-',
+            'Invoice No': row.invoiceNumber || '-',
+            Description: row.description || '-',
+            'Taxable Amount': round2(row.taxableAmt),
+            'VAT 13%': round2(row.vatAmt),
+            'Grand Total': round2(row.grandTotal),
+            Status: row.isVerified ? 'Verified & Locked' : 'Pending PDF'
+        }))
+
+        // Append blank separator and Total Summary row
+        sheetRows.push({
+            Date: '',
+            Store: '',
+            'Invoice No': '',
+            Description: `Total (${darazTaxInvoices.length} Invoices)`,
+            'Taxable Amount': round2(darazTaxTotals.taxable),
+            'VAT 13%': round2(darazTaxTotals.vat),
+            'Grand Total': round2(darazTaxTotals.grand),
+            Status: ''
+        })
+
+        const ws = XLSX.utils.json_to_sheet(sheetRows)
+        ws['!cols'] = [
+            { wch: 28 }, // Date
+            { wch: 22 }, // Store
+            { wch: 16 }, // Invoice No
+            { wch: 46 }, // Description
+            { wch: 16 }, // Taxable Amount
+            { wch: 14 }, // VAT 13%
+            { wch: 16 }, // Grand Total
+            { wch: 18 }  // Status
+        ]
+
+        const wb = XLSX.utils.book_new()
+        XLSX.utils.book_append_sheet(wb, ws, 'Daraz Tax Invoices')
+
+        const storeSlug = selectedStoreFilter !== 'all'
+            ? selectedStoreFilter.replace(/[^a-zA-Z0-9]+/g, '_')
+            : 'All_Stores'
+        const dateStamp = format(new Date(), 'yyyy-MM-dd')
+        XLSX.writeFile(wb, `Daraz_Tax_Invoices_${storeSlug}_${dateStamp}.xlsx`)
     }
 
     // Paginated Daraz Tax Invoices
@@ -1149,7 +1333,18 @@ export default function PanVatReportPage() {
 
                         {/* Action buttons on the right side of Daraz Category bar */}
                         {allReportSubTab === 'daraz' && (
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                                <Button
+                                    size="sm"
+                                    onClick={handleExportDarazExcel}
+                                    variant="outline"
+                                    className="h-9 px-3.5 text-[13px] font-semibold border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 rounded-xl gap-1.5 shadow-2xs cursor-pointer font-['Inter',sans-serif]"
+                                    title="Export currently filtered Daraz tax invoices to Excel (.xlsx)"
+                                >
+                                    <FileSpreadsheet className="h-4 w-4 text-emerald-600" />
+                                    <span>Export Excel</span>
+                                </Button>
+
                                 <Button
                                     size="sm"
                                     onClick={handleCopyFollowUpList}
@@ -1179,7 +1374,7 @@ export default function PanVatReportPage() {
                                             storeName: availableStoresList[0] || 'Bagmati Traders',
                                             companyName: 'Bagmati Traders',
                                             invoiceNumber: '',
-                                            description: 'Tax Invoice - Commission Fee',
+                                            description: 'Tax Invoice - Listing Fees',
                                             taxableAmount: '',
                                             vatAmount: 0,
                                             grandTotal: 0,
@@ -1292,6 +1487,50 @@ export default function PanVatReportPage() {
                             </select>
                         </div>
                     </div>
+
+                    {/* Search Box for Description / Tax Invoice Name (All Report -> Daraz) */}
+                    {mainReportMode === 'all-report' && allReportSubTab === 'daraz' && (
+                        <div className="mt-3.5 pt-3.5 border-t border-slate-100 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center gap-2.5">
+                            <div className="relative flex-1 max-w-md">
+                                <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                <input
+                                    type="text"
+                                    value={descriptionSearch}
+                                    onChange={(e) => setDescriptionSearch(e.target.value)}
+                                    placeholder="Search tax invoice description (e.g. Listing Fees, Handling Fee, Free Shipping) or Invoice No..."
+                                    className="w-full pl-10 pr-9 py-2 text-[13px] font-medium border border-slate-200 dark:border-zinc-700 rounded-xl bg-slate-50/70 dark:bg-zinc-800/80 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-zinc-800 focus:outline-none focus:ring-2 focus:ring-orange-500/30 focus:border-orange-500 shadow-2xs font-['Inter',sans-serif]"
+                                />
+                                {descriptionSearch && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setDescriptionSearch('')}
+                                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-zinc-700"
+                                        title="Clear search"
+                                    >
+                                        <X className="h-3.5 w-3.5" />
+                                    </button>
+                                )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                                {['Listing Fees', 'Handling Fee', 'Free Shipping Max', 'Sponsored Solutions', 'Co Funded Voucher Max', 'Coins', 'Order Processing'].map((chip) => {
+                                    const active = descriptionSearch.trim().toLowerCase() === chip.toLowerCase()
+                                    return (
+                                        <button
+                                            key={chip}
+                                            type="button"
+                                            onClick={() => setDescriptionSearch(active ? '' : chip)}
+                                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${active
+                                                ? 'bg-orange-500 text-white border-orange-500 shadow-2xs'
+                                                : 'bg-slate-50 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-zinc-700 hover:border-orange-300 hover:text-orange-700'
+                                                }`}
+                                        >
+                                            {chip}
+                                        </button>
+                                    )
+                                })}
+                            </div>
+                        </div>
+                    )}
                 </Card>
             </div>
 
@@ -1913,17 +2152,17 @@ export default function PanVatReportPage() {
                             {/* Quick click suggestions */}
                             <div className="flex flex-wrap gap-1.5 pt-1">
                                 {[
-                                    'Tax Invoice - Commission Fee',
-                                    'Tax Invoice - Payment Fee',
-                                    'Tax Invoice - Shipping Fee',
-                                    'Tax Invoice - Co Funded Voucher Max',
+                                    'Tax Invoice - Listing Fees',
                                     'Tax Invoice - Free Shipping Max',
+                                    'Tax Invoice - Handling Fee',
+                                    'Tax Invoice - Co Funded Voucher Max',
                                     'Tax Invoice - Sponsored Solutions Top-Up',
                                     'Tax Invoice - Daraz Coins Discount Participation Fee',
-                                    'Tax Invoice - Handling Fee',
-                                    'Tax Invoice - Listing Fees',
+                                    'Tax Invoice - Order Processing Fee',
+                                    'Tax Invoice - Shipping Fee',
                                     'Tax Invoice - Merchant Managed Services Charge',
-                                    'Tax Invoice - Order Processing Fee'
+                                    'Tax Invoice - Commission Fee',
+                                    'Tax Invoice - Payment Fee'
                                 ].map((sug) => (
                                     <button
                                         type="button"
@@ -2082,6 +2321,55 @@ export default function PanVatReportPage() {
                                     </div>
                                 )}
                             </div>
+
+                            {/* Combined Listing Fees Breakdown (Commission Fee + Payment Fee) */}
+                            {activeVerifyRow.feeBreakdown && (
+                                <div className="p-3.5 bg-orange-50/70 dark:bg-orange-950/25 rounded-xl border border-orange-200/80 dark:border-orange-900/50 space-y-2.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[11px] font-extrabold text-orange-900 dark:text-orange-200 uppercase tracking-wider flex items-center gap-1.5">
+                                            <Receipt className="h-3.5 w-3.5 text-orange-600" />
+                                            Listing Fees Component Breakdown
+                                        </span>
+                                        <span className="text-[10px] font-semibold text-orange-700/80 dark:text-orange-300/80">
+                                            Commission Fee + Payment Fee
+                                        </span>
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                        <div className="p-2.5 rounded-lg bg-white dark:bg-zinc-900 border border-orange-100 dark:border-orange-900/40">
+                                            <div className="text-[10px] font-bold uppercase text-slate-500 dark:text-slate-400">
+                                                Commission Fee
+                                            </div>
+                                            <div className="text-sm font-mono font-extrabold text-slate-900 dark:text-slate-100 mt-0.5">
+                                                NPR {Number(activeVerifyRow.feeBreakdown.commission_fee?.taxable || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                                <span className="text-[10px] font-sans font-medium text-slate-400 ml-1">Taxable</span>
+                                            </div>
+                                            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                                                VAT: NPR {Number(activeVerifyRow.feeBreakdown.commission_fee?.vat || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · Total: NPR {Number(activeVerifyRow.feeBreakdown.commission_fee?.grand || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                            </div>
+                                        </div>
+                                        <div className="p-2.5 rounded-lg bg-white dark:bg-zinc-900 border border-orange-100 dark:border-orange-900/40">
+                                            <div className="text-[10px] font-bold uppercase text-slate-500 dark:text-slate-400">
+                                                Payment Fee
+                                            </div>
+                                            <div className="text-sm font-mono font-extrabold text-slate-900 dark:text-slate-100 mt-0.5">
+                                                NPR {Number(activeVerifyRow.feeBreakdown.payment_fee?.taxable || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                                <span className="text-[10px] font-sans font-medium text-slate-400 ml-1">Taxable</span>
+                                            </div>
+                                            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                                                VAT: NPR {Number(activeVerifyRow.feeBreakdown.payment_fee?.vat || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} · Total: NPR {Number(activeVerifyRow.feeBreakdown.payment_fee?.grand || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className="flex items-center justify-between text-[11px] pt-1.5 border-t border-orange-200/60 dark:border-orange-900/40 text-orange-900 dark:text-orange-200">
+                                        <span className="font-semibold">Combined Statement Reference (Commission + Payment)</span>
+                                        <span className="font-mono font-extrabold">
+                                            Taxable NPR {(Number(activeVerifyRow.feeBreakdown.commission_fee?.taxable || 0) + Number(activeVerifyRow.feeBreakdown.payment_fee?.taxable || 0)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                            {' · '}
+                                            Grand NPR {(Number(activeVerifyRow.feeBreakdown.commission_fee?.grand || 0) + Number(activeVerifyRow.feeBreakdown.payment_fee?.grand || 0)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                        </span>
+                                    </div>
+                                </div>
+                            )}
 
                             {/* Invoice Number & Date */}
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

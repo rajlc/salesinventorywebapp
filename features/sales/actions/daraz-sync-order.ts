@@ -24,9 +24,9 @@ export function getProminentStatus(statuses: string[]): string {
 
     if (s.includes('unpaid')) return 'Unpaid'
 
-    if (s.includes('returned') || s.includes('customer_return_delivered')) return 'Customer Return Delivered'
+    if (s.includes('customer_return_delivered')) return 'Customer Return Delivered'
     if (s.includes('shipped_back_success') || s.includes('returned_delivered')) return 'Returned Delivered'
-    if (s.includes('customer_return')) return 'Customer Return'
+    if (s.includes('returned') || s.includes('customer_return') || s.includes('customer return')) return 'Customer Return'
 
     if (s.includes('returning_to_seller') || s.includes('returning to seller') || s.includes('shipped_back') ||
         s.includes('failed_delivery') || s.includes('failed_delivered') || s.includes('delivery_failed') ||
@@ -128,10 +128,17 @@ export async function syncSingleDarazOrderAction(orderId: string, storeId: strin
         // 4. Prepare for Upsert
         const { data: existingOrder } = await supabase
             .from('daraz_orders')
-            .select('id, invoice_number')
+            .select('id, invoice_number, order_status')
             .eq('order_id', orderId)
             .eq('store_id', storeId)
             .maybeSingle()
+        const previousStatus: string | null = existingOrder?.order_status || null
+
+        // Never downgrade a warehouse-confirmed Customer Return Delivered back to Customer Return
+        const effectiveStatus =
+            previousStatus === 'Customer Return Delivered' && newStatus === 'Customer Return'
+                ? 'Customer Return Delivered'
+                : newStatus
 
         let invoiceNumber = existingOrder?.invoice_number
         if (!invoiceNumber) {
@@ -159,7 +166,7 @@ export async function syncSingleDarazOrderAction(orderId: string, storeId: strin
             order_id: String(orderId),
             order_number: String(order.order_number),
             store_id: storeId,
-            order_status: newStatus,
+            order_status: effectiveStatus,
             statuses: allStatuses,
             items_detail: items,
             daraz_updated_at: order.updated_at,
@@ -184,20 +191,32 @@ export async function syncSingleDarazOrderAction(orderId: string, storeId: strin
             order_source: 'sync'
         }
 
-        if (newStatus === 'Delivered') {
+        if (effectiveStatus === 'Delivered') {
             const eventTime = order.updated_at ? new Date(order.updated_at).toISOString() : new Date().toISOString()
             upsertPayload.delivered_by_daraz = eventTime
             upsertPayload.delivered_at = eventTime
             upsertPayload.delivered_by_name = 'Daraz sync'
         }
 
-        if (newStatus === 'Returned Delivered') {
+        if (effectiveStatus === 'Returned Delivered') {
             const eventTime = order.updated_at ? new Date(order.updated_at).toISOString() : new Date().toISOString()
             upsertPayload.returned_delivered_at = eventTime
             upsertPayload.returned_delivered_by_name = 'Daraz sync'
         }
 
-        if (newStatus === 'Shipped') {
+        if (effectiveStatus === 'Customer Return') {
+            const eventTime = order.updated_at ? new Date(order.updated_at).toISOString() : new Date().toISOString()
+            upsertPayload.customer_return_at = eventTime
+            upsertPayload.customer_return_by_name = 'Daraz sync'
+        }
+
+        if (effectiveStatus === 'Customer Return Delivered') {
+            const eventTime = order.updated_at ? new Date(order.updated_at).toISOString() : new Date().toISOString()
+            upsertPayload.customer_return_delivered_at = eventTime
+            upsertPayload.customer_return_delivered_by_name = 'Daraz sync'
+        }
+
+        if (effectiveStatus === 'Shipped') {
             upsertPayload.shipped_by_name = 'Daraz sync'
         }
 
@@ -363,7 +382,14 @@ export async function syncSingleDarazOrderAction(orderId: string, storeId: strin
         }
 
         revalidatePath('/dashboard/sales/daraz')
-        return { success: true, newStatus }
+        const orderAmount = Number(String(order.price || '0').replace(/,/g, '')) || 0
+        return {
+            success: true,
+            newStatus: effectiveStatus,
+            previousStatus,
+            orderNumber: String(order.order_number || orderId),
+            orderAmount,
+        }
 
     } catch (error: any) {
         console.error(`[DarazSync] Failed to sync order ${orderId}:`, error.message)

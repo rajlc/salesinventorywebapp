@@ -42,10 +42,39 @@ export interface StatementBreakdownResult {
     penaltiesAmt?: number
 }
 
+export interface TaxInvoiceFeeComponent {
+    taxable: number
+    vat: number
+    grand: number
+}
+
+export interface TaxInvoiceFeeBreakdown {
+    commission_fee: TaxInvoiceFeeComponent
+    payment_fee: TaxInvoiceFeeComponent
+}
+
+export interface ExtractedTaxInvoiceItem {
+    desc: string
+    net: number
+    taxableAmt: number
+    vatAmt: number
+    grandTotal: number
+    feeBreakdown?: TaxInvoiceFeeBreakdown | null
+}
+
+function calcTaxComponent(netInclusive: number): TaxInvoiceFeeComponent {
+    const taxable = Math.round((netInclusive / 1.13) * 100) / 100
+    const vat = Math.round(taxable * 0.13 * 100) / 100
+    const grand = Math.round((taxable + vat) * 100) / 100
+    return { taxable, vat, grand }
+}
+
 /**
- * Extracts standard VAT Tax Invoices from a calculated statement breakdown
+ * Extracts standard VAT Tax Invoices from a calculated statement breakdown.
+ * Commission Fee + Payment Fee are combined into a single "Tax Invoice - Listing Fees"
+ * (matching official Daraz Nepal weekly PDF tax invoices) with individual component breakdown.
  */
-export function extractTaxInvoicesFromBreakdown(b: any, isBagmatiStore: boolean = true) {
+export function extractTaxInvoicesFromBreakdown(b: any, isBagmatiStore: boolean = true): ExtractedTaxInvoiceItem[] {
     if (!b) return []
 
     const voucherCharge = Math.abs(b.coFundedVoucher || 0)
@@ -59,6 +88,12 @@ export function extractTaxInvoicesFromBreakdown(b: any, isBagmatiStore: boolean 
     const commCharge = Math.abs(b.commissionFee || 0)
     const commRefund = Math.abs(b.commissionRefunded || 0)
     const commNet = Math.max(0, Math.round((commCharge - commRefund) * 100) / 100)
+
+    const listingNet = Math.max(0, Math.round((commNet + paymentNet) * 100) / 100)
+    const listingBreakdown: TaxInvoiceFeeBreakdown = {
+        commission_fee: calcTaxComponent(commNet),
+        payment_fee: calcTaxComponent(paymentNet),
+    }
 
     const freeShipCharge = Math.abs(b.freeShippingMaxFee || 0)
     const freeShipRefund = Math.abs(b.freeShipRefunded || 0)
@@ -75,10 +110,9 @@ export function extractTaxInvoicesFromBreakdown(b: any, isBagmatiStore: boolean 
     const merchantCharge = isBagmatiStore ? Math.abs(b.merchantCharge || 0) : 0
     const merchantNet = Math.max(0, Math.round(merchantCharge * 100) / 100)
 
-    const rawInvoices = [
+    const rawInvoices: Array<{ desc: string; net: number; feeBreakdown?: TaxInvoiceFeeBreakdown | null }> = [
         { desc: 'Tax Invoice - Co Funded Voucher Max', net: voucherNet },
-        { desc: 'Tax Invoice - Payment Fee', net: paymentNet },
-        { desc: 'Tax Invoice - Commission Fee', net: commNet },
+        { desc: 'Tax Invoice - Listing Fees', net: listingNet, feeBreakdown: listingBreakdown },
         { desc: 'Tax Invoice - Free Shipping Max', net: freeShipNet },
         { desc: 'Tax Invoice - Daraz Coins Discount Participation Fee', net: coinsNet },
         { desc: 'Tax Invoice - Handling Fee', net: handlingNet },
@@ -88,7 +122,9 @@ export function extractTaxInvoicesFromBreakdown(b: any, isBagmatiStore: boolean 
     return rawInvoices
         .filter(inv => inv.net > 0)
         .map(inv => {
-            const taxableAmt = Math.round((inv.net / 1.13) * 100) / 100
+            const taxableAmt = inv.feeBreakdown
+                ? Math.round((inv.feeBreakdown.commission_fee.taxable + inv.feeBreakdown.payment_fee.taxable) * 100) / 100
+                : Math.round((inv.net / 1.13) * 100) / 100
             const vatAmt = Math.round(taxableAmt * 0.13 * 100) / 100
             const grandTotal = Math.round((taxableAmt + vatAmt) * 100) / 100
             return {
@@ -96,7 +132,8 @@ export function extractTaxInvoicesFromBreakdown(b: any, isBagmatiStore: boolean 
                 net: inv.net,
                 taxableAmt,
                 vatAmt,
-                grandTotal
+                grandTotal,
+                feeBreakdown: inv.feeBreakdown || null
             }
         })
 }
@@ -798,9 +835,10 @@ export function getStatementBreakdown(item: any): StatementBreakdownResult {
     const handlingFee = -Math.round(salesAmt * 0.0152 * 100) / 100
     const returnHandlingFee = -Math.round(salesAmt * 0.0003 * 100) / 100
     const netHandling = Math.abs(handlingFee) + Math.abs(returnHandlingFee)
-    const isBagmati = rawStore.includes('bagmati') || stmtNo.includes('NPDZNLUE6T')
-    const merchantCharge = isBagmati ? -Math.round(salesAmt * 0.015 * 100) / 100 : 0.00
-    const netMerchant = Math.abs(merchantCharge)
+    // Do NOT fabricate a 1.5% Merchant Managed Services Charge estimate when real statement data is absent;
+    // only show Merchant Managed Services Charge when actually present in synced Daraz statement transactions.
+    const merchantCharge = 0.00
+    const netMerchant = 0.00
 
     const commFeesAmt = Math.round((netVoucher + netPayment + netCommission + netFreeShip + netCoins + netHandling + netMerchant) * 100) / 100
     const tdsAmt = salesAmt > 0 ? -Math.round((salesAmt * 0.0095) * 100) / 100 : 0

@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/server'
 import { processPendingDelayedMessagesAction } from '@/features/chat/actions/chat-actions'
+import { flushDueReturnOrderAlerts } from '@/lib/daraz/return-order-alert-service'
+import { maybeRunScheduledCustomerReturnSync } from '@/lib/daraz/customer-return-sync-service'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60 // Allow Vercel execution up to 60s
@@ -26,6 +28,22 @@ export async function GET(request: NextRequest) {
         console.log(`[Cron] Checking for pending automated messages (limit: ${limit})...`)
 
         const res = await processPendingDelayedMessagesAction(limit)
+
+        // Automatically poll Daraz Customer Returns every ~15 min (zero extra cron setup needed)
+        // and flush any due batched Telegram Return Order Alerts (1-minute window safety net)
+        let customerReturnsSynced = 0
+        let returnAlertsFlushed = 0
+        try {
+            const adminSb = await createAdminClient()
+            const retSync = await maybeRunScheduledCustomerReturnSync(adminSb, 15)
+            if (retSync.ran && retSync.summary) {
+                customerReturnsSynced = retSync.summary.totalUpdated || 0
+            }
+            const flushRes = await flushDueReturnOrderAlerts(adminSb)
+            if (flushRes.sent) returnAlertsFlushed = flushRes.claimed
+        } catch (retFlushErr: any) {
+            console.warn('[Cron] Customer return sync / alert flush warning:', retFlushErr?.message)
+        }
 
         // If Supabase is unreachable, return 200 so cron-job.org doesn't
         // count it as a failure and doesn't auto-disable the job
@@ -65,6 +83,13 @@ export async function GET(request: NextRequest) {
                 } else {
                     console.log(`[Cron] ✅ Deleted ${deletedDelayed ?? 0} stale delayed messages (>30 days old).`)
                 }
+
+                // Also prune sent/failed return alerts older than 30 days
+                await supabase
+                    .from('daraz_return_alert_queue')
+                    .delete()
+                    .in('alert_status', ['sent', 'failed'])
+                    .lt('updated_at', cutoff)
             } catch (cleanErr: any) {
                 console.warn('[Cron] Cleanup skipped (non-critical):', cleanErr.message)
             }
@@ -73,6 +98,8 @@ export async function GET(request: NextRequest) {
         return NextResponse.json({
             success: true,
             processed: res.processed || 0,
+            customer_returns_synced: customerReturnsSynced,
+            return_alerts_flushed: returnAlertsFlushed,
             elapsed_ms: Date.now() - startTime
         })
 

@@ -253,7 +253,9 @@ export default function DarazSalesEntryPage() {
             readyToShip: 0,
             readyToShipAmount: 0,
             shipped: 0,
-            shippedAmount: 0
+            shippedAmount: 0,
+            returnedToday: 0,
+            returnedTodayAmount: 0
         },
         staleTime: 60 * 1000
     })
@@ -579,7 +581,10 @@ export default function DarazSalesEntryPage() {
             'fail delivered': 7,
             'returning to seller': 7,
             'customer return': 8,
+            'customer returned': 8,
             'returned': 8,
+            'return delivered': 9,
+            'returned delivered': 9,
             'customer return delivered': 9
         }
 
@@ -816,7 +821,7 @@ export default function DarazSalesEntryPage() {
                 {/* Main Content: Full-width container with narrow margins to match sidebar */}
                 <div className="w-full px-2 sm:px-3 py-2.5 space-y-2.5">
                     {/* 2. Interactive KPI Status Cards */}
-                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                         {/* Pending Card */}
                         <div
                             onClick={() => {
@@ -968,6 +973,44 @@ export default function DarazSalesEntryPage() {
                                 </span>
                             )}
                         </div>
+
+                        {/* Today Returned Card */}
+                        <div
+                            onClick={() => {
+                                setStatusFilter(prev => prev === 'Today Returned' ? 'all' : 'Today Returned')
+                                setPage(1)
+                            }}
+                            className={`group relative p-3 rounded-xl border transition-all cursor-pointer ${
+                                statusFilter === 'Today Returned'
+                                    ? 'bg-orange-500/10 border-orange-500 ring-2 ring-orange-500/30 shadow-xs dark:bg-orange-950/40'
+                                    : 'bg-white dark:bg-zinc-900 border-gray-200 dark:border-zinc-800 hover:border-orange-300'
+                            }`}
+                        >
+                            <div className="flex items-center justify-between mb-1">
+                                <span className="text-xs font-bold text-gray-600 dark:text-zinc-300 group-hover:text-orange-600 dark:group-hover:text-orange-400 transition-colors">
+                                    Today Returned
+                                </span>
+                                <div className="p-1 rounded-md bg-orange-50 text-orange-600 dark:bg-orange-950/50 dark:text-orange-300 border border-orange-200 dark:border-orange-900/40">
+                                    <RotateCcw size={15} />
+                                </div>
+                            </div>
+                            <div className="flex items-baseline justify-between gap-1 flex-wrap">
+                                <div className="flex items-baseline gap-1.5">
+                                    <span className="text-2xl font-black text-gray-900 dark:text-zinc-100 tracking-tight">
+                                        {stats?.returnedToday ?? 0}
+                                    </span>
+                                    <span className="text-xs font-bold text-orange-600 dark:text-orange-400">
+                                        (Rs. {(stats?.returnedTodayAmount ?? 0).toLocaleString()})
+                                    </span>
+                                </div>
+                                <span className="text-xs text-orange-600 dark:text-orange-400 font-medium">Returned today</span>
+                            </div>
+                            {statusFilter === 'Today Returned' && (
+                                <span className="absolute top-2 right-2 text-[10px] font-bold text-orange-700 dark:text-orange-300 bg-orange-100 dark:bg-orange-900/60 px-1.5 py-0.2 rounded">
+                                    Active Filter
+                                </span>
+                            )}
+                        </div>
                     </div>
 
                     {/* 3. Unified Filter Bar */}
@@ -1032,7 +1075,9 @@ export default function DarazSalesEntryPage() {
                                     <option value="Delivered">Delivered</option>
                                     <option value="Delivery Failed">Delivery Failed</option>
                                     <option value="Returning To Seller">Returning To Seller</option>
+                                    <option value="Today Returned">Today Returned (All Returns)</option>
                                     <option value="Customer Return">Customer Return</option>
+                                    <option value="Returned Delivered">Returned Delivered</option>
                                     <option value="Customer Return Delivered">Customer Return Delivered</option>
                                     <option value="Cancelled">Cancelled</option>
                                     <option value="Unpaid">Unpaid</option>

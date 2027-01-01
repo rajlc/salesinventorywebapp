@@ -1,10 +1,16 @@
 'use server'
 
-import { createClient } from '@/lib/supabase/server'
+import { createClient, createAdminClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
+import { after } from 'next/server'
 import { calculateOrderProfitsForOrders, clearOrderProfitCalculatorCache } from '@/features/sales/utils/daraz-order-profit'
 import { enrichStoresWithSyncModes } from '@/lib/daraz/store-sync-config'
 import { getMemoryCache, setMemoryCache, withMemoryCache, invalidateMemoryCachePrefix } from '@/lib/cache/memory-cache'
+import {
+    enqueueReturnOrderAlerts,
+    normalizeReturnAlertStatus,
+    waitAndFlushReturnOrderAlerts,
+} from '@/lib/daraz/return-order-alert-service'
 
 async function getDisabledOrderSyncStores(supabase: any) {
     const cacheKey = 'disabled_order_sync_stores_list'
@@ -164,7 +170,7 @@ export async function createDarazOrder(data: CreateDarazOrderData) {
 
 // Get Daraz orders with filters (for Sales Entry page)
 export async function getDarazOrders(params: GetDarazOrdersParams) {
-    const cacheKey = `daraz_orders:entry_v3:${JSON.stringify(params || {})}`
+    const cacheKey = `daraz_orders:entry_v4:${JSON.stringify(params || {})}`
     return withMemoryCache(cacheKey, 30_000, async () => {
         const t0 = Date.now()
         const supabase = await createClient()
@@ -204,14 +210,50 @@ export async function getDarazOrders(params: GetDarazOrdersParams) {
             query = query.gte('order_date', fyRes.start_date).lte('order_date', fyRes.end_date)
         }
 
-        // Date/Status Logic
+        // Date/Status Logic (Nepal Time UTC+05:45)
         if (todayOnly) {
-            const today = new Date().toISOString().split('T')[0]
-            const todayStart = `${today}T00:00:00.000Z`
-            query = query.or(`order_status.eq.Pending,order_status.eq.Packed,order_status.eq."Ready to Ship",order_date.eq.${today},and(order_status.eq.Shipped,shipped_at.gte.${todayStart})`)
+            const nptNow = new Date(Date.now() + (5 * 60 + 45) * 60 * 1000)
+            const today = nptNow.toISOString().split('T')[0]
+            const todayStart = new Date(`${today}T00:00:00+05:45`).toISOString()
+            const todayEnd = new Date(`${today}T23:59:59.999+05:45`).toISOString()
+            const returnStatuses = [
+                '"Customer Return"',
+                '"Customer Returned"',
+                '"Return Delivered"',
+                '"Returned Delivered"',
+                '"Customer Return Delivered"'
+            ].join(',')
+
+            query = query.or([
+                'order_status.eq.Pending',
+                'order_status.eq.Packed',
+                'order_status.eq."Ready to Ship"',
+                `order_date.eq.${today}`,
+                `and(order_status.eq.Shipped,shipped_at.gte.${todayStart},shipped_at.lte.${todayEnd})`,
+                `and(order_status.in.(${returnStatuses}),returned_delivered_at.gte.${todayStart},returned_delivered_at.lte.${todayEnd})`,
+                `and(order_status.in.(${returnStatuses}),customer_return_at.gte.${todayStart},customer_return_at.lte.${todayEnd})`,
+                `and(order_status.in.(${returnStatuses}),customer_returned_at.gte.${todayStart},customer_returned_at.lte.${todayEnd})`,
+                `and(order_status.in.(${returnStatuses}),customer_return_delivered_at.gte.${todayStart},customer_return_delivered_at.lte.${todayEnd})`
+            ].join(','))
         }
 
-        if (status && status !== 'all') query = query.eq('order_status', status)
+        if (status && status !== 'all') {
+            if (status === 'Today Returned') {
+                query = query.in('order_status', [
+                    'Customer Return',
+                    'Customer Returned',
+                    'Return Delivered',
+                    'Returned Delivered',
+                    'Customer Return Delivered'
+                ])
+            } else if (status === 'Returned Delivered' || status === 'Return Delivered') {
+                query = query.in('order_status', ['Returned Delivered', 'Return Delivered'])
+            } else if (status === 'Customer Return') {
+                query = query.in('order_status', ['Customer Return', 'Customer Returned'])
+            } else {
+                query = query.eq('order_status', status)
+            }
+        }
 
         // Unprinted Filter
         if (unprintedOnly) {
@@ -814,12 +856,56 @@ export async function updateDarazOrderStatus(orderIds: string[], newStatus: stri
         updates.delivered_at = now
     }
 
+    const targetNormReturn = normalizeReturnAlertStatus(newStatus)
+    let prevOrdersForReturnAlert: any[] = []
+    if (targetNormReturn && orderIds.length > 0) {
+        const { data: prevRows } = await supabase
+            .from('daraz_orders')
+            .select('id, order_id, order_number, order_status, store_id, price, online_stores(seller_account), daraz_order_items(seller_account, quantity, amount)')
+            .in('id', orderIds)
+        prevOrdersForReturnAlert = prevRows || []
+    }
+
     const { error } = await supabase
         .from('daraz_orders')
         .update(updates)
         .in('id', orderIds)
 
     if (error) throw error
+
+    if (targetNormReturn && prevOrdersForReturnAlert.length > 0) {
+        const toQueue = prevOrdersForReturnAlert
+            .filter((o: any) => normalizeReturnAlertStatus(o.order_status) !== targetNormReturn)
+            .map((o: any) => {
+                const items = Array.isArray(o.daraz_order_items) ? o.daraz_order_items : []
+                const sellerAccount = items[0]?.seller_account || o.online_stores?.seller_account || null
+                const grandTotal = items.length > 0
+                    ? items.reduce((sum: number, i: any) => sum + ((Number(i.quantity) || 1) * (Number(i.amount) || 0)), 0)
+                    : (Number(o.price) || 0)
+                return {
+                    orderNumber: String(o.order_number || o.order_id || o.id),
+                    orderId: o.order_id ? String(o.order_id) : null,
+                    storeId: o.store_id ? String(o.store_id) : null,
+                    sellerAccount,
+                    orderStatus: targetNormReturn,
+                    orderAmount: grandTotal,
+                }
+            })
+
+        if (toQueue.length > 0) {
+            try {
+                const adminSb = await createAdminClient()
+                const enqueueRes = await enqueueReturnOrderAlerts(adminSb, toQueue)
+                if (enqueueRes.isBatchLeader) {
+                    after(async () => {
+                        await waitAndFlushReturnOrderAlerts(createAdminClient, enqueueRes.waitMs)
+                    })
+                }
+            } catch (retErr: any) {
+                console.warn('[updateDarazOrderStatus] Return alert queue warning:', retErr?.message)
+            }
+        }
+    }
 
     invalidateMemoryCachePrefix('daraz_orders:')
     revalidatePath('/dashboard/sales/daraz')
@@ -1379,13 +1465,15 @@ export async function getSalesBySellerAccount(fiscalYearId: string) {
 
 // Get stats for status summary
 export async function getDarazOrderStats(sellerAccount?: string, restrictShippedToToday?: boolean) {
-    const cacheKey = `daraz_orders:stats:${sellerAccount || 'all'}:${Boolean(restrictShippedToToday)}`
+    const cacheKey = `daraz_orders:stats_v2:${sellerAccount || 'all'}:${Boolean(restrictShippedToToday)}`
     return withMemoryCache(cacheKey, 30_000, async () => {
         const supabase = await createClient()
 
         try {
-            const today = new Date().toISOString().split('T')[0]
-            const todayStart = `${today}T00:00:00.000Z`
+            const nptNow = new Date(Date.now() + (5 * 60 + 45) * 60 * 1000)
+            const today = nptNow.toISOString().split('T')[0]
+            const todayStart = new Date(`${today}T00:00:00+05:45`).toISOString()
+            const todayEnd = new Date(`${today}T23:59:59.999+05:45`).toISOString()
             const hasSpecificSeller = Boolean(sellerAccount && sellerAccount !== 'all')
             const selectCols = hasSpecificSeller
                 ? 'order_status, price, online_stores(seller_account), daraz_order_items!inner(quantity, amount, seller_account)'
@@ -1402,7 +1490,7 @@ export async function getDarazOrderStats(sellerAccount?: string, restrictShipped
                 activeQuery = activeQuery.eq('daraz_order_items.seller_account', sellerAccount)
             }
 
-            // 2. Query shipped orders (restricted to today if flag set)
+            // 2. Query shipped orders (restricted to today Nepal Time if flag set)
             let shippedQuery = supabase
                 .from('daraz_orders')
                 .select(selectCols)
@@ -1414,12 +1502,37 @@ export async function getDarazOrderStats(sellerAccount?: string, restrictShipped
             }
 
             if (restrictShippedToToday) {
-                shippedQuery = shippedQuery.gte('shipped_at', todayStart)
+                shippedQuery = shippedQuery.gte('shipped_at', todayStart).lte('shipped_at', todayEnd)
             }
 
-            const [activeRes, shippedRes, { disabledAccounts }] = await Promise.all([
+            // 3. Query today's returned orders (Customer Return / Return Delivered / Returned Delivered / Customer Return Delivered)
+            let returnedQuery = supabase
+                .from('daraz_orders')
+                .select(selectCols)
+                .or('deleted.is.null,deleted.eq.false')
+                .in('order_status', [
+                    'Customer Return',
+                    'Customer Returned',
+                    'Return Delivered',
+                    'Returned Delivered',
+                    'Customer Return Delivered'
+                ])
+                .or([
+                    `order_date.eq.${today}`,
+                    `and(returned_delivered_at.gte.${todayStart},returned_delivered_at.lte.${todayEnd})`,
+                    `and(customer_return_at.gte.${todayStart},customer_return_at.lte.${todayEnd})`,
+                    `and(customer_returned_at.gte.${todayStart},customer_returned_at.lte.${todayEnd})`,
+                    `and(customer_return_delivered_at.gte.${todayStart},customer_return_delivered_at.lte.${todayEnd})`
+                ].join(','))
+
+            if (hasSpecificSeller && sellerAccount) {
+                returnedQuery = returnedQuery.eq('daraz_order_items.seller_account', sellerAccount)
+            }
+
+            const [activeRes, shippedRes, returnedRes, { disabledAccounts }] = await Promise.all([
                 activeQuery,
                 shippedQuery,
+                returnedQuery,
                 getDisabledOrderSyncStores(supabase)
             ])
             const disabledSet = new Set(disabledAccounts)
@@ -1465,6 +1578,15 @@ export async function getDarazOrderStats(sellerAccount?: string, restrictShipped
                 shippedAmount += grandTotal
             })
 
+            let returnedTodayCount = 0
+            let returnedTodayAmount = 0
+            ;(returnedRes.data || []).forEach((r: any) => {
+                const { seller, grandTotal } = computeRowMeta(r)
+                if (seller && disabledSet.has(seller)) return
+                returnedTodayCount++
+                returnedTodayAmount += grandTotal
+            })
+
             return {
                 pending: pendingCount,
                 pendingAmount: Math.round(pendingAmount),
@@ -1473,7 +1595,9 @@ export async function getDarazOrderStats(sellerAccount?: string, restrictShipped
                 readyToShip: readyCount,
                 readyToShipAmount: Math.round(readyAmount),
                 shipped: shippedCount,
-                shippedAmount: Math.round(shippedAmount)
+                shippedAmount: Math.round(shippedAmount),
+                returnedToday: returnedTodayCount,
+                returnedTodayAmount: Math.round(returnedTodayAmount)
             }
         } catch (error) {
             console.error('Error fetching stats:', error)
@@ -1485,7 +1609,9 @@ export async function getDarazOrderStats(sellerAccount?: string, restrictShipped
                 readyToShip: 0,
                 readyToShipAmount: 0,
                 shipped: 0,
-                shippedAmount: 0
+                shippedAmount: 0,
+                returnedToday: 0,
+                returnedTodayAmount: 0
             }
         }
     })

@@ -2,6 +2,7 @@
 
 import { createClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
+import { syncDarazCustomerReturns } from '@/lib/daraz/customer-return-sync-service'
 
 // Sync order statuses for manually added or CSV imported orders
 export async function syncOrderStatusesFromDarazData() {
@@ -48,9 +49,11 @@ export async function syncOrderStatusesFromDarazData() {
             // Priority 1: Failures & Returns (High Priority)
             // Priority Logic (Matches API route)
             // 1. Failures
-            else if (s.includes('returned') || s.includes('customer_return_delivered')) newStatus = 'Customer Return Delivered'
+            else if (s.includes('customer_return_delivered')) newStatus = 'Customer Return Delivered'
             else if (s.includes('shipped_back_success') || s.includes('returned_delivered')) newStatus = 'Returned Delivered'
-            else if (s.includes('customer_return') || s.includes('customer return')) newStatus = 'Customer Return'
+            else if (s.includes('returned') || s.includes('customer_return') || s.includes('customer return')) {
+                newStatus = order.order_status === 'Customer Return Delivered' ? 'Customer Return Delivered' : 'Customer Return'
+            }
             else if (s.includes('returning_to_seller') || s.includes('returning to seller') || s.includes('shipped_back') ||
                 s.includes('failed') || s.includes('failed_delivery') || s.includes('failed_delivered') || s.includes('failed delivery') || s.includes('failed delivered') || s.includes('delivery_failed') || s.includes('delivery failed')) newStatus = 'Returning to Seller'
 
@@ -80,15 +83,26 @@ export async function syncOrderStatusesFromDarazData() {
 
         console.log(`[OrderSync] Updated ${updatedCount} orders`)
 
+        // Also pull latest Customer Returns (buyer-return) from Daraz API across active stores
+        let customerReturnsUpdated = 0
+        try {
+            const retSync = await syncDarazCustomerReturns({ daysBack: 14, silent: false })
+            customerReturnsUpdated = retSync.totalUpdated || 0
+        } catch (retErr: any) {
+            console.warn('[OrderSync] Customer return sync warning:', retErr?.message)
+        }
+
+        const totalUpdatedAll = updatedCount + customerReturnsUpdated
+
         revalidatePath('/dashboard/sales/daraz/sales-entry')
         revalidatePath('/dashboard/sales/daraz/order-list')
 
         return {
             success: true,
-            updated: updatedCount,
+            updated: totalUpdatedAll,
             total: orders.length,
-            message: updatedCount > 0
-                ? `Updated ${updatedCount} order${updatedCount > 1 ? 's' : ''}`
+            message: totalUpdatedAll > 0
+                ? `Updated ${totalUpdatedAll} order${totalUpdatedAll > 1 ? 's' : ''}${customerReturnsUpdated > 0 ? ` (${customerReturnsUpdated} customer return${customerReturnsUpdated > 1 ? 's' : ''})` : ''}`
                 : `All ${orders.length} orders already up to date`
         }
     } catch (error: any) {

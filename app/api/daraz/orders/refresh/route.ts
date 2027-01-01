@@ -1,5 +1,13 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { NextRequest, NextResponse, after } from 'next/server'
+import { createAdminClient } from '@/lib/supabase/server'
 import { syncSingleDarazOrderAction } from '@/features/sales/actions/daraz-sync-order'
+import {
+    enqueueReturnOrderAlerts,
+    normalizeReturnAlertStatus,
+    waitAndFlushReturnOrderAlerts,
+} from '@/lib/daraz/return-order-alert-service'
+
+export const maxDuration = 60
 
 export async function POST(request: NextRequest) {
     try {
@@ -11,6 +19,30 @@ export async function POST(request: NextRequest) {
         }
 
         const result = await syncSingleDarazOrderAction(String(orderId), String(storeId))
+
+        const newNormReturn = normalizeReturnAlertStatus(result.newStatus)
+        const prevNormReturn = normalizeReturnAlertStatus(result.previousStatus)
+        if (newNormReturn && newNormReturn !== prevNormReturn) {
+            try {
+                const supabase = await createAdminClient()
+                const enqueueRes = await enqueueReturnOrderAlerts(supabase, [
+                    {
+                        orderNumber: result.orderNumber || String(orderId),
+                        orderId: String(orderId),
+                        storeId: String(storeId),
+                        orderStatus: newNormReturn,
+                        orderAmount: result.orderAmount || 0,
+                    },
+                ])
+                if (enqueueRes.isBatchLeader) {
+                    after(async () => {
+                        await waitAndFlushReturnOrderAlerts(createAdminClient, enqueueRes.waitMs)
+                    })
+                }
+            } catch (retErr: any) {
+                console.warn('[Order Refresh] Return alert queue warning:', retErr?.message)
+            }
+        }
 
         return NextResponse.json({
             success: true,

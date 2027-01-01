@@ -94,6 +94,7 @@ function ApiBreakdown({ grouped, closingBalance }: { grouped: Record<string, Arr
     const OFFICIAL_CATEGORY_ORDER = [
         'Delivered Orders',
         'Transaction Fees',
+        'Advertising & Marketing Services',
         'Penalties',
         'Delivered Orders Marked Delivery Failed',
         'Returned Orders',
@@ -115,6 +116,9 @@ function ApiBreakdown({ grouped, closingBalance }: { grouped: Record<string, Arr
             'Shipping Fee Discount',
             'Free Shipping Max Fee',
             'Daraz Coins Discount Participation Fee'
+        ],
+        'Advertising & Marketing Services': [
+            'Sponsored Solutions: Top-Up'
         ],
         'Penalties': [
             'Penalties due to Quality Returns'
@@ -259,15 +263,16 @@ function TaxPanel({ b, fromApi, grouped }: {
     const voucherRefund = fromApi ? findFee('Co-funded Voucher Max Reversal') : Math.abs(b.voucherReversal)
     const voucherNet = Math.round((voucherCharge - voucherRefund) * 100) / 100
 
-    // 2. Payment Fees: (Payment Fee - Payment Fee Refunded)
+    // 2. Listing Fees: Combined (Commission Fee - Commission Fee Refunded) + (Payment Fee - Payment Fee Refunded)
     const paymentCharge = fromApi ? findFee('Payment Fee') : Math.abs(b.paymentFee)
     const paymentRefund = fromApi ? findFee('Payment Fee Refunded') : Math.abs(b.paymentFeeRefunded)
-    const paymentNet = Math.round((paymentCharge - paymentRefund) * 100) / 100
+    const paymentNet = Math.max(0, Math.round((paymentCharge - paymentRefund) * 100) / 100)
 
-    // 3. Commission Fee: (Commission Fee - Commission fee Refunded)
     const commCharge = fromApi ? findFee('Commission Fee') : Math.abs(b.commissionFee)
     const commRefund = fromApi ? findFee('Commission Fee Refunded') : Math.abs(b.commissionRefunded)
-    const commNet = Math.round((commCharge - commRefund) * 100) / 100
+    const commNet = Math.max(0, Math.round((commCharge - commRefund) * 100) / 100)
+
+    const listingNet = Math.max(0, Math.round((commNet + paymentNet) * 100) / 100)
 
     // 4. Free Shipping Max: (Free Shipping Max Fee - Reversal of Free Shipping Max Fee)
     const freeShipCharge = fromApi ? findFee('Free Shipping Max Fee') : Math.abs(b.freeShippingMaxFee)
@@ -288,7 +293,13 @@ function TaxPanel({ b, fromApi, grouped }: {
     const merchantCharge = fromApi ? findFee('Merchant Managed Services Charge') : Math.abs(b.merchantCharge)
     const merchantNet = Math.round(merchantCharge * 100) / 100
 
-    // Strict list of allowed Tax Invoices
+    // 8. Sponsored Solutions Top-Up (only shown when actually present in real Daraz statement)
+    const sponsoredCharge = fromApi
+        ? (findFee('Sponsored Solutions: Top-Up') || findFee('Sponsored Solutions Top-Up') || findFee('Sponsored Solutions'))
+        : 0
+    const sponsoredNet = Math.max(0, Math.round(sponsoredCharge * 100) / 100)
+
+    // Strict list of allowed Tax Invoices (Commission + Payment combined as Daraz Listing Fees)
     const rawInvoices = [
         {
             title: 'Tax Invoice - Co Funded Voucher Max',
@@ -299,20 +310,14 @@ function TaxPanel({ b, fromApi, grouped }: {
             netAmt: voucherNet
         },
         {
-            title: 'Tax Invoice - Payment Fee',
+            title: 'Tax Invoice - Listing Fees',
             items: [
+                ['Commission Fee', commCharge],
+                ...(commRefund > 0 ? [['Commission Fee Refunded', -commRefund]] : []),
                 ['Payment Fee', paymentCharge],
                 ...(paymentRefund > 0 ? [['Payment Fee Refunded', -paymentRefund]] : [])
             ] as [string, number][],
-            netAmt: paymentNet
-        },
-        {
-            title: 'Tax Invoice - Commission Fee',
-            items: [
-                ['Commission Fee', commCharge],
-                ...(commRefund > 0 ? [['Commission Fee Refunded', -commRefund]] : [])
-            ] as [string, number][],
-            netAmt: commNet
+            netAmt: listingNet
         },
         {
             title: 'Tax Invoice - Free Shipping Max',
@@ -344,6 +349,13 @@ function TaxPanel({ b, fromApi, grouped }: {
                 ['Merchant Managed Services Charge', merchantCharge]
             ] as [string, number][],
             netAmt: merchantNet
+        },
+        {
+            title: 'Tax Invoice - Sponsored Solutions Top-Up',
+            items: [
+                ['Sponsored Solutions: Top-Up', sponsoredCharge]
+            ] as [string, number][],
+            netAmt: sponsoredNet
         }
     ]
 
@@ -486,13 +498,33 @@ function StatementOverviewContent() {
                         return 0
                     }
 
-                    const invoiceDefs = [
+                    const commNetLocal = Math.max(0, Math.round((findFeeLocal('Commission Fee') - findFeeLocal('Commission Fee Refunded')) * 100) / 100)
+                    const payNetLocal = Math.max(0, Math.round((findFeeLocal('Payment Fee') - findFeeLocal('Payment Fee Refunded')) * 100) / 100)
+                    const listingNetLocal = Math.max(0, Math.round((commNetLocal + payNetLocal) * 100) / 100)
+                    const commTaxLocal = Math.round((commNetLocal / 1.13) * 100) / 100
+                    const commVatLocal = Math.round(commTaxLocal * 0.13 * 100) / 100
+                    const payTaxLocal = Math.round((payNetLocal / 1.13) * 100) / 100
+                    const payVatLocal = Math.round(payTaxLocal * 0.13 * 100) / 100
+                    const listingBreakdownLocal = {
+                        commission_fee: { taxable: commTaxLocal, vat: commVatLocal, grand: Math.round((commTaxLocal + commVatLocal) * 100) / 100 },
+                        payment_fee: { taxable: payTaxLocal, vat: payVatLocal, grand: Math.round((payTaxLocal + payVatLocal) * 100) / 100 },
+                    }
+
+                    const sponsoredNetLocal = Math.max(
+                        0,
+                        Math.round(
+                            (findFeeLocal('Sponsored Solutions: Top-Up') ||
+                                findFeeLocal('Sponsored Solutions Top-Up') ||
+                                findFeeLocal('Sponsored Solutions')) * 100
+                        ) / 100
+                    )
+
+                    const invoiceDefs: Array<{ desc: string; net: number; fee_breakdown?: typeof listingBreakdownLocal }> = [
                         { desc: 'Tax Invoice - Co Funded Voucher Max',
                           net: Math.max(0, Math.round((findFeeLocal('Co-funded Voucher Max') - findFeeLocal('Co-funded Voucher Max Reversal')) * 100) / 100) },
-                        { desc: 'Tax Invoice - Payment Fee',
-                          net: Math.max(0, Math.round((findFeeLocal('Payment Fee') - findFeeLocal('Payment Fee Refunded')) * 100) / 100) },
-                        { desc: 'Tax Invoice - Commission Fee',
-                          net: Math.max(0, Math.round((findFeeLocal('Commission Fee') - findFeeLocal('Commission Fee Refunded')) * 100) / 100) },
+                        { desc: 'Tax Invoice - Listing Fees',
+                          net: listingNetLocal,
+                          fee_breakdown: listingBreakdownLocal },
                         { desc: 'Tax Invoice - Free Shipping Max',
                           net: Math.max(0, Math.round((findFeeLocal('Free Shipping Max Fee') - findFeeLocal('Reversal of Free Shipping Max Fee')) * 100) / 100) },
                         { desc: 'Tax Invoice - Daraz Coins Discount Participation Fee',
@@ -501,32 +533,40 @@ function StatementOverviewContent() {
                           net: Math.max(0, Math.round((findFeeLocal('Handling Fee') + findFeeLocal('Handling Fee for Return')) * 100) / 100) },
                         { desc: 'Tax Invoice - Merchant Managed Services Charge',
                           net: Math.max(0, Math.round(findFeeLocal('Merchant Managed Services Charge') * 100) / 100) },
+                        { desc: 'Tax Invoice - Sponsored Solutions Top-Up',
+                          net: sponsoredNetLocal },
                     ]
 
                     // Parse statement period end date
                     const parts = period.split(' - ')
                     const pEnd = parts.length >= 2 ? new Date(parts[1].trim()) : new Date()
-                    const pStart = parts.length >= 2 ? new Date(parts[0].trim()) : pEnd
                     const pad = (n: number) => String(n).padStart(2, '0')
                     const dateStr = `${pEnd.getFullYear()}-${pad(pEnd.getMonth() + 1)}-${pad(pEnd.getDate())}`
 
                     const toSync = invoiceDefs
                         .filter(inv => inv.net > 0)
-                        .map(inv => ({
-                            statement_number: stmtNo,
-                            date: dateStr,
-                            date_period: period,
-                            store_name: store,
-                            company_name: company,
-                            description: inv.desc,
-                            taxable_amount: Math.round((inv.net / 1.13) * 100) / 100,
-                            vat_amount: Math.round((inv.net / 1.13) * 0.13 * 100) / 100,
-                            grand_total: Math.round(inv.net * 100) / 100,
-                        }))
+                        .map(inv => {
+                            const taxable = inv.fee_breakdown
+                                ? Math.round((inv.fee_breakdown.commission_fee.taxable + inv.fee_breakdown.payment_fee.taxable) * 100) / 100
+                                : Math.round((inv.net / 1.13) * 100) / 100
+                            const vat = Math.round(taxable * 0.13 * 100) / 100
+                            return {
+                                statement_number: stmtNo,
+                                date: dateStr,
+                                date_period: period,
+                                store_name: store,
+                                company_name: company,
+                                description: inv.desc,
+                                taxable_amount: taxable,
+                                vat_amount: vat,
+                                grand_total: Math.round((taxable + vat) * 100) / 100,
+                                fee_breakdown: inv.fee_breakdown || null,
+                            }
+                        })
 
                     if (toSync.length > 0) {
-                        // Fire-and-forget: don't block the UI
-                        syncStatementTaxInvoicesToDB(toSync).catch(() => {})
+                        // Fire-and-forget: also prune stale unverified auto fees (like cancelled MMS) not present in real API statement
+                        syncStatementTaxInvoicesToDB(toSync, { pruneMissingAutoFees: true }).catch(() => {})
                     }
                 }
                 // ─────────────────────────────────────────────────────────────────

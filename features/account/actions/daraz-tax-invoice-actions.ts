@@ -2,7 +2,11 @@
 
 import { createAdminClient } from '@/lib/supabase/server'
 import { format } from 'date-fns'
-import { getStatementBreakdown, extractTaxInvoicesFromBreakdown } from '@/features/sales/utils/daraz-statement-calculator'
+import {
+    getStatementBreakdown,
+    extractTaxInvoicesFromBreakdown,
+    type TaxInvoiceFeeBreakdown
+} from '@/features/sales/utils/daraz-statement-calculator'
 
 export interface DarazTaxInvoiceRecord {
     id: string
@@ -30,6 +34,7 @@ export interface DarazTaxInvoiceRecord {
     source: 'auto' | 'manual' | 'gmail'
     notes?: string | null
     fiscal_year_id?: string | null
+    fee_breakdown?: TaxInvoiceFeeBreakdown | null
     created_at?: string
     updated_at?: string
 }
@@ -149,6 +154,24 @@ export async function getLiveDarazStatementTaxMap(statements?: Array<{
             const commRefund = getFee(group, 'commission fee refunded')
             const commNet = Math.max(0, Math.round((commCharge - commRefund) * 100) / 100)
 
+            const listingNet = Math.max(0, Math.round((commNet + paymentNet) * 100) / 100)
+            const commTaxable = Math.round((commNet / 1.13) * 100) / 100
+            const commVat = Math.round(commTaxable * 0.13 * 100) / 100
+            const payTaxable = Math.round((paymentNet / 1.13) * 100) / 100
+            const payVat = Math.round(payTaxable * 0.13 * 100) / 100
+            const listingBreakdown: TaxInvoiceFeeBreakdown = {
+                commission_fee: {
+                    taxable: commTaxable,
+                    vat: commVat,
+                    grand: Math.round((commTaxable + commVat) * 100) / 100
+                },
+                payment_fee: {
+                    taxable: payTaxable,
+                    vat: payVat,
+                    grand: Math.round((payTaxable + payVat) * 100) / 100
+                }
+            }
+
             const freeShipCharge = getFee(group, 'free shipping max fee')
             const freeShipRefund = getFee(group, 'reversal of free shipping max fee')
             const freeShipNet = Math.max(0, Math.round((freeShipCharge - freeShipRefund) * 100) / 100)
@@ -166,20 +189,28 @@ export async function getLiveDarazStatementTaxMap(statements?: Array<{
             const merchantCharge = isBagmati ? getFee(group, 'merchant managed services charge') : 0
             const merchantNet = isBagmati ? Math.max(0, Math.round(merchantCharge * 100) / 100) : 0
 
-            const rawItems = [
+            const sponsoredCharge =
+                getFee(group, 'sponsored solutions: top-up') ||
+                getFee(group, 'sponsored solutions top-up') ||
+                getFee(group, 'sponsored solutions')
+            const sponsoredNet = Math.max(0, Math.round(sponsoredCharge * 100) / 100)
+
+            const rawItems: Array<{ desc: string; net: number; feeBreakdown?: TaxInvoiceFeeBreakdown | null }> = [
                 { desc: 'Tax Invoice - Co Funded Voucher Max', net: voucherNet },
-                { desc: 'Tax Invoice - Payment Fee', net: paymentNet },
-                { desc: 'Tax Invoice - Commission Fee', net: commNet },
+                { desc: 'Tax Invoice - Listing Fees', net: listingNet, feeBreakdown: listingBreakdown },
                 { desc: 'Tax Invoice - Free Shipping Max', net: freeShipNet },
                 { desc: 'Tax Invoice - Daraz Coins Discount Participation Fee', net: coinsNet },
                 { desc: 'Tax Invoice - Handling Fee', net: handlingNet },
-                ...(isBagmati && merchantNet > 0 ? [{ desc: 'Tax Invoice - Merchant Managed Services Charge', net: merchantNet }] : [])
+                ...(isBagmati && merchantNet > 0 ? [{ desc: 'Tax Invoice - Merchant Managed Services Charge', net: merchantNet }] : []),
+                ...(sponsoredNet > 0 ? [{ desc: 'Tax Invoice - Sponsored Solutions Top-Up', net: sponsoredNet }] : [])
             ]
 
             resultMap[key] = rawItems
                 .filter(t => t.net > 0)
                 .map(t => {
-                    const taxableAmt = Math.round((t.net / 1.13) * 100) / 100
+                    const taxableAmt = t.feeBreakdown
+                        ? Math.round((t.feeBreakdown.commission_fee.taxable + t.feeBreakdown.payment_fee.taxable) * 100) / 100
+                        : Math.round((t.net / 1.13) * 100) / 100
                     const vatAmt = Math.round((taxableAmt * 0.13) * 100) / 100
                     const grandTotal = Math.round((taxableAmt + vatAmt) * 100) / 100
                     return {
@@ -187,7 +218,8 @@ export async function getLiveDarazStatementTaxMap(statements?: Array<{
                         net: t.net,
                         taxableAmt,
                         vatAmt,
-                        grandTotal
+                        grandTotal,
+                        feeBreakdown: t.feeBreakdown || null
                     }
                 })
         }
@@ -478,6 +510,7 @@ export async function saveOrUpdateDarazTaxInvoice(data: {
     is_verified: boolean
     notes?: string | null
     fiscal_year_id?: string | null
+    fee_breakdown?: TaxInvoiceFeeBreakdown | null
 }) {
     try {
         const supabase = await createAdminClient()
@@ -590,6 +623,7 @@ export async function saveOrUpdateDarazTaxInvoice(data: {
                     source: data.statement_number ? 'auto' : 'manual',
                     notes: data.notes?.trim() || null,
                     fiscal_year_id: data.fiscal_year_id || null,
+                    ...(data.fee_breakdown ? { fee_breakdown: data.fee_breakdown } : {}),
                     updated_at: now
                 },
                 {
@@ -641,18 +675,24 @@ export async function saveOrUpdateDarazTaxInvoice(data: {
  * cannot resolve partial unique indexes in onConflict. Verified records are
  * never touched.
  */
-export async function syncStatementTaxInvoicesToDB(invoices: Array<{
-    statement_number?: string
-    date: string
-    date_period: string
-    store_name: string
-    company_name: string
-    description: string
-    taxable_amount: number
-    vat_amount: number
-    grand_total: number
-    fiscal_year_id?: string
-}>) {
+export async function syncStatementTaxInvoicesToDB(
+    invoices: Array<{
+        statement_number?: string
+        date: string
+        date_period: string
+        store_name: string
+        company_name: string
+        description: string
+        taxable_amount: number
+        vat_amount: number
+        grand_total: number
+        fiscal_year_id?: string
+        fee_breakdown?: TaxInvoiceFeeBreakdown | null
+    }>,
+    options?: {
+        pruneMissingAutoFees?: boolean
+    }
+) {
     try {
         if (!invoices || invoices.length === 0) return { success: true, count: 0 }
 
@@ -666,21 +706,62 @@ export async function syncStatementTaxInvoicesToDB(invoices: Array<{
             .ilike('description', '%merchant managed%')
             .not('store_name', 'ilike', '%bagmati%')
 
-        // Fetch verified record keys so we don't overwrite them
+        // Fetch verified record keys (including manual/gmail verified rows whose statement_number may be null)
+        // so we NEVER overwrite or duplicate any verified & locked invoice.
         const statementNumbers = Array.from(new Set(invoices.map(i => i.statement_number).filter(Boolean))) as string[]
-        const verifiedKeys = new Set<string>()
+        const storeNamesSet = Array.from(new Set(invoices.map(i => i.store_name).filter(Boolean)))
+        const verifiedStmtKeys = new Set<string>()
+        const verifiedRowsForStores: Array<{
+            id: string
+            store_name: string
+            date_period: string
+            period_start: string | null
+            period_end: string | null
+            description: string
+            fee_breakdown: any
+        }> = []
+
+        const normDesc = (d?: string | null) =>
+            String(d || '')
+                .trim()
+                .toLowerCase()
+                .replace(/^tax\s*invoice\s*[-–—:]\s*/i, '')
+                .replace(/^listing\s+fee$/, 'listing fees')
+
+        const parsePeriodIso = (periodStr: string, fallbackDate: string): { start: string; end: string } => {
+            if (periodStr && periodStr.includes(' - ')) {
+                const parts = periodStr.split(' - ')
+                const d1 = new Date(parts[0].trim())
+                const d2 = new Date(parts[1].trim())
+                if (!isNaN(d1.getTime()) && !isNaN(d2.getTime())) {
+                    return { start: format(d1, 'yyyy-MM-dd'), end: format(d2, 'yyyy-MM-dd') }
+                }
+            }
+            return { start: fallbackDate, end: fallbackDate }
+        }
 
         if (statementNumbers.length > 0) {
             const { data: verifiedRows } = await supabase
                 .from('daraz_tax_invoices')
                 .select('statement_number, store_name, description')
                 .in('statement_number', statementNumbers)
-                .eq('source', 'auto')
                 .eq('is_verified', true)
 
             verifiedRows?.forEach((r: any) => {
-                verifiedKeys.add(`${r.statement_number}_${r.store_name}_${r.description}`)
+                verifiedStmtKeys.add(`${String(r.statement_number || '').trim().toLowerCase()}_${String(r.store_name || '').trim().toLowerCase()}_${normDesc(r.description)}`)
             })
+        }
+
+        if (storeNamesSet.length > 0) {
+            const { data: storeVerified } = await supabase
+                .from('daraz_tax_invoices')
+                .select('id, store_name, date_period, period_start, period_end, description, fee_breakdown')
+                .in('store_name', storeNamesSet)
+                .eq('is_verified', true)
+
+            if (storeVerified) {
+                verifiedRowsForStores.push(...(storeVerified as any[]))
+            }
         }
 
         // Lookup fiscal year if not provided
@@ -688,31 +769,114 @@ export async function syncStatementTaxInvoicesToDB(invoices: Array<{
             .from('fiscal_years')
             .select('id, start_date, end_date')
 
-        // Only process non-verified records
-        const toInsert = invoices
-            .filter(item => item.statement_number && !verifiedKeys.has(`${item.statement_number}_${item.store_name}_${item.description}`))
-            .map(item => {
-                let fyId = item.fiscal_year_id || null
-                if (!fyId && fyList && item.date) {
-                    const matchedFy = fyList.find(f => f.start_date <= item.date && f.end_date >= item.date)
-                    if (matchedFy) fyId = matchedFy.id
+        const isAlreadyVerified = (item: typeof invoices[number]): { matched: boolean; verifiedRowId?: string; hasBreakdown?: boolean } => {
+            const stmtK = `${String(item.statement_number || '').trim().toLowerCase()}_${String(item.store_name || '').trim().toLowerCase()}_${normDesc(item.description)}`
+            if (verifiedStmtKeys.has(stmtK)) return { matched: true }
+
+            const itemStore = String(item.store_name || '').trim().toLowerCase()
+            const itemPeriod = String(item.date_period || '').trim().toLowerCase()
+            const itemDesc = normDesc(item.description)
+            const bounds = parsePeriodIso(item.date_period, item.date)
+
+            for (const vr of verifiedRowsForStores) {
+                if (String(vr.store_name || '').trim().toLowerCase() !== itemStore) continue
+                if (normDesc(vr.description) !== itemDesc) continue
+                const vrPeriod = String(vr.date_period || '').trim().toLowerCase()
+                const exactPeriod = vrPeriod === itemPeriod
+                const overlaps = !!(vr.period_start && vr.period_end && vr.period_start <= bounds.end && vr.period_end >= bounds.start)
+                if (exactPeriod || overlaps) {
+                    return { matched: true, verifiedRowId: vr.id, hasBreakdown: !!vr.fee_breakdown }
                 }
-                return {
-                    statement_number: item.statement_number!,
-                    date: item.date,
-                    date_period: item.date_period,
-                    store_name: item.store_name,
-                    company_name: item.company_name,
-                    description: item.description,
-                    taxable_amount: item.taxable_amount,
-                    vat_amount: item.vat_amount,
-                    grand_total: item.grand_total,
-                    is_verified: false,
-                    source: 'auto' as const,
-                    fiscal_year_id: fyId,
-                    updated_at: new Date().toISOString()
+            }
+            return { matched: false }
+        }
+
+        // Only process non-verified records; attach fee_breakdown to verified Listing Fees if missing
+        const toInsert: any[] = []
+        for (const item of invoices) {
+            if (!item.statement_number) continue
+            const check = isAlreadyVerified(item)
+            if (check.matched) {
+                if (check.verifiedRowId && !check.hasBreakdown && item.fee_breakdown) {
+                    await supabase
+                        .from('daraz_tax_invoices')
+                        .update({ fee_breakdown: item.fee_breakdown })
+                        .eq('id', check.verifiedRowId)
                 }
+                continue
+            }
+
+            let fyId = item.fiscal_year_id || null
+            if (!fyId && fyList && item.date) {
+                const matchedFy = fyList.find(f => f.start_date <= item.date && f.end_date >= item.date)
+                if (matchedFy) fyId = matchedFy.id
+            }
+            const bounds = parsePeriodIso(item.date_period, item.date)
+            toInsert.push({
+                statement_number: item.statement_number,
+                date: item.date,
+                date_period: item.date_period,
+                period_start: bounds.start,
+                period_end: bounds.end,
+                store_name: item.store_name,
+                company_name: item.company_name,
+                description: item.description,
+                taxable_amount: item.taxable_amount,
+                vat_amount: item.vat_amount,
+                grand_total: item.grand_total,
+                is_verified: false,
+                locked: false,
+                source: 'auto' as const,
+                fiscal_year_id: fyId,
+                fee_breakdown: item.fee_breakdown || null,
+                updated_at: new Date().toISOString()
             })
+        }
+
+        // When Statement Overview syncs authoritative real Daraz API transactions for a statement,
+        // prune any stale unverified `auto` fee rows (e.g. cancelled Merchant Managed Services Charge)
+        // that had 0 amount in the real statement. Verified/locked/manual/gmail rows are NEVER touched.
+        if (options?.pruneMissingAutoFees) {
+            const inputByStmtStore = new Map<string, { stmtNo: string; storeName: string; presentDescs: Set<string> }>()
+            for (const inv of invoices) {
+                if (!inv.statement_number || !inv.store_name) continue
+                const k = `${inv.statement_number}|||${inv.store_name}`
+                if (!inputByStmtStore.has(k)) {
+                    inputByStmtStore.set(k, {
+                        stmtNo: inv.statement_number,
+                        storeName: inv.store_name,
+                        presentDescs: new Set<string>()
+                    })
+                }
+                inputByStmtStore.get(k)!.presentDescs.add(inv.description)
+            }
+
+            const managedAutoDescs = [
+                'Tax Invoice - Co Funded Voucher Max',
+                'Tax Invoice - Listing Fees',
+                'Tax Invoice - Commission Fee',
+                'Tax Invoice - Payment Fee',
+                'Tax Invoice - Free Shipping Max',
+                'Tax Invoice - Daraz Coins Discount Participation Fee',
+                'Tax Invoice - Handling Fee',
+                'Tax Invoice - Merchant Managed Services Charge',
+                'Tax Invoice - Sponsored Solutions Top-Up'
+            ]
+
+            for (const { stmtNo, storeName, presentDescs } of inputByStmtStore.values()) {
+                const absentDescs = managedAutoDescs.filter(d => !presentDescs.has(d))
+                if (absentDescs.length > 0) {
+                    await supabase
+                        .from('daraz_tax_invoices')
+                        .delete()
+                        .eq('statement_number', stmtNo)
+                        .eq('store_name', storeName)
+                        .eq('source', 'auto')
+                        .eq('is_verified', false)
+                        .in('description', absentDescs)
+                }
+            }
+        }
 
         if (toInsert.length === 0) return { success: true, count: 0 }
 
@@ -731,7 +895,13 @@ export async function syncStatementTaxInvoicesToDB(invoices: Array<{
 
             for (const storeName of storeNames) {
                 const storeRows = rows.filter(r => r.store_name === storeName)
-                const descriptions = storeRows.map(r => r.description)
+                const descriptions = Array.from(new Set([
+                    ...storeRows.map(r => r.description),
+                    // Also clean up any legacy unverified Commission/Payment rows when syncing Listing Fees
+                    ...(storeRows.some(r => normDesc(r.description) === 'listing fees')
+                        ? ['Tax Invoice - Commission Fee', 'Tax Invoice - Payment Fee']
+                        : [])
+                ]))
 
                 // Delete existing unverified records for this statement+store+descriptions
                 await supabase

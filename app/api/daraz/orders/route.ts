@@ -1,12 +1,19 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { NextRequest, NextResponse, after } from 'next/server'
 import { createClient, createAdminClient } from '@/lib/supabase/server'
 import crypto from 'crypto'
 import axios from 'axios'
 import { syncOrderPurchaseCost } from '@/features/sales/actions/report-actions'
 import { isStoreOrderSyncEnabled, isStoreChatReviewEnabled } from '@/lib/daraz/store-sync-config'
 import { withMemoryCache, invalidateMemoryCachePrefix } from '@/lib/cache/memory-cache'
+import {
+    enqueueReturnOrderAlerts,
+    normalizeReturnAlertStatus,
+    waitAndFlushReturnOrderAlerts,
+    type EnqueueReturnAlertInput,
+} from '@/lib/daraz/return-order-alert-service'
 
 export const dynamic = 'force-dynamic'
+export const maxDuration = 60
 
 function signRequest(apiName: string, params: Record<string, any>, appSecret: string) {
     const keys = Object.keys(params).sort()
@@ -27,9 +34,9 @@ function getProminentStatus(statuses: string[]): string {
     if (s.includes('unpaid')) return 'Unpaid'
 
     // Priority 1: Failures & Returns (Action Required)
-    if (s.includes('returned') || s.includes('customer_return_delivered')) return 'Customer Return Delivered'
+    if (s.includes('customer_return_delivered')) return 'Customer Return Delivered'
     if (s.includes('shipped_back_success') || s.includes('returned_delivered')) return 'Returned Delivered'
-    if (s.includes('customer_return')) return 'Customer Return'
+    if (s.includes('returned') || s.includes('customer_return') || s.includes('customer return')) return 'Customer Return'
     // Failed Delivery basically means it's coming back, so we map it to Returning to Seller if user wants no specific "Delivery Failed" status
     if (s.includes('returning_to_seller') || s.includes('returning to seller') || s.includes('shipped_back') ||
         s.includes('failed_delivery') || s.includes('failed_delivered') || s.includes('delivery_failed') ||
@@ -458,6 +465,7 @@ export async function GET(request: NextRequest) {
             // Step 4: Prepare batch updates and inserts
             const ordersToUpdate: any[] = []
             const ordersToInsert: any[] = []
+            const newlyReturnedAlerts: EnqueueReturnAlertInput[] = []
             const orderIdToProcessedMap = new Map<string, any>()
 
             for (const processedOrder of ordersToProcess) {
@@ -469,10 +477,15 @@ export async function GET(request: NextRequest) {
 
                 const invoiceNumber = existingOrderObj?.invoice_number || (needsInvoice ? invoiceMap.get(orderId) : null)
 
+                const effectiveSalesStatus =
+                    existingOrderObj?.order_status === 'Customer Return Delivered' && salesStatus === 'Customer Return'
+                        ? 'Customer Return Delivered'
+                        : salesStatus
+
                 // Common Payload
                 const eventTime = o.updated_at ? new Date(o.updated_at).toISOString() : new Date().toISOString()
                 const commonPayload: any = {
-                    order_status: salesStatus,
+                    order_status: effectiveSalesStatus,
                     statuses: allStatuses,
                     daraz_updated_at: o.updated_at,
                     synced_at: new Date().toISOString(),
@@ -493,7 +506,22 @@ export async function GET(request: NextRequest) {
                 if (salesStatus === 'Customer Return') commonPayload.customer_return_at = eventTime
                 if (salesStatus === 'Returning To Seller') commonPayload.returning_to_seller_at = eventTime
                 if (salesStatus === 'Customer Return Delivered') commonPayload.customer_return_delivered_at = eventTime
+                if (salesStatus === 'Returned Delivered') commonPayload.returned_delivered_at = eventTime
                 if (salesStatus === 'Cancel' || salesStatus === 'Cancelled') commonPayload.cancelled_at = eventTime
+
+                // Queue 1-minute batched Telegram Return Alert when order newly enters Returned Delivered / Customer Return
+                const newNormReturn = normalizeReturnAlertStatus(effectiveSalesStatus)
+                const prevNormReturn = normalizeReturnAlertStatus(existingOrderObj?.order_status)
+                if (newNormReturn && newNormReturn !== prevNormReturn) {
+                    const orderAmt = Number(String(o.price || '0').replace(/,/g, '')) || 0
+                    newlyReturnedAlerts.push({
+                        orderNumber: String(o.order_number || orderId),
+                        orderId: String(o.order_id || orderId),
+                        storeId,
+                        orderStatus: newNormReturn,
+                        orderAmount: orderAmt,
+                    })
+                }
 
                 // Capture official Daraz delivery timestamp
                 if (salesStatus === 'Delivered') {
@@ -552,6 +580,23 @@ export async function GET(request: NextRequest) {
                 }
             }
             invalidateMemoryCachePrefix('daraz_orders:')
+
+            // Enqueue any newly-returned orders into 1-minute batched ERP Support Telegram alert queue
+            if (newlyReturnedAlerts.length > 0) {
+                try {
+                    const enqueueRes = await enqueueReturnOrderAlerts(supabase, newlyReturnedAlerts)
+                    if (enqueueRes.queued > 0) {
+                        console.log(`[DarazSync] 📦 Queued ${enqueueRes.queued} return alert(s), leader=${enqueueRes.isBatchLeader}`)
+                        if (enqueueRes.isBatchLeader) {
+                            after(async () => {
+                                await waitAndFlushReturnOrderAlerts(createAdminClient, enqueueRes.waitMs)
+                            })
+                        }
+                    }
+                } catch (retErr: any) {
+                    console.warn('[DarazSync] Return alert queue warning:', retErr?.message)
+                }
+            }
 
             // Step 6: Execute batch inserts using upsert
             let insertedOrders: any[] = []

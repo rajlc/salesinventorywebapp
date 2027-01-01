@@ -5,6 +5,13 @@ import { syncSingleDarazOrderAction } from '@/features/sales/actions/daraz-sync-
 import { processIncomingMessageAutoReply, generateSessionAiAnalysisAction } from '@/features/chat/actions/chat-actions'
 import { getStoreSyncModesMap, StoreSyncMode } from '@/lib/daraz/store-sync-config'
 import { checkAndAlertSingleLossOrder } from '@/lib/daraz/loss-order-monitor-service'
+import {
+    enqueueReturnOrderAlerts,
+    isAlertableReturnStatus,
+    normalizeReturnAlertStatus,
+    waitAndFlushReturnOrderAlerts,
+} from '@/lib/daraz/return-order-alert-service'
+import { mapReverseStatusToErp } from '@/lib/daraz/customer-return-sync-service'
 
 /** Derive order-sync enabled flag from the modes map (defaults true for existing stores) */
 function isOrderSyncOn(mode: StoreSyncMode | undefined): boolean {
@@ -137,11 +144,43 @@ export async function POST(request: NextRequest) {
             // 2. Trigger shared sync logic
             try {
                 const result = await syncSingleDarazOrderAction(String(tradeOrderId), store.id)
-                console.log(`[Webhook] ✅ Order ${tradeOrderId} auto-synced. Status: ${result.newStatus}`)
+                let finalStatus = result.newStatus
+                console.log(`[Webhook] ✅ Order ${tradeOrderId} auto-synced. Status: ${finalStatus}`)
+
+                // Type 10 (Reverse Order Push): Daraz `/order/get` still returns `delivered` while a buyer
+                // return is initiated/in-transit, so read `data.reverse_status` directly from the webhook payload!
+                if (msgType === 10 && (data.reverse_status || data.reverse_order_id)) {
+                    const mappedReverse = mapReverseStatusToErp(data.reverse_status, data.request_type)
+                    if (mappedReverse && !(finalStatus === 'Customer Return Delivered' && mappedReverse === 'Customer Return')) {
+                        const rawTs = data.status_update_time || payload.timestamp
+                        const eventIso = rawTs
+                            ? new Date(Number(rawTs) < 10_000_000_000 ? Number(rawTs) * 1000 : Number(rawTs)).toISOString()
+                            : new Date().toISOString()
+                        const revUpdate: Record<string, any> = {
+                            order_status: mappedReverse,
+                            updated_at: new Date().toISOString(),
+                            daraz_updated_at: eventIso,
+                        }
+                        if (mappedReverse === 'Customer Return') {
+                            revUpdate.customer_return_at = eventIso
+                            revUpdate.customer_return_by_name = 'Daraz reverse webhook'
+                        } else if (mappedReverse === 'Customer Return Delivered') {
+                            revUpdate.customer_return_delivered_at = eventIso
+                            revUpdate.customer_return_delivered_by_name = 'Daraz reverse webhook'
+                        }
+                        await supabase
+                            .from('daraz_orders')
+                            .update(revUpdate)
+                            .eq('order_id', String(tradeOrderId))
+                            .eq('store_id', store.id)
+                        finalStatus = mappedReverse
+                        console.log(`[Webhook] ↩️ Applied Reverse Order (type 10) status "${data.reverse_status}" -> "${mappedReverse}" for Order #${tradeOrderId}`)
+                    }
+                }
 
                 // Instant Loss Order Telegram Alert: if this Pending / Packed / Ready to Ship order shows loss (< Rs. 0),
                 // alert ERP Support Telegram immediately in the background without delaying the webhook ACK.
-                const syncedStatusLower = String(result.newStatus || '').trim().toLowerCase()
+                const syncedStatusLower = String(finalStatus || '').trim().toLowerCase()
                 if (['pending', 'packed', 'ready to ship'].includes(syncedStatusLower)) {
                     after(async () => {
                         try {
@@ -156,8 +195,36 @@ export async function POST(request: NextRequest) {
                     })
                 }
 
+                // 1-Minute Batched Return Order Telegram Alert (Returned Delivered / Customer Return / Customer Return Delivered)
+                const newNormReturn = normalizeReturnAlertStatus(finalStatus)
+                const prevNormReturn = normalizeReturnAlertStatus(result.previousStatus)
+                if (newNormReturn && newNormReturn !== prevNormReturn && isAlertableReturnStatus(finalStatus)) {
+                    try {
+                        const enqueueRes = await enqueueReturnOrderAlerts(supabase, [
+                            {
+                                orderNumber: result.orderNumber || String(tradeOrderId),
+                                orderId: String(tradeOrderId),
+                                storeId: store.id,
+                                sellerAccount: store.seller_account,
+                                orderStatus: newNormReturn,
+                                orderAmount: result.orderAmount || 0,
+                            },
+                        ])
+                        if (enqueueRes.queued > 0) {
+                            console.log(`[Webhook] 📦 Queued return alert for #${result.orderNumber || tradeOrderId} (${store.seller_account} - ${newNormReturn}), leader=${enqueueRes.isBatchLeader}, send_after=${enqueueRes.sendAfterIso}`)
+                            if (enqueueRes.isBatchLeader) {
+                                after(async () => {
+                                    await waitAndFlushReturnOrderAlerts(createAdminClient, enqueueRes.waitMs)
+                                })
+                            }
+                        }
+                    } catch (retErr: any) {
+                        console.error(`[Webhook] Return alert queue failed for #${tradeOrderId}:`, retErr?.message || retErr)
+                    }
+                }
+
                 // Queue automated chat message if it is a new order (Pending) AND chat_review_enabled is on
-                const isPendingOrder = String(result.newStatus || '').toLowerCase() === 'pending'
+                const isPendingOrder = String(finalStatus || '').toLowerCase() === 'pending'
                 if (isPendingOrder && chatReviewEnabled) {
                     try {
                         const { data: chatSettings } = await supabase
@@ -209,7 +276,7 @@ export async function POST(request: NextRequest) {
                 return NextResponse.json({
                     success: true,
                     message: `Order ${tradeOrderId} auto-synced`,
-                    status: result.newStatus,
+                    status: finalStatus,
                     elapsed_ms: Date.now() - startTime
                 })
             } catch (syncError: any) {

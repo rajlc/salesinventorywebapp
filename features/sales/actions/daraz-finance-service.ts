@@ -921,6 +921,9 @@ export async function fetchDarazStatementLineItems(
         if (t.toLowerCase().includes('withhold') || f.toLowerCase().includes('sales tax') || f.toLowerCase().includes('gst')) {
             return 'Withholding'
         }
+        if (t.toLowerCase().includes('advertis') || t.toLowerCase().includes('marketing') || f.toLowerCase().includes('sponsored')) {
+            return 'Advertising & Marketing Services'
+        }
         if (t.toLowerCase().includes('logistic') || t.toLowerCase().includes('fulfil') || f.toLowerCase().includes('handling') || f.toLowerCase().includes('merchant managed')) {
             return 'Logistics & Fulfillment Services'
         }
@@ -1086,7 +1089,17 @@ export async function extractTaxInvoicesFromGrouped(grouped: Record<string, Arra
 
     const commCharge = findFee('Commission Fee')
     const commRefund = findFee('Commission Fee Refunded')
-    const commNet = Math.round((commCharge - commRefund) * 100) / 100
+    const commNet = Math.max(0, Math.round((commCharge - commRefund) * 100) / 100)
+
+    const listingNet = Math.max(0, Math.round((commNet + paymentNet) * 100) / 100)
+    const commTax = Math.round((commNet / 1.13) * 100) / 100
+    const commVat = Math.round(commTax * 0.13 * 100) / 100
+    const payTax = Math.round((paymentNet / 1.13) * 100) / 100
+    const payVat = Math.round(payTax * 0.13 * 100) / 100
+    const listingBreakdown = {
+        commission_fee: { taxable: commTax, vat: commVat, grand: Math.round((commTax + commVat) * 100) / 100 },
+        payment_fee: { taxable: payTax, vat: payVat, grand: Math.round((payTax + payVat) * 100) / 100 },
+    }
 
     const freeShipCharge = findFee('Free Shipping Max Fee')
     const freeShipRefund = findFee('Reversal of Free Shipping Max Fee')
@@ -1103,20 +1116,28 @@ export async function extractTaxInvoicesFromGrouped(grouped: Record<string, Arra
     const merchantCharge = findFee('Merchant Managed Services Charge')
     const merchantNet = Math.round(merchantCharge * 100) / 100
 
-    const rawInvoices = [
+    const sponsoredTopUp =
+        findFee('Sponsored Solutions: Top-Up') ||
+        findFee('Sponsored Solutions Top-Up') ||
+        findFee('Sponsored Solutions')
+    const sponsoredNet = Math.max(0, Math.round(sponsoredTopUp * 100) / 100)
+
+    const rawInvoices: Array<{ desc: string; net: number; feeBreakdown?: typeof listingBreakdown | null }> = [
         { desc: 'Tax Invoice - Co Funded Voucher Max', net: voucherNet },
-        { desc: 'Tax Invoice - Payment Fee', net: paymentNet },
-        { desc: 'Tax Invoice - Commission Fee', net: commNet },
+        { desc: 'Tax Invoice - Listing Fees', net: listingNet, feeBreakdown: listingBreakdown },
         { desc: 'Tax Invoice - Free Shipping Max', net: freeShipNet },
         { desc: 'Tax Invoice - Daraz Coins Discount Participation Fee', net: coinsNet },
         { desc: 'Tax Invoice - Handling Fee', net: handlingNet },
-        { desc: 'Tax Invoice - Merchant Managed Services Charge', net: merchantNet }
+        { desc: 'Tax Invoice - Merchant Managed Services Charge', net: merchantNet },
+        { desc: 'Tax Invoice - Sponsored Solutions Top-Up', net: sponsoredNet }
     ]
 
     return rawInvoices
         .filter(inv => inv.net > 0)
         .map(inv => {
-            const taxableAmt = Math.round((inv.net / 1.13) * 100) / 100
+            const taxableAmt = inv.feeBreakdown
+                ? Math.round((inv.feeBreakdown.commission_fee.taxable + inv.feeBreakdown.payment_fee.taxable) * 100) / 100
+                : Math.round((inv.net / 1.13) * 100) / 100
             const vatAmt = Math.round(taxableAmt * 0.13 * 100) / 100
             const grandTotal = Math.round((taxableAmt + vatAmt) * 100) / 100
             return {
@@ -1124,7 +1145,8 @@ export async function extractTaxInvoicesFromGrouped(grouped: Record<string, Arra
                 net: inv.net,
                 taxableAmt,
                 vatAmt,
-                grandTotal
+                grandTotal,
+                feeBreakdown: inv.feeBreakdown || null
             }
         })
 }
